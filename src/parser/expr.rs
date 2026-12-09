@@ -183,7 +183,7 @@ impl<'a> Parser<'a> {
             let snap = self.snapshot();
             let op = self.qop(true)?;
             if !self.starts_exp10() {
-                if section_ok || true {
+                if section_ok {
                     self.restore(snap);
                     break;
                 }
@@ -1188,11 +1188,20 @@ impl<'a> Parser<'a> {
                 self.tuple_rest(start, vec![first], Boxity::Boxed, Tok::CParen)
             }
             Tok::Semi => {
-                // or-patterns (p1; p2)
+                // or-patterns (p1; p2): the elements are expressions, not
+                // sections
+                if matches!(e.node, Expr::SectionL(..) | Expr::SectionR(..)) {
+                    return self.parse_error_here();
+                }
                 let mut ps = vec![e];
                 while *self.t() == Tok::Semi {
                     self.advance()?;
                     ps.push(self.exp2()?);
+                }
+                // `orpats` checks each element as a pattern when it is
+                // reduced, the last element first
+                for p in ps.iter().rev() {
+                    self.expr_to_pat(p.clone())?;
                 }
                 self.expect(Tok::CParen)?;
                 let span = self.span_from(start);

@@ -13,7 +13,7 @@ fn cmd_err<T>(e: &LExpr) -> PResult<T> {
     use crate::pretty::ppr::{ppr_infix_occ, ppr_lexpr, show_expr};
     let fail = |span: Span, d: crate::pretty::doc::Doc| -> PResult<T> {
         let d = hang(text("Parse error in command:"), 2, d);
-        Err(ParseError { span, msg: crate::pretty::ppr::show(&d), code: 3790 })
+        Err(ParseError { span, msg: crate::pretty::ppr::show_msg(d), code: 3790 })
     };
     // the `cmdFail` messages of GHC's `DisambECP HsCmd` instance
     match &e.node {
@@ -54,7 +54,7 @@ fn cmd_err<T>(e: &LExpr) -> PResult<T> {
                     text("qualified 'do' is not supported in commands."),
                 ]),
             );
-            Err(ParseError { span: e.span, msg: crate::pretty::ppr::show(&d), code: 54089 })
+            Err(ParseError { span: e.span, msg: crate::pretty::ppr::show_msg(d), code: 54089 })
         }
         _ => fail(e.span, ppr_lexpr(e)),
     }
@@ -185,7 +185,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             if matches!(x.node, Expr::OverLit(_)) {
                 Ok(())
             } else {
-                err(span, 7626, format!("Parse error in pattern: -{}", show_expr(x)))
+                err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", crate::pretty::doc::beside(crate::pretty::doc::text("-"), crate::pretty::ppr::ppr_lexpr(x))))
             }
         }
         Expr::SectionR(op, p) => {
@@ -212,7 +212,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
         Expr::RecordCon(_, fs) => fs.fields.iter().try_for_each(|f| pat_build(&f.node.rhs, b)),
         Expr::RecordUpd(base, _) => {
             pat_build(base, b)?;
-            err(base.span, 8195, format!("Not a record constructor: {}", show_expr(base)))
+            err(base.span, 8195, crate::pretty::ppr::msg_with("Not a record constructor:", crate::pretty::ppr::ppr_lexpr(base)))
         }
         Expr::ExprWithTySig(x, _) => pat_build(x, b),
         Expr::PBang(x) => {
@@ -239,7 +239,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
         Expr::Case(..) => err(span, 53786, "(case ... of ...)-syntax in pattern"),
         Expr::If(..) => err(span, 45696, "(if ... then ... else ...)-syntax in pattern"),
         Expr::Do(..) => err(span, 6446, "do-notation in pattern"),
-        Expr::PArrApp(..) | Expr::PArrForm(..) => err(span, 98980, format!("Command syntax in pattern: {}", show_expr(e))),
+        Expr::PArrApp(..) | Expr::PArrForm(..) => err(span, 98980, crate::pretty::ppr::msg_with("Command syntax in pattern:", crate::pretty::ppr::ppr_lexpr(e))),
         Expr::FunArr(Some(m), ..) => {
             // `mkHsMultPV` comes before the arrow
             let at = Span { sc: m.span.sc - 1, ..m.span };
@@ -254,21 +254,42 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             };
             err(ctx.span, 32181, format!("Illegal constraint context in pattern: `{}'\nType syntax in patterns isn't supported at the time", c))
         }
-        _ => err(span, 4584, format!("Expression syntax in pattern: {}", show_expr(e))),
+        _ => err(span, 4584, crate::pretty::ppr::msg_with("Expression syntax in pattern:", crate::pretty::ppr::ppr_lexpr(e))),
+    }
+}
+
+/// The `Outputable` instance of GHC's `PatBuilder`: applications and
+/// operators are joined with spaces, without line breaks.
+fn ppr_pat_builder(e: &LExpr) -> crate::pretty::doc::Doc {
+    use crate::pretty::doc::{beside, beside_sp, text};
+    use crate::pretty::ppr::{ppr_lexpr, ppr_ltype, ppr_rdr};
+    match &e.node {
+        Expr::App(f, a) => beside_sp(ppr_pat_builder(f), ppr_pat_builder(a)),
+        Expr::AppType(f, t) => beside_sp(ppr_pat_builder(f), beside(text("@"), ppr_ltype(t))),
+        Expr::OpApp(l, op, r) => {
+            let o = match &op.node {
+                Expr::Var(n) => ppr_rdr(&n.node),
+                _ => ppr_lexpr(op),
+            };
+            beside_sp(beside_sp(ppr_pat_builder(l), o), ppr_pat_builder(r))
+        }
+        Expr::Par(x) => beside(beside(text("("), ppr_pat_builder(x)), text(")")),
+        _ => ppr_lexpr(e),
     }
 }
 
 /// GHC's `PsErrInPat` with its parse context.
 fn in_pat_error<T>(span: Span, e: &LExpr, cx: &Cx) -> PResult<T> {
-    let mut msg = format!("Parse error in pattern: {}", crate::pretty::ppr::show_expr(e));
+    use crate::pretty::doc::{beside_sp, text, vcat};
+    let mut body = ppr_pat_builder(e);
     if let Some(fun) = cx.fun {
         let name = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(fun));
-        msg.push_str(&format!(" In a function binding for the `{}' operator.", name));
+        body = beside_sp(body, text(&format!("In a function binding for the `{}' operator.", name)));
         if fun.occ == "@" && fun.qual.is_none() {
-            msg.push_str("\n                        Perhaps you meant an as-pattern, which must not be surrounded by whitespace");
+            body = vcat(vec![body, text("Perhaps you meant an as-pattern, which must not be surrounded by whitespace")]);
         }
     }
-    err(span, 7626, msg)
+    err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", body))
 }
 
 fn check_lpat(e: LExpr, cx: &Cx) -> PResult<LPat> {
@@ -382,17 +403,14 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
                 Pat::Con(opn, ConPatDetails::Infix(bx(lp), bx(rp)))
             } else {
                 // GHC prints the operator of a pattern builder by name
-                let mut msg = format!(
-                    "Parse error in pattern: {} {} {}",
-                    crate::pretty::ppr::show_expr(&l),
-                    crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&opn.node)),
-                    crate::pretty::ppr::show_expr(&r)
-                );
+                use crate::pretty::doc::{beside_sp, hsep, text};
+                use crate::pretty::ppr::ppr_rdr;
+                let mut body = hsep(vec![ppr_pat_builder(&l), ppr_rdr(&opn.node), ppr_pat_builder(&r)]);
                 if let Some(fun) = cx.fun {
-                    let name = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(fun));
-                    msg.push_str(&format!(" In a function binding for the `{}' operator.", name));
+                    let name = crate::pretty::ppr::show(&ppr_rdr(fun));
+                    body = beside_sp(body, text(&format!("In a function binding for the `{}' operator.", name)));
                 }
-                return err(span, 7626, msg);
+                return err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", body));
             }
         }
         Expr::ExprWithTySig(inner, sig) => {

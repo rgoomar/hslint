@@ -1668,6 +1668,18 @@ pub fn show(d: &Doc) -> String {
     render(d)
 }
 
+/// An error message as GHC lays it out: indented by four columns under the
+/// location. The indentation is removed again, as `ghc_error` adds it.
+pub fn show_msg(d: Doc) -> String {
+    let s = render(&nest(4, d));
+    s.split('\n').map(|l| l.strip_prefix("    ").unwrap_or(l)).collect::<Vec<_>>().join("\n")
+}
+
+/// `text prefix <+> doc` as an error message.
+pub fn msg_with(prefix: &str, d: Doc) -> String {
+    show_msg(sp(t(prefix), d))
+}
+
 pub fn show_expr(e: &LExpr) -> String {
     render(&ppr_lexpr(e))
 }

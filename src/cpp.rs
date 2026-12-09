@@ -777,8 +777,13 @@ impl<'a> Pass1<'a> {
         }
         if let KeepState::Keep(ps) = &state {
             if !ps.is_empty() {
-                self.warnings.push("Unmatched #if".to_string());
-                self.out.clear();
+                // the lines kept so far stay in the output
+                let mut msg = "Unmatched #if: positions of open context are:\n".to_string();
+                for q in ps {
+                    msg.push_str(&q.show());
+                    msg.push('\n');
+                }
+                self.warnings.push(msg);
             }
         }
         Ok(())

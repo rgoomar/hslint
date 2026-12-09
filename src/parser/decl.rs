@@ -143,6 +143,11 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(span, Decl::Sig(s)))
             }
             Tok::Comma => {
+                // `var ',' sig_vars`: only a plain variable may come first
+                match &lhs.node {
+                    Expr::Var(n) if n.node.qual.is_none() && !n.node.exact && !is_data_con(&n.node) => {}
+                    _ => return self.parse_error_here(),
+                }
                 let v = self.check_val_sig_lhs(&lhs)?;
                 let mut vs = vec![v];
                 while *self.t() == Tok::Comma {
@@ -1078,7 +1083,6 @@ impl<'a> Parser<'a> {
         let start = self.start();
         self.expect(Tok::Class)?;
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "class", "where ...")?;
         let mut fundeps = Vec::new();
         if *self.t() == Tok::Vbar {
             self.advance()?;
@@ -1107,6 +1111,8 @@ impl<'a> Parser<'a> {
             let (ds, _) = self.block(|p| p.decl_in(DeclCtx::Class))?;
             decls = ds;
         }
+        // `mkClassDecl` checks the head once the declaration is parsed
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "class", "where ...")?;
         let span = self.span_from(start);
         let decls = getmonobind_decls(decls);
         let mut sigs = Vec::new();
@@ -1171,21 +1177,16 @@ impl<'a> Parser<'a> {
         }
         let ctype = self.capi_ctype()?;
         let (ctxt, hdr) = self.tycl_hdr()?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        // `mkTyData` checks the head once the declaration is parsed
         let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, if is_newtype { "newtype" } else { "data" }, "= ...")?;
-        let mut defn = self.data_defn_rest(is_newtype, false, ctxt, start, &name.node)?;
+        self.check_data_defn(is_newtype, &mut defn, start, &name.node)?;
         defn.ctype = ctype;
         Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
     }
 
     /// Constructors, an optional kind signature and deriving clauses.
-    fn data_defn_rest(
-        &mut self,
-        is_newtype: bool,
-        type_data: bool,
-        ctxt: Option<Located<Vec<LType>>>,
-        start: Span,
-        name: &RdrName,
-    ) -> PResult<DataDefn> {
+    fn data_defn_rest(&mut self, is_newtype: bool, type_data: bool, ctxt: Option<Located<Vec<LType>>>) -> PResult<DataDefn> {
         let mut kind_sig = None;
         let mut cons = Vec::new();
         if *self.t() == Tok::Equal {
@@ -1209,10 +1210,25 @@ impl<'a> Parser<'a> {
             }
         }
         let derivs = self.derivings()?;
+        let cons = if is_newtype && cons.len() == 1 {
+            DataDefnCons::NewTypeCon(cons.pop().unwrap())
+        } else {
+            DataDefnCons::DataTypeCons(type_data, cons)
+        };
+        Ok(DataDefn { ctxt, ctype: None, kind_sig, cons, derivs })
+    }
+
+    /// `checkNewOrData` and `checkDatatypeContext`, once the declaration is
+    /// parsed.
+    fn check_data_defn(&mut self, is_newtype: bool, defn: &mut DataDefn, start: Span, name: &RdrName) -> PResult<()> {
+        let n = match &defn.cons {
+            DataDefnCons::NewTypeCon(_) => 1,
+            DataDefnCons::DataTypeCons(_, cs) => cs.len(),
+        };
         // `checkNewOrData`
-        if is_newtype && cons.len() != 1 {
+        if is_newtype && n != 1 {
             const N: [&str; 11] = ["none", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
-            let n = N.get(cons.len()).map(|s| s.to_string()).unwrap_or_else(|| cons.len().to_string());
+            let n = N.get(n).map(|s| s.to_string()).unwrap_or_else(|| n.to_string());
             let tc = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(name));
             return Err(ParseError::new(
                 self.span_from(start),
@@ -1221,7 +1237,7 @@ impl<'a> Parser<'a> {
             ));
         }
         // `checkDatatypeContext`
-        if let Some(c) = &ctxt {
+        if let Some(c) = &defn.ctxt {
             if !self.lex.exts.has(crate::exts::Ext::DatatypeContexts) {
                 let d = match c.node.as_slice() {
                     [t] => crate::pretty::ppr::show_type(t),
@@ -1236,12 +1252,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let cons = if is_newtype && cons.len() == 1 {
-            DataDefnCons::NewTypeCon(cons.pop().unwrap())
-        } else {
-            DataDefnCons::DataTypeCons(type_data, cons)
-        };
-        Ok(DataDefn { ctxt, ctype: None, kind_sig, cons, derivs })
+        Ok(())
     }
 
     pub fn kind(&mut self) -> PResult<LType> {
@@ -1624,7 +1635,6 @@ impl<'a> Parser<'a> {
                 let hdr = self.type_()?;
                 let (result, injectivity) = self.fam_result_sig(true)?;
                 let closed = *self.t() == Tok::Where;
-                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", if closed { "where ..." } else { "" })?;
                 let info = if closed {
                     self.advance()?;
                     if matches!(self.t(), Tok::OCurly | Tok::VOCurly) {
@@ -1649,6 +1659,7 @@ impl<'a> Parser<'a> {
                 } else {
                     FamilyInfo::Open
                 };
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", if closed { "where ..." } else { "" })?;
                 let span = self.span_from(start);
                 Ok(Located::new(span, Decl::TyCl(TyClDecl::Family(FamilyDecl { info, top_level: true, name, tyvars, infix, result, injectivity }))))
             }
@@ -1688,8 +1699,9 @@ impl<'a> Parser<'a> {
                 // type data
                 self.advance()?;
                 let (ctxt, hdr) = self.tycl_hdr()?;
+                let mut defn = self.data_defn_rest(false, true, ctxt)?;
                 let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data", "= ...")?;
-                let defn = self.data_defn_rest(false, true, ctxt, start, &name.node)?;
+                self.check_data_defn(false, &mut defn, start, &name.node)?;
                 Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
             }
             _ => {
@@ -1739,9 +1751,10 @@ impl<'a> Parser<'a> {
                 }
                 self.restore(s);
                 let hdr = self.type_()?;
-                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type", "= ...")?;
                 self.expect(Tok::Equal)?;
                 let rhs = self.ktype()?;
+                // `mkTySynonym` checks the head once the declaration is parsed
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type", "= ...")?;
                 Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Syn { name, tyvars, infix, rhs })))
             }
         }
@@ -1839,7 +1852,8 @@ impl<'a> Parser<'a> {
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
         let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError::new(hdr.span, 85316, "Malformed data family instance"))?;
-        let mut defn = self.data_defn_rest(is_newtype, false, ctxt, start, &tycon.node)?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        self.check_data_defn(is_newtype, &mut defn, start, &tycon.node)?;
         defn.ctype = ctype;
         Ok(DataFamInstDecl { tycon, bndrs, pats, infix, defn })
     }

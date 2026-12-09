@@ -64,7 +64,7 @@ pub struct ParsedModule {
 /// syntax left in an expression.
 fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
     use crate::pretty::doc::{nest, sep, text, vcat, beside};
-    use crate::pretty::ppr::{ppr_lexpr, ppr_prefix_occ, show};
+    use crate::pretty::ppr::{ppr_lexpr, ppr_prefix_occ, show_msg};
     use crate::visit::{walk_expr, Visitor};
     struct V(Vec<ParseError>);
     impl<'a> Visitor<'a> for V {
@@ -73,31 +73,31 @@ fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
             let found = match &e.node {
                 Expr::PAs(n, x) => err(
                     84077,
-                    show(&vcat(vec![
+                    show_msg(vcat(vec![
                         sep(vec![text("@-pattern in expression context:"), nest(4, beside(beside(ppr_prefix_occ(&n.node), text("@")), ppr_lexpr(x)))]),
                         text("Type application syntax requires a space before '@'"),
                     ])),
                 ),
                 Expr::PLazy(x) => err(
                     27207,
-                    show(&vcat(vec![
+                    show_msg(vcat(vec![
                         sep(vec![text("Lazy pattern in expression context:"), nest(4, beside(text("~"), ppr_lexpr(x)))]),
                         text("Did you mean to add a space after the '~'?"),
                     ])),
                 ),
                 Expr::PBang(x) => err(
                     95644,
-                    show(&vcat(vec![
+                    show_msg(vcat(vec![
                         sep(vec![text("Bang pattern in expression context:"), nest(4, beside(text("!"), ppr_lexpr(x)))]),
                         text("Did you mean to add a space after the '!'?"),
                     ])),
                 ),
                 Expr::Par(x) if matches!(x.node, Expr::POr(_)) => {
-                    err(66718, show(&sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
+                    err(66718, show_msg(sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
                 }
-                Expr::PBoxedSum(..) => err(9550, show(&sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
+                Expr::PBoxedSum(..) => err(9550, show_msg(sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
                 Expr::PArrApp(..) | Expr::PArrForm(..) => {
-                    err(66043, show(&vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
+                    err(66043, show_msg(vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
                 }
                 _ => None,
             };
@@ -579,7 +579,9 @@ impl<'a> Parser<'a> {
                 if *self.t() == Tok::Semi {
                     continue;
                 }
-                break;
+                // `importdecls_semi`: only the end of the body may follow an
+                // import without a semicolon
+                return Ok((imports, decls));
             } else {
                 break;
             }
@@ -676,6 +678,10 @@ impl<'a> Parser<'a> {
                 }
                 if *self.t() == Tok::Comma {
                     self.advance()?;
+                    // `qcnames1`: no trailing comma
+                    if *self.t() == Tok::CParen {
+                        return self.parse_error_here();
+                    }
                     continue;
                 }
                 break;

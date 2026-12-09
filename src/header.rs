@@ -204,7 +204,8 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 p = q;
             }
             None => {
-                let lexable = b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || p < b.len() && b"()[],;`{}".contains(&b[p]);
+                // the end of the input is the EOF token
+                let lexable = p >= b.len() || b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || b"()[],;`{}".contains(&b[p]);
                 return Err(if lexable { p } else { last_tok });
             }
         }
@@ -217,7 +218,7 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
             p += 1;
             continue;
         }
-        let lexable = ident_end(p).is_some() || b[p..].starts_with(b"{-#") || p < b.len() && b"()[];`{}".contains(&b[p]);
+        let lexable = p >= b.len() || ident_end(p).is_some() || b[p..].starts_with(b"{-#") || b"()[];`{}".contains(&b[p]);
         return Err(if lexable { p } else { last_tok });
     }
 }
