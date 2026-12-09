@@ -71,6 +71,10 @@ add("{-# LANGUAGE NoCPP #-}\n", ['#line x', '#line 5', '# 5 "f.hs"\nx = )', '#li
 add("", ['f = do\n    let spin :: Int -> I family nt -> ST s ()\n    return ()', 'data T = A\n  | {-# UNPACK #-} !Doub forall le', 'data T = {-# NOUNPACK #-} !Int Int',
   'data T = {-# NOUNPACK #-} Int Int'])
 cases.append('{-# LANGUAGE Overload\n{-# L')
+add("{-# OPTIONS_GHC -XTypeFamilies #-}\n", [' %1 f :: Int\nf = 1', ' %1 f\nf = 1', 'f x\ng = 1', 'f = \\ -> 1', 'f = g (\\ -> 1) (\\ -> 2)',
+  'yyy = (Tfo (-0.0018#)  (-0.8207#)\n  (-0.7904      (0.9634#)   (0.1517#)   (0.2209#)   (0.0073#)   (8.4030#)   (0.6232#)   (0.6232#)   (0.6232#)   (0.6232#)) = 1'])
+for h in ['{-# OPTIONS_GHC -fforce-recomp -O2\u2200 -fmax-worker-args=1 #-}', '{-# OPTIONS_GHC -DX="\u00e9" -Wno- #-}']:
+    cases.append(h + "\nmodule M where\nx = 1\n")
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

@@ -216,7 +216,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             if matches!(x.node, Expr::OverLit(_)) {
                 Ok(())
             } else {
-                err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", crate::pretty::doc::beside(crate::pretty::doc::text("-"), crate::pretty::ppr::ppr_lexpr(x))))
+                err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", crate::pretty::doc::beside(crate::pretty::doc::text("-"), ppr_pat_builder(x))))
             }
         }
         Expr::SectionR(op, p) => {
@@ -277,7 +277,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
                     }
                 }
             }
-            err(base.span, 8195, crate::pretty::ppr::msg_with("Not a record constructor:", crate::pretty::ppr::ppr_lexpr(base)))
+            err(base.span, 8195, crate::pretty::ppr::msg_with("Not a record constructor:", ppr_pat_builder(base)))
         }
         Expr::ExprWithTySig(x, _) => {
             pat_build(x, b)?;
@@ -492,7 +492,8 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
             Expr::OverLit(l) => Pat::NPat(Located::new(inner.span, l), true),
             other => {
                 let inner = Located::new(inner.span, other);
-                return err(span, 7626, format!("Parse error in pattern: -{}", crate::pretty::ppr::show_expr(&inner)));
+                let d = crate::pretty::doc::beside(crate::pretty::doc::text("-"), ppr_pat_builder(&inner));
+                return err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", d));
             }
         },
         Expr::ExplicitTuple(args, boxity) => {

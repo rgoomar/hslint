@@ -99,6 +99,10 @@ fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
                     err(66718, show_msg(sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
                 }
                 Expr::PBoxedSum(..) => err(9550, show_msg(sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
+                // `checkLamMatchGroup`
+                Expr::Lam(LamVariant::Single, mg) if mg.alts.node.first().is_some_and(|m| m.node.pats.node.is_empty()) => {
+                    err(71614, "A lambda requires at least one parameter".to_string())
+                }
                 Expr::PArrApp(..) | Expr::PArrForm(..) => {
                     err(66043, show_msg(vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
                 }

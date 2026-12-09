@@ -109,11 +109,19 @@ pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>)
             Some(e) => j + e,
             None => return (out, None),
         };
-        let body = &src[j..end];
+        // `lex_string_prag` reads with `alexGetChar`, which keeps only the
+        // class of a character outside ASCII
+        let body: String = src[j..end].chars().map(crate::lexer::squash_char).collect();
+        let body = body.as_str();
         match name.as_str() {
             "options_ghc" | "options" => {
-                match to_args(body, j) {
-                    Some(args) => out.extend(args.into_iter().map(|(arg, off, end)| HeaderFlag { arg, off, end, from_language: false })),
+                match to_args(body, 0) {
+                    Some(args) => {
+                        // offsets in the squashed text are character indices
+                        let offs: Vec<usize> = src[j..end].char_indices().map(|(k, _)| j + k).chain(std::iter::once(end)).collect();
+                        let at = |k: usize| offs.get(k).copied().unwrap_or(end);
+                        out.extend(args.into_iter().map(|(arg, off, e)| HeaderFlag { arg, off: at(off), end: at(e), from_language: false }))
+                    }
                     None => {
                         let msg = format!(
                             "Error while parsing OPTIONS_GHC pragma.\nExpecting whitespace-separated list of GHC options.\n  E.g. {{-# OPTIONS_GHC -Wall -O2 #-}}\nInput was: {}",

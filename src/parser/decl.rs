@@ -258,12 +258,14 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let body = self.exp()?;
             vec![Located::new(self.span_from(start), GRHS { guards: vec![], body })]
-        } else {
+        } else if *self.t() == Tok::Vbar {
             let mut v = Vec::new();
             while *self.t() == Tok::Vbar {
                 v.push(self.gdpat(false)?);
             }
             v
+        } else {
+            return self.parse_error_here();
         };
         let binds = self.wherebinds()?;
         Ok(GRHSs { grhss, binds, ann: ListAnn::default() })

@@ -376,6 +376,28 @@ fn uni_class(c: char) -> UniClass {
     }
 }
 
+/// GHC's `adjustChar`: the character Alex sees, with characters outside
+/// ASCII replaced by the code of their class. Text read with
+/// `alexGetChar` (such as an `OPTIONS_GHC` pragma) keeps these codes.
+pub fn squash_char(c: char) -> char {
+    if c <= '\x07' {
+        return '\0';
+    }
+    if c.is_ascii() {
+        return c;
+    }
+    match uni_class(c) {
+        UniClass::Upper => '\x01',
+        UniClass::Lower => '\x02',
+        UniClass::Digit => '\x03',
+        UniClass::Symbol => '\x04',
+        UniClass::Space => '\x05',
+        UniClass::Graphic => '\x06',
+        UniClass::IdChar => '\x07',
+        UniClass::NonGraphic => '\0',
+    }
+}
+
 #[inline]
 pub fn is_large(c: char) -> bool {
     if c.is_ascii() { c.is_ascii_uppercase() } else { uni_class(c) == UniClass::Upper }
