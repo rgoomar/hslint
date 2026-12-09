@@ -257,7 +257,7 @@ pub enum Expr {
     ForAll(Box<ForAllTelescope>, Box<LExpr>),
     Qual(Located<Vec<LExpr>>, Box<LExpr>),
     /// A function arrow with a multiplicity in an expression: `a %m -> b`
-    /// (`None` for `%1`). An unrestricted arrow is a `PView`.
+    /// (`None` for `⊸`). An unrestricted arrow is a `PView`.
     FunArr(Option<Box<LExpr>>, Box<LExpr>, Box<LExpr>),
 
     // Pattern syntax that only exists while the parser has not decided
@@ -273,6 +273,8 @@ pub enum Expr {
     PArrApp(Box<LExpr>, Box<LExpr>, bool, bool),
     /// A banana bracket `(| e cmd ... |)`, valid only as a command.
     PArrForm(Box<LExpr>, Vec<LExpr>),
+    /// A boxed sum `( e | )` (alternative, arity), which GHC rejects.
+    PBoxedSum(u32, u32, Box<LExpr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

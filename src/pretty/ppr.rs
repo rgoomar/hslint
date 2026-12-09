@@ -429,6 +429,10 @@ pub fn ppr_expr(e: &Expr) -> Doc {
             };
             hsep(vec![ppr_lexpr(l), t(op), ppr_lexpr(r)])
         }
+        Expr::PBoxedSum(alt, arity, x) => {
+            let bars = |n: u32| hsep((0..n).map(|_| char('|')).collect());
+            hsep(vec![t("("), bars(alt - 1), ppr_lexpr(x), bars(arity - alt), t(")")])
+        }
         Expr::PArrForm(op, xs) => {
             let mut v = vec![t("(|"), ppr_lexpr(op)];
             v.extend(xs.iter().map(ppr_lexpr));

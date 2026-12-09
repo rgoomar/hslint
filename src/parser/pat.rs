@@ -226,6 +226,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
         Expr::PAs(_, x) | Expr::PLazy(x) => pat_build(x, b),
         Expr::PView(_, p) => pat_build(p, b),
         Expr::POr(ps) => ps.iter().try_for_each(|x| pat_build(x, b)),
+        Expr::PBoxedSum(..) => err(span, 16863, format!("Boxed sums not supported: {}", show_expr(e))),
         Expr::Lam(v, _) => {
             let kw = match v {
                 LamVariant::Single => "lambda",

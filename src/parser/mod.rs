@@ -95,6 +95,7 @@ fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
                 Expr::Par(x) if matches!(x.node, Expr::POr(_)) => {
                     err(66718, show(&sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
                 }
+                Expr::PBoxedSum(..) => err(9550, show(&sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
                 Expr::PArrApp(..) | Expr::PArrForm(..) => {
                     err(66043, show(&vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
                 }

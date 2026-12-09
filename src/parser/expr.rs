@@ -142,11 +142,12 @@ impl<'a> Parser<'a> {
                 let m = self.aexp()?;
                 self.expect(Tok::RArrow)?;
                 let r = self.infixexp2()?;
-                let m = match &m.node {
-                    Expr::OverLit(OverLit { val: OverLitVal::Integral(IntegralLit { src, val: 1, .. }) }) if &**src == "1" => None,
-                    _ => Some(bx(m)),
-                };
-                Ok(Located::new(self.span_from(start), Expr::FunArr(m, bx(e), bx(r))))
+                Ok(Located::new(self.span_from(start), Expr::FunArr(Some(bx(m)), bx(e), bx(r))))
+            }
+            Tok::Lolly => {
+                self.advance()?;
+                let r = self.infixexp2()?;
+                Ok(Located::new(self.span_from(start), Expr::FunArr(None, bx(e), bx(r))))
             }
             Tok::RArrow => {
                 self.advance()?;
@@ -1076,6 +1077,22 @@ impl<'a> Parser<'a> {
             let span = self.span_from(start);
             return Ok(Located::new(span, Expr::Var(Located::new(span, RdrName::exact("()", NameSpace::Data)))));
         }
+        // `bars texp bars0`: a boxed sum, which GHC rejects
+        if *self.t() == Tok::Vbar {
+            let mut before = 0;
+            while *self.t() == Tok::Vbar {
+                self.advance()?;
+                before += 1;
+            }
+            let e = self.texp()?;
+            let mut after = 0;
+            while *self.t() == Tok::Vbar {
+                self.advance()?;
+                after += 1;
+            }
+            self.expect(Tok::CParen)?;
+            return Ok(Located::new(self.span_from(start), Expr::PBoxedSum(before + 1, before + after + 1, bx(e))));
+        }
         // (,,) or tuple sections starting with commas
         if *self.t() == Tok::Comma {
             let mut n = 0;
@@ -1155,6 +1172,16 @@ impl<'a> Parser<'a> {
             Tok::CParen => {
                 self.advance()?;
                 Ok(Located::new(self.span_from(start), Expr::Par(bx(e))))
+            }
+            Tok::Vbar => {
+                // `texp bars`: a boxed sum, which GHC rejects
+                let mut after = 0;
+                while *self.t() == Tok::Vbar {
+                    self.advance()?;
+                    after += 1;
+                }
+                self.expect(Tok::CParen)?;
+                Ok(Located::new(self.span_from(start), Expr::PBoxedSum(1, after + 1, bx(e))))
             }
             Tok::Comma => {
                 let first = Located::new(e.span, TupArg::Present(e));

@@ -336,6 +336,7 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: &'a LExpr) {
                 v.visit_expr(x);
             }
         }
+        Expr::PBoxedSum(_, _, x) => v.visit_expr(x),
     }
 }
 
@@ -1228,6 +1229,7 @@ pub fn walk_expr_mut<V: MutVisitor>(v: &mut V, e: &mut LExpr) {
                 v.visit_expr(x);
             }
         }
+        Expr::PBoxedSum(_, _, x) => v.visit_expr(x),
     }
 }
 

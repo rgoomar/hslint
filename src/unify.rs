@@ -383,6 +383,11 @@ impl Flat for Expr {
                 a.flat(o);
                 xs.flat(o)
             }
+            Expr::PBoxedSum(a, b, x) => {
+                o.int(*a as i128);
+                o.int(*b as i128);
+                x.flat(o)
+            }
         }
     }
 }
