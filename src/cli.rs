@@ -806,8 +806,11 @@ fn add_git_files(mut cmd: Cmd) -> Result<Cmd, String> {
 fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
     let (cmd, settings) = read_all_settings(args, cmd.clone())?;
     let flags = parse_flags(&cmd, &settings)?;
+    // `hlint lint FILE` is the old multi-mode command line, unless there is
+    // a `lint` directory
+    let given: &[String] = if cmd.files.first().is_some_and(|f| f == "lint") && !Path::new("lint").is_dir() { &cmd.files[1..] } else { &cmd.files };
     let mut files = Vec::new();
-    for f in &cmd.files {
+    for f in given {
         files.extend(resolve_file(&cmd, f)?);
     }
     if files.is_empty() {

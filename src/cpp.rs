@@ -610,7 +610,8 @@ struct Pass1<'a> {
 impl<'a> Pass1<'a> {
     fn run(&mut self, file: &str, input: &str) -> Result<(), CppError> {
         let mut syms: SymTab = HashMap::new();
-        for (s, d) in self.opts.defines.iter() {
+        // `foldr insertST`: the first definition of a name wins
+        for (s, d) in self.opts.defines.iter().rev() {
             let (n, hd) = define_macro(self.opts.ansi, &format!("{} {}", s, d));
             syms.insert(n, hd);
         }
@@ -1378,7 +1379,7 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
     }
     let toks = tokenise(false, true, opts.ansi, &text);
     let mut st: SymTab = HashMap::new();
-    for (s, d) in opts.defines.iter() {
+    for (s, d) in opts.defines.iter().rev() {
         let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
         st.insert(n, hd);
     }
