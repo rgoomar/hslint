@@ -1095,12 +1095,12 @@ impl<'a> Parser<'a> {
             loop {
                 let fs = self.start();
                 let mut l = Vec::new();
-                while Self::varid_text(self.t()).is_some() {
+                while Self::tyvarid_text(self.t()).is_some() {
                     l.push(self.varid(NameSpace::TvName)?);
                 }
                 self.expect(Tok::RArrow)?;
                 let mut r = Vec::new();
-                while Self::varid_text(self.t()).is_some() {
+                while Self::tyvarid_text(self.t()).is_some() {
                     r.push(self.varid(NameSpace::TvName)?);
                 }
                 fundeps.push(Located::new(self.span_from(fs), (l, r)));
@@ -1790,7 +1790,7 @@ impl<'a> Parser<'a> {
             let l = self.varid(NameSpace::TvName)?;
             self.expect(Tok::RArrow)?;
             let mut rs = Vec::new();
-            while Self::varid_text(self.t()).is_some() {
+            while Self::tyvarid_text(self.t()).is_some() {
                 rs.push(self.varid(NameSpace::TvName)?);
             }
             inj = Some(Located::new(self.span_from(is), (l, rs)));

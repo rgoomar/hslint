@@ -1182,16 +1182,18 @@ impl<'s> BoolParser<'s> {
 }
 
 fn gather_defined(p: &Posn, st: &SymTab, inp: &str) -> Result<bool, CppError> {
-    let s = pre_expand(st, inp, 0).map_err(|m| CppError {
-        line: p.line,
+    // HLint reads the position from the lines after the first, which give
+    // none here, so it reports these at 1:1
+    let s = pre_expand(st, inp, 0).map_err(|_| CppError {
+        line: 1,
         col: 1,
-        msg: format!("Cannot expand #if directive in file {}:", p.show()) + &m,
+        msg: format!("Cannot expand #if directive in file {}:", p.show()),
     })?;
     let cs: Vec<char> = s.chars().collect();
     let mut bp = BoolParser { s: &cs, i: 0 };
     match bp.bool_exp() {
         Some(b) => Ok(b),
-        None => Err(CppError { line: p.line, col: 1, msg: format!("Cannot parse #if directive in file {}:", p.show()) }),
+        None => Err(CppError { line: 1, col: 1, msg: format!("Cannot parse #if directive in file {}:", p.show()) }),
     }
 }
 

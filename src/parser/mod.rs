@@ -42,6 +42,9 @@ pub struct Parser<'a> {
     prev_file: u32,
     /// Start of the last real token consumed.
     prev_start: Loc,
+    /// GHC's `failOpFewArgs` for an operator heading a type, which fails
+    /// only once the whole `btype` is parsed.
+    pub ty_op_err: Option<ParseError>,
 }
 
 #[derive(Clone)]
@@ -123,7 +126,7 @@ impl<'a> Parser<'a> {
     pub fn new(src: &'a str, file: &str, exts: ExtSet) -> PResult<Parser<'a>> {
         let mut lex = Lexer::new(src, file, exts);
         let tok = lex.next_token()?;
-        Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1) })
+        Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1), ty_op_err: None })
     }
 
     pub fn snapshot(&self) -> ParserSnapshot {
@@ -394,9 +397,19 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `varid`: an unqualified variable identifier.
+    /// `tyvarid`: as `varid`, but `family` and `role` are keywords.
+    pub fn tyvarid_text(t: &Tok) -> Option<&str> {
+        match t {
+            Tok::Family | Tok::Role => None,
+            t => Self::varid_text(t),
+        }
+    }
+
+    /// `varid`: an unqualified variable identifier (`tyvarid` for type
+    /// variables).
     pub fn varid(&mut self, ns: NameSpace) -> PResult<LName> {
-        if let Some(s) = Self::varid_text(self.t()) {
+        let text = if ns == NameSpace::TvName { Self::tyvarid_text(self.t()) } else { Self::varid_text(self.t()) };
+        if let Some(s) = text {
             let s = Str::from(s);
             let t = self.advance()?;
             Ok(Located::new(t.span, RdrName { qual: None, occ: s, ns, exact: false }))

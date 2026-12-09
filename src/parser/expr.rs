@@ -1297,13 +1297,13 @@ impl<'a> Parser<'a> {
         let start = self.start();
         // Right sections inside tuples/lists: (op e)
         if self.is_qop_start() && *self.t() != Tok::Minus {
-            let snap = self.snapshot();
+            // `qopm infixexp`
             let op = self.qop(true)?;
-            if self.starts_exp10() {
-                let e = self.infixexp(true)?;
-                return Ok(Located::new(self.span_from(start), Expr::SectionR(bx(op), bx(e))));
+            if !self.starts_exp10() {
+                return self.parse_error_here();
             }
-            self.restore(snap);
+            let e = self.infixexp(true)?;
+            return Ok(Located::new(self.span_from(start), Expr::SectionR(bx(op), bx(e))));
         }
         let e = self.exp2()?;
         if self.is_qop_start() {

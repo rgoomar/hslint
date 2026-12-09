@@ -182,7 +182,7 @@ impl<'a> Parser<'a> {
             let n = match self.t().clone() {
                 Tok::QConId(q, s) => RdrName::qual(&q, &s, NameSpace::TcClsName),
                 Tok::ConId(s) => RdrName::unqual(&s, NameSpace::TcClsName),
-                t => match Self::varid_text(&t) {
+                t => match Self::tyvarid_text(&t) {
                     Some(s) => RdrName::unqual(s, NameSpace::TvName),
                     None => return self.parse_error_here(),
                 },
@@ -208,12 +208,24 @@ impl<'a> Parser<'a> {
         Ok((Located::new(self.span_from(start), n), prom))
     }
 
-    /// `btype` / `infixtype`: right-nested operator applications.
+    /// `btype`: an `infixtype`, whose deferred errors are reported once it
+    /// is parsed.
     pub fn btype(&mut self) -> PResult<LType> {
+        let outer = self.ty_op_err.take();
+        let r = self.infixtype();
+        let err = std::mem::replace(&mut self.ty_op_err, outer);
+        match (r, err) {
+            (Ok(_), Some(e)) => Err(e),
+            (r, _) => r,
+        }
+    }
+
+    /// `infixtype`: right-nested operator applications.
+    fn infixtype(&mut self) -> PResult<LType> {
         let start = self.start();
         // unpackedness infixtype
         if let Some(unpack) = self.unpackedness()? {
-            let t = self.btype()?;
+            let t = self.infixtype()?;
             return Ok(add_unpackedness(unpack, t, self.span_from(start)));
         }
         let lhs = self.ftype()?;
@@ -226,7 +238,7 @@ impl<'a> Parser<'a> {
                 }
             }
             let (op, prom) = self.tyop()?;
-            let rhs = self.btype()?;
+            let rhs = self.infixtype()?;
             return Ok(Located::new(self.span_from(start), Type::Op(prom, bx(lhs), op, bx(rhs))));
         }
         Ok(lhs)
@@ -261,37 +273,22 @@ impl<'a> Parser<'a> {
     /// `ftype`: type application.
     pub fn ftype(&mut self) -> PResult<LType> {
         let start = self.start();
-        // `ftype : tyop` is `failOpFewArgs`
-        let op = match self.t().clone() {
-            Tok::VarSym(s) | Tok::ConSym(s) => Some(s.to_string()),
-            Tok::QVarSym(q, s) | Tok::QConSym(q, s) => Some(format!("{}.{}", q, s)),
-            Tok::Colon => Some(":".to_string()),
-            Tok::Minus => Some("-".to_string()),
-            Tok::Dot => Some(".".to_string()),
-            _ => None,
+        // `ftype : tyop` is `failOpFewArgs`, which fails once the `btype` is
+        // parsed
+        let is_op = |t: &Tok| {
+            matches!(t, Tok::VarSym(_) | Tok::ConSym(_) | Tok::QVarSym(..) | Tok::QConSym(..) | Tok::Colon | Tok::Minus | Tok::Dot | Tok::Backquote)
         };
-        if let Some(op) = op {
-            return Err(super::ParseError::new(start, 24180, format!("Operator applied to too few arguments: {}", op)));
-        }
-        if *self.t() == Tok::Backquote {
-            let s = self.snapshot();
-            self.advance()?;
-            let name = match self.t().clone() {
-                Tok::ConId(n) | Tok::VarId(n) => Some(n.to_string()),
-                Tok::QConId(q, n) => Some(format!("{}.{}", q, n)),
-                _ => None,
-            };
-            if let Some(name) = name {
-                self.advance()?;
-                if *self.t() == Tok::Backquote {
-                    self.advance()?;
-                    let span = self.span_from(start);
-                    return Err(super::ParseError::new(span, 24180, format!("Operator applied to too few arguments: {}", name)));
-                }
+        let quoted_op = *self.t() == Tok::SimpleQuote && is_op(&self.peek2()?.tok);
+        let mut t = if quoted_op || is_op(self.t()) {
+            let (op, _) = self.tyop()?;
+            let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&op.node));
+            if self.ty_op_err.is_none() {
+                self.ty_op_err = Some(super::ParseError::new(op.span, 24180, format!("Operator applied to too few arguments: {}", shown)));
             }
-            self.restore(s);
-        }
-        let mut t = self.atype()?;
+            Located::new(op.span, Type::TyVar(Promoted::NotPromoted, op))
+        } else {
+            self.atype()?
+        };
         loop {
             if *self.t() == Tok::TypeApp {
                 self.advance()?;
@@ -474,8 +471,11 @@ impl<'a> Parser<'a> {
                             let span = self.span_from(start);
                             return Ok(Located::new(span, Type::TyVar(Promoted::IsPromoted, n)));
                         }
+                        // `'(' ktype ',' comma_types1 ')'`: at least two
                         let t1 = self.ktype()?;
                         let mut ts = vec![t1];
+                        self.expect(Tok::Comma)?;
+                        ts.push(self.ktype()?);
                         while *self.t() == Tok::Comma {
                             self.advance()?;
                             ts.push(self.ktype()?);
@@ -539,7 +539,7 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(self.span_from(start), Type::Splice(Splice::Expr(bx(e)))))
             }
             t => {
-                if let Some(s) = Self::varid_text(&t) {
+                if let Some(s) = Self::tyvarid_text(&t) {
                     let s = Str::from(s);
                     let tk = self.advance()?;
                     return Ok(Located::new(tk.span, Type::TyVar(Promoted::NotPromoted, Located::new(tk.span, RdrName::unqual(&s, NameSpace::TvName)))));
@@ -633,7 +633,7 @@ impl<'a> Parser<'a> {
                     let name = if *self.t() == Tok::Underscore {
                         self.advance()?;
                         None
-                    } else if Self::varid_text(self.t()).is_some() {
+                    } else if Self::tyvarid_text(self.t()).is_some() {
                         Some(self.varid(NameSpace::TvName)?)
                     } else {
                         self.restore(s);
@@ -660,7 +660,7 @@ impl<'a> Parser<'a> {
                     self.expect(Tok::CCurly)?;
                     v.push(Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Inferred, name: Some(name), kind }));
                 }
-                t if Self::varid_text(&t).is_some() => {
+                t if Self::tyvarid_text(&t).is_some() => {
                     let name = self.varid(NameSpace::TvName)?;
                     v.push(Located::new(name.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(name), kind: None }));
                 }

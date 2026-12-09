@@ -167,7 +167,20 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 p = skip_nested(b, p);
                 continue;
             }
+            // unknown and ignored pragmas are comments
+            if b[p..].starts_with(b"{-#") && pragma_token(src, p).is_none() {
+                p = skip_nested(b, p);
+                continue;
+            }
             return p;
+        }
+    };
+    // where GHC puts the token at `p`: a pragma that reads its text starts
+    // after its name
+    let token_at = |p: usize| -> usize {
+        match pragma_token(src, p) {
+            Some((name, end)) if matches!(name.as_str(), "options" | "options_ghc" | "options_haddock" | "include") => end,
+            _ => p,
         }
     };
     // the offset of an identifier or special token GHC's `option_prags`
@@ -204,9 +217,10 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 p = q;
             }
             None => {
-                // the end of the input is the EOF token
-                let lexable = p >= b.len() || b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || b"()[],;`{}".contains(&b[p]);
-                return Err(if lexable { p } else { last_tok });
+                // the end of the input is the EOF token; `}' fails as no
+                // layout context is open
+                let lexable = p >= b.len() || b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || b"()[],;`{".contains(&b[p]);
+                return Err(if lexable { token_at(p) } else { last_tok });
             }
         }
         p = skip(p);
@@ -218,8 +232,38 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
             p += 1;
             continue;
         }
-        let lexable = p >= b.len() || ident_end(p).is_some() || b[p..].starts_with(b"{-#") || b"()[];`{}".contains(&b[p]);
-        return Err(if lexable { p } else { last_tok });
+        let lexable = p >= b.len() || ident_end(p).is_some() || b[p..].starts_with(b"{-#") || b"()[];`{".contains(&b[p]);
+        return Err(if lexable { token_at(p) } else { last_tok });
+    }
+}
+
+/// The pragma at `p` (which starts with `{-#`) if GHC's lexer makes it a
+/// token: its lower-case name and the offset after the name.
+fn pragma_token(src: &str, p: usize) -> Option<(String, usize)> {
+    if !src[p..].starts_with("{-#") {
+        return None;
+    }
+    const KNOWN: &[&str] = &[
+        "options", "options_ghc", "options_haddock", "language", "include", "line", "rules", "inline", "inlinable",
+        "inlineable", "notinline", "noinline", "opaque", "specialize", "specialise", "source", "warning", "deprecated",
+        "scc", "unpack", "nounpack", "ann", "minimal", "overlaps", "overlappable", "overlapping", "incoherent", "ctype",
+        "complete", "column",
+    ];
+    let rest = &src[p + 3..];
+    let ns = p + 3 + (rest.len() - rest.trim_start().len());
+    let mut e = ns;
+    for c in src[ns..].chars() {
+        if c.is_alphanumeric() || c == '_' {
+            e += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let name = src[ns..e].to_lowercase();
+    if KNOWN.contains(&name.as_str()) {
+        Some((name, e))
+    } else {
+        None
     }
 }
 
