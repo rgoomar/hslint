@@ -18,6 +18,7 @@ pub mod output;
 pub mod parser;
 pub mod pragmas;
 pub mod pretty;
+pub mod report;
 pub mod scope;
 pub mod span;
 pub mod unify;

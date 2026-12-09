@@ -2,6 +2,82 @@
 //! with `defaultColourPrefs`), which HLint uses to colour the code in its
 //! text output.
 
+/// Colour Haskell source as HTML with CSS classes, as HsColour's
+/// `CSS.hscolour False 1` does.
+pub fn hscolour_html(src: &str) -> String {
+    let toks = mark_defs(glue(chunk(src)).into_iter().map(|s| (classify(&s), s)).collect());
+    let mut out = String::from("<pre>");
+    for (t, s) in toks {
+        let cls = css_class(t);
+        if !cls.is_empty() {
+            out.push_str(&format!("<span class='{}'>", cls));
+        }
+        if t == TokenType::Comment {
+            render_comment(&mut out, &s);
+        } else {
+            escape(&mut out, &s);
+        }
+        if !cls.is_empty() {
+            out.push_str("</span>");
+        }
+    }
+    out.push_str("</pre>");
+    out
+}
+
+fn css_class(t: TokenType) -> &'static str {
+    use TokenType::*;
+    match t {
+        Keyword => "hs-keyword",
+        Keyglyph => "hs-keyglyph",
+        Layout => "hs-layout",
+        Comment => "hs-comment",
+        Conid => "hs-conid",
+        Varid => "hs-varid",
+        Conop => "hs-conop",
+        Varop => "hs-varop",
+        String => "hs-str",
+        Char => "hs-chr",
+        Number => "hs-num",
+        Cpp => "hs-cpp",
+        Error => "hs-sel",
+        Definition => "hs-definition",
+        Space => "",
+    }
+}
+
+/// HsColour's HTML `escape`.
+fn escape(out: &mut std::string::String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// `renderComment`: links in comments become hyperlinks.
+fn render_comment(out: &mut std::string::String, s: &str) {
+    let mut s = s;
+    while !s.is_empty() {
+        if s.starts_with("http://") {
+            let is_url = |c: char| is_alpha_num(c) || ":/?#[]@!$&'()*+,;=-._~%".contains(c);
+            let n = s.find(|c: char| !is_url(c)).unwrap_or(s.len());
+            let link = &s[..n];
+            out.push_str(&format!("<a href=\"{}\">", link));
+            escape(out, link);
+            out.push_str("</a>");
+            s = &s[n..];
+        } else {
+            let c = s.chars().next().unwrap();
+            escape(out, &s[..c.len_utf8()]);
+            s = &s[c.len_utf8()..];
+        }
+    }
+}
+
 /// Colour Haskell source with ANSI escape codes, as `hscolour
 /// defaultColourPrefs` does.
 pub fn hscolour(src: &str) -> String {

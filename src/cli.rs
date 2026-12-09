@@ -39,6 +39,13 @@ pub struct Cmd {
     pub color: Option<String>,
     pub help: bool,
     pub version: bool,
+    pub reports: Vec<String>,
+    pub git: bool,
+    pub default: bool,
+    pub refactor: bool,
+    pub refactor_options: String,
+    pub with_refactor: String,
+    pub quiet: bool,
 }
 
 const HELP: &str = "hslint-rs: a fast HLint-compatible Haskell linter
@@ -62,7 +69,13 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
      --json                 Display hint data as JSON
      --cc                   Display hint data as Code Climate Issues
      --sarif                Display hint data as SARIF
+  -r --report[=FILE]        Generate a report in HTML
+  -g --git                  Run on files tracked by git
+  -d --default              Print a default file to stdout
      --serialise            Serialise hint data for consumption by apply-refact
+     --refactor             Automatically invoke `refactor` to apply hints
+     --refactor-options=OPTIONS  Options to pass to the `refactor` executable
+     --with-refactor=ITEM   Give the path to refactor
      --no-summary           Do not show summary information
   -o --only=HINT            Specify which hints explicitly
      --no-exit-code         Do not give a negative exit if hints
@@ -71,6 +84,7 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
   -c --colour[=always/never/auto]  Color output
   -? --help                 Display help message
   -V --version              Print version information
+  -q --quiet                Print nothing except the output
 ";
 
 /// Flags that take a value, with their short names.
@@ -86,7 +100,6 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
     ("cpp-file", None),
     ("only", Some('o')),
     ("ignore-glob", None),
-    ("report", Some('r')),
     ("find", Some('f')),
     ("datadir", None),
     ("refactor-options", None),
@@ -94,7 +107,7 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
 ];
 
 /// Flags that take an optional value.
-const OPT_FLAGS: &[(&str, Option<char>)] = &[("threads", Some('j')), ("colour", Some('c')), ("color", None)];
+const OPT_FLAGS: &[(&str, Option<char>)] = &[("threads", Some('j')), ("colour", Some('c')), ("color", None), ("report", Some('r'))];
 
 /// Flags without a value.
 const BOOL_FLAGS: &[(&str, Option<char>)] = &[
@@ -137,6 +150,9 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
             cmd.threads = if v.is_empty() { 0 } else { v.parse().map_err(|_| format!("Could not read as type Int: {:?}", v))? }
         }
         "colour" | "color" => cmd.color = Some(if v.is_empty() { "always".to_string() } else { v }),
+        "report" => cmd.reports.push(if v.is_empty() { "report.html".to_string() } else { v }),
+        "refactor-options" => cmd.refactor_options = v,
+        "with-refactor" => cmd.with_refactor = v,
         _ => {}
     }
     Ok(())
@@ -157,6 +173,10 @@ fn set_bool(cmd: &mut Cmd, name: &str) {
         "timing" => cmd.timing = true,
         "help" => cmd.help = true,
         "version" => cmd.version = true,
+        "git" => cmd.git = true,
+        "default" => cmd.default = true,
+        "refactor" => cmd.refactor = true,
+        "quiet" => cmd.quiet = true,
         _ => {}
     }
 }
@@ -188,9 +208,15 @@ pub fn parse_args(args: &[String]) -> Result<Cmd, String> {
                 }
                 flags.iter().filter(|(n, _)| n.starts_with(name)).map(|(n, _)| n.to_string()).collect()
             };
-            let vf = matches(VALUE_FLAGS);
-            let of = matches(OPT_FLAGS);
-            let bf = matches(BOOL_FLAGS);
+            let mut vf = matches(VALUE_FLAGS);
+            let mut of = matches(OPT_FLAGS);
+            let mut bf = matches(BOOL_FLAGS);
+            // an exact name wins over prefixes of longer names
+            if vf.iter().chain(of.iter()).chain(bf.iter()).any(|n| n == name) {
+                vf.retain(|n| n == name);
+                of.retain(|n| n == name);
+                bf.retain(|n| n == name);
+            }
             let total = vf.len() + of.len() + bf.len();
             if total == 0 {
                 return Err(format!("Unknown flag: --{}", name));
@@ -623,37 +649,127 @@ pub fn run(args: Vec<String>) -> i32 {
         println!("hslint-rs v{}, compatible with HLint v3.10", env!("CARGO_PKG_VERSION"));
         return 0;
     }
+    let cmd = match add_git_files(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("hslint-rs: {}", e);
+            return 1;
+        }
+    };
+    if cmd.default {
+        return print_default(&args, cmd);
+    }
     if cmd.files.is_empty() {
         print!("{}", HELP);
         return 0;
     }
-    let (cmd, settings) = match read_all_settings(&args, cmd) {
+    let ideas = match lint(&args, &cmd) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{}", e);
             return 1;
         }
     };
-    let flags = match parse_flags(&cmd, &settings) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("{}", e);
-            return 1;
+    let (cmd, ideas) = ideas;
+    if cmd.json {
+        println!("{}", show_ideas_json(&ideas));
+    } else if cmd.cc {
+        print!("{}", crate::output::show_cc(&ideas));
+    } else if cmd.sarif {
+        print!("{}", crate::output::show_sarif(&ideas));
+    } else if cmd.serialise {
+        println!("{}", serialise(&ideas));
+    } else if cmd.refactor {
+        if let Err(code) = refactor(&cmd, &ideas) {
+            return code;
         }
-    };
-    let mut files = Vec::new();
-    for f in &cmd.files {
-        match resolve_file(&cmd, f) {
-            Ok(xs) => files.extend(xs),
-            Err(e) => {
-                eprintln!("{}", e);
+    } else {
+        let colour = use_colour(cmd.color.as_deref());
+        let mut out = String::new();
+        if !cmd.quiet {
+            for i in &ideas {
+                out.push_str(&if colour { i.show_ansi() } else { i.show_text() });
+                out.push('\n');
+            }
+        }
+        for r in &cmd.reports {
+            if !cmd.quiet {
+                out.push_str(&format!("Writing report to {} ...\n", r));
+            }
+            if let Err(e) = std::fs::write(r, crate::report::report(&ideas)) {
+                print!("{}", out);
+                eprintln!("hslint-rs: {}: {}", r, e);
                 return 1;
             }
         }
+        if !cmd.no_summary && !cmd.quiet {
+            out.push_str(&summary(&ideas));
+        }
+        print!("{}", out);
+    }
+    if crate::hint::hint_timing() {
+        crate::hint::print_hint_times();
+    }
+    if cmd.timing {
+        println!("Took {:.2}s", start.elapsed().as_secs_f64());
+    }
+    if !cmd.no_exit_code && !ideas.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+/// The summary lines: the number of errors and hints.
+fn summary(ideas: &[Idea]) -> String {
+    let errors = ideas.iter().filter(|i| i.severity == Severity::Error).count();
+    let hints_n = ideas.len() - errors;
+    let fmt = |n: usize, name: &str| if n == 0 { format!("No {}s\n", name) } else { format!("{} {}{}\n", n, name, if n == 1 { "" } else { "s" }) };
+    let mut out = String::new();
+    if errors > 0 {
+        out.push_str(&fmt(errors, "error"));
+    }
+    if !(errors > 0 && hints_n == 0) {
+        out.push_str(&fmt(hints_n, "hint"));
+    }
+    out
+}
+
+/// The `--serialise` output: each idea shown, with its refactorings.
+fn serialise(ideas: &[Idea]) -> String {
+    let parts: Vec<String> =
+        ideas.iter().map(|i| format!("({},{})", crate::pretty::ppr::show_string(&i.show_text()), show_refactorings(&i.refactorings))).collect();
+    format!("[{}]", parts.join(","))
+}
+
+/// `--git`: add the files git tracks (or does not ignore) with the
+/// extensions being searched.
+fn add_git_files(mut cmd: Cmd) -> Result<Cmd, String> {
+    if !cmd.git {
+        return Ok(cmd);
+    }
+    let exts: Vec<String> = if cmd.extension.is_empty() { vec!["hs".into(), "lhs".into()] } else { cmd.extension.clone() };
+    let mut args = vec!["ls-files".to_string(), "--cached".into(), "--others".into(), "--exclude-standard".into()];
+    args.extend(exts.iter().map(|e| format!("*.{}", e)));
+    let out = std::process::Command::new("git").args(&args).output().map_err(|_| "Could not find git".to_string())?;
+    if !out.status.success() {
+        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    cmd.files.extend(String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()));
+    Ok(cmd)
+}
+
+/// Lint the files of a command, returning the command after the settings
+/// files' arguments are applied, and the ideas to show.
+fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
+    let (cmd, settings) = read_all_settings(args, cmd.clone())?;
+    let flags = parse_flags(&cmd, &settings)?;
+    let mut files = Vec::new();
+    for f in &cmd.files {
+        files.extend(resolve_file(&cmd, f)?);
     }
     if files.is_empty() {
-        eprintln!("No files found");
-        return 1;
+        return Err("No files found".to_string());
     }
     let mut hints = Hints::new(&settings);
     hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
@@ -683,50 +799,124 @@ pub fn run(args: Vec<String>) -> i32 {
             })
             .collect()
     });
-    let ideas: Vec<Idea> = results.into_iter().flatten().collect();
-    if cmd.json {
-        println!("{}", show_ideas_json(&ideas));
-    } else if cmd.cc {
-        print!("{}", crate::output::show_cc(&ideas));
-    } else if cmd.sarif {
-        print!("{}", crate::output::show_sarif(&ideas));
-    } else if cmd.serialise {
-        let parts: Vec<String> = ideas
-            .iter()
-            .map(|i| format!("({},{})", crate::pretty::ppr::show_string(&i.show_text()), show_refactorings(&i.refactorings)))
-            .collect();
-        println!("[{}]", parts.join(","));
+    let mut cmd = cmd;
+    cmd.files = files;
+    Ok((cmd, results.into_iter().flatten().collect()))
+}
+
+/// The default configuration file, `data/default.yaml`.
+pub const DEFAULT_YAML: &str = include_str!("../data/default.yaml");
+
+/// `--default`: print a default configuration file, ignoring the hints
+/// the given files trigger.
+fn print_default(args: &[String], cmd: Cmd) -> i32 {
+    let ideas = if cmd.files.is_empty() {
+        Vec::new()
     } else {
-        let colour = use_colour(cmd.color.as_deref());
-        let mut out = String::new();
-        for i in &ideas {
-            out.push_str(&if colour { i.show_ansi() } else { i.show_text() });
+        let mut quiet = cmd;
+        quiet.json = false;
+        quiet.serialise = false;
+        quiet.refactor = false;
+        match lint(args, &quiet) {
+            Ok((_, ideas)) => ideas,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 1;
+            }
+        }
+    };
+    let mut names: Vec<&str> = ideas.iter().map(|i| i.hint.as_str()).collect();
+    names.sort();
+    if names.is_empty() {
+        print!("{}", DEFAULT_YAML);
+        return 0;
+    }
+    // `splitOn ["",""]` on the lines of the file
+    let lines: Vec<&str> = DEFAULT_YAML.lines().collect();
+    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].is_empty() && lines.get(i + 1).is_some_and(|l| l.is_empty()) {
+            groups.push(Vec::new());
+            i += 2;
+        } else {
+            groups.last_mut().unwrap().push(lines[i].to_string());
+            i += 1;
+        }
+    }
+    let mut triggered = vec!["# Warnings currently triggered by your code".to_string()];
+    let mut k = 0;
+    while k < names.len() {
+        let n = names[k..].iter().take_while(|x| **x == names[k]).count();
+        let count = if n == 1 { "1 hint".to_string() } else { format!("{} hints", n) };
+        triggered.push(format!("- ignore: {{name: {}}} # {}", crate::pretty::ppr::show_string(names[k]), count));
+        k += n;
+    }
+    groups.insert(1, triggered);
+    let mut out = String::new();
+    for (gi, g) in groups.iter().enumerate() {
+        if gi > 0 {
+            out.push_str("\n\n");
+        }
+        for l in g {
+            out.push_str(l);
             out.push('\n');
         }
-        if !cmd.no_summary {
-            let errors = ideas.iter().filter(|i| i.severity == Severity::Error).count();
-            let hints_n = ideas.len() - errors;
-            let fmt = |n: usize, name: &str| if n == 0 { format!("No {}s", name) } else { format!("{} {}{}", n, name, if n == 1 { "" } else { "s" }) };
-            if errors > 0 {
-                out.push_str(&fmt(errors, "error"));
-                out.push('\n');
-            }
-            if !(errors > 0 && hints_n == 0) {
-                out.push_str(&fmt(hints_n, "hint"));
-                out.push('\n');
-            }
+    }
+    print!("{}", out);
+    0
+}
+
+/// `handleRefactoring`: run apply-refact's `refactor` on each file with its
+/// ideas.
+fn refactor(cmd: &Cmd, ideas: &[Idea]) -> Result<(), i32> {
+    let exe = if cmd.with_refactor.is_empty() { "refactor" } else { cmd.with_refactor.as_str() };
+    let version = std::process::Command::new(exe).arg("--version").output();
+    let version = match version {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        Err(_) => {
+            eprintln!(
+                "hslint-rs: Could not find 'refactor' executable\nTried to find '{}' on the PATH\n'refactor' is provided by the 'apply-refact' package and has to be installed\n<https://github.com/mpickering/apply-refact>",
+                exe
+            );
+            return Err(1);
         }
-        print!("{}", out);
+    };
+    let parts: Vec<u64> = version.trim_start_matches('v').split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    if parts < vec![0, 9, 1, 0] {
+        eprintln!("hslint-rs: Your version of refactor is too old, please install apply-refact 0.9.1.0 or later. Apply-refact can be installed from Cabal or Stack.");
+        return Err(1);
     }
-    if crate::hint::hint_timing() {
-        crate::hint::print_hint_times();
-    }
-    if cmd.timing {
-        println!("Took {:.2}s", start.elapsed().as_secs_f64());
-    }
-    if !cmd.no_exit_code && !ideas.is_empty() {
+    let (_, enabled, disabled) = get_extensions(&cmd.language).map_err(|e| {
+        eprintln!("{}", e);
         1
-    } else {
-        0
+    })?;
+    for file in &cmd.files {
+        let file_ideas: Vec<Idea> = ideas.iter().filter(|i| &*i.span.file == file.as_str()).cloned().collect();
+        let tmp = std::env::temp_dir().join(format!("hslint-rs-refact-{}-{}", std::process::id(), file.replace('/', "_")));
+        if std::fs::write(&tmp, serialise(&file_ideas)).is_err() {
+            eprintln!("hslint-rs: could not write {}", tmp.display());
+            return Err(1);
+        }
+        let mut args = vec![file.clone(), "-v0".to_string()];
+        args.extend(cmd.refactor_options.split_whitespace().map(|s| s.to_string()));
+        args.push("--refact-file".to_string());
+        args.push(tmp.display().to_string());
+        for e in &enabled {
+            args.push("-X".to_string());
+            args.push(e.show().to_string());
+        }
+        for e in &disabled {
+            args.push("-X".to_string());
+            args.push(format!("No{}", e.show()));
+        }
+        let status = std::process::Command::new(exe).args(&args).status();
+        let _ = std::fs::remove_file(&tmp);
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => return Err(s.code().unwrap_or(1)),
+            Err(_) => return Err(1),
+        }
     }
+    Ok(())
 }
