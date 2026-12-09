@@ -732,9 +732,9 @@ impl<'a> Parser<'a> {
             if let IEWrappedName::Name(n) = &w.node {
                 if matches!(n.node.ns, NameSpace::Var) && !n.node.exact {
                     let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
-                    let mut msg = format!("Expecting a type constructor but found a variable, `{}'.", shown);
+                    let mut msg = format!("Expecting a type constructor but found a variable, {}.", ascii_quotes(&shown));
                     if n.node.is_sym() {
-                        msg.push_str(&format!("\nIf `{}' is a type constructor then enable ExplicitNamespaces and use the 'type' keyword.", shown));
+                        msg.push_str(&format!("\nIf {} is a type constructor then enable ExplicitNamespaces and use the 'type' keyword.", ascii_quotes(&shown)));
                     }
                     return Err(ParseError::new(w.span, 18208, msg));
                 }
@@ -943,7 +943,7 @@ impl<'a> Parser<'a> {
                     loc: t.span.start(),
                     end: t.span.end(),
                     file: t.span.file,
-                    msg: format!("Parse error: `{}'\nVersion number or non-alphanumeric character in package name", s),
+                    msg: format!("Parse error: {}\nVersion number or non-alphanumeric character in package name", ascii_quotes(&s)),
                     code: 21926,
                 });
             }

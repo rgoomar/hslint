@@ -7,6 +7,12 @@ use crate::ast::*;
 use crate::exts::Ext;
 use crate::span::Span;
 
+/// GHC's `cmdFail`.
+fn cmd_fail<T>(span: Span, d: crate::pretty::doc::Doc) -> PResult<T> {
+    let d = crate::pretty::doc::hang(crate::pretty::doc::text("Parse error in command:"), 2, d);
+    Err(ParseError { span, msg: crate::pretty::ppr::show_msg(d), code: 3790 })
+}
+
 /// GHC's `PsErrParseErrorInCmd`.
 fn cmd_err<T>(e: &LExpr) -> PResult<T> {
     use crate::pretty::doc::{beside, hang, text, vcat};
@@ -318,16 +324,16 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
         Expr::FunArr(Some(m), ..) => {
             // `mkHsMultPV` comes before the arrow
             let at = Span { sc: m.span.sc - 1, ..m.span };
-            err(at, 32181, format!("Illegal multiplicity annotation in pattern: `%{}'\nType syntax in patterns isn't supported at the time", show_expr(m)))
+            err(at, 32181, format!("Illegal multiplicity annotation in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&format!("%{}", show_expr(m)))))
         }
-        Expr::FunArr(..) => err(span, 32181, format!("Illegal function arrow in pattern: `{}'\nType syntax in patterns isn't supported at the time", show_expr(e))),
-        Expr::ForAll(..) => err(span, 32181, format!("Illegal forall telescope in pattern: `{}'\nType syntax in patterns isn't supported at the time", show_expr(e))),
+        Expr::FunArr(..) => err(span, 32181, format!("Illegal function arrow in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&show_expr(e)))),
+        Expr::ForAll(..) => err(span, 32181, format!("Illegal forall telescope in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&show_expr(e)))),
         Expr::Qual(ctx, _) => {
             let c = match ctx.node.as_slice() {
                 [x] => show_expr(x),
                 xs => format!("({})", xs.iter().map(show_expr).collect::<Vec<_>>().join(", ")),
             };
-            err(ctx.span, 32181, format!("Illegal constraint context in pattern: `{}'\nType syntax in patterns isn't supported at the time", c))
+            err(ctx.span, 32181, format!("Illegal constraint context in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&c)))
         }
         _ => err(span, 4584, crate::pretty::ppr::msg_with("Expression syntax in pattern:", crate::pretty::ppr::ppr_lexpr(e))),
     }
@@ -386,7 +392,7 @@ fn in_pat_error<T>(span: Span, e: &LExpr, cx: &Cx) -> PResult<T> {
     let mut body = ppr_pat_builder(e);
     if let Some(fun) = cx.fun {
         let name = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(fun));
-        body = beside_sp(body, text(&format!("In a function binding for the `{}' operator.", name)));
+        body = beside_sp(body, text(&format!("In a function binding for the {} operator.", crate::parser::ascii_quotes(&name))));
         if fun.occ == "@" && fun.qual.is_none() {
             body = vcat(vec![body, text("Perhaps you meant an as-pattern, which must not be surrounded by whitespace")]);
         }
@@ -510,7 +516,7 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
                 let mut body = hsep(vec![ppr_pat_builder(&l), ppr_rdr(&opn.node), ppr_pat_builder(&r)]);
                 if let Some(fun) = cx.fun {
                     let name = crate::pretty::ppr::show(&ppr_rdr(fun));
-                    body = beside_sp(body, text(&format!("In a function binding for the `{}' operator.", name)));
+                    body = beside_sp(body, text(&format!("In a function binding for the {} operator.", crate::parser::ascii_quotes(&name))));
                 }
                 return err(span, 7626, crate::pretty::ppr::msg_with("Parse error in pattern:", body));
             }
@@ -585,6 +591,8 @@ pub fn is_fun_lhs(e: &LExpr) -> Option<FunLhs> {
 }
 
 pub fn expr_to_cmd(e: LExpr) -> PResult<LCmd> {
+    use crate::pretty::doc::{beside, beside_sp as sp, text};
+    use crate::pretty::ppr::ppr_cmd;
     let span = e.span;
     let top = |c: LExpr| -> PResult<LCmdTop> {
         let s = c.span;
@@ -606,8 +614,32 @@ pub fn expr_to_cmd(e: LExpr) -> PResult<LCmd> {
         Expr::Let(b, body) => Cmd::Let(b, bx(expr_to_cmd(*body)?)),
         Expr::Lam(v, mg) => Cmd::Lam(v, cmd_mg(mg)?),
         Expr::Case(scrut, mg) => Cmd::Case(scrut, cmd_mg(mg)?),
-        Expr::Do(DoFlavour::DoExpr(Some(m)), stmts, a) => return cmd_err(&Located::new(span, Expr::Do(DoFlavour::DoExpr(Some(m)), stmts, a))),
-        Expr::Do(_, stmts, _) => Cmd::Do(Located::new(stmts.span, cmd_stmts(stmts.node)?)),
+        Expr::Do(DoFlavour::DoExpr(None), stmts, _) => Cmd::Do(Located::new(stmts.span, cmd_stmts(stmts.node)?)),
+        // `cmdFail` after the operand is built as a command
+        Expr::ExprWithTySig(x, sig) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, sp(sp(ppr_cmd(&c), text("::")), crate::pretty::ppr::ppr_sig_type(&sig)));
+        }
+        Expr::AppType(x, ty) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, beside(sp(ppr_cmd(&c), text("@")), crate::pretty::ppr::ppr_ltype(&ty)));
+        }
+        Expr::NegApp(x) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, beside(text("-"), ppr_cmd(&c)));
+        }
+        Expr::PBang(x) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, beside(text("!"), ppr_cmd(&c)));
+        }
+        Expr::PLazy(x) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, beside(text("~"), ppr_cmd(&c)));
+        }
+        Expr::PAs(n, x) => {
+            let c = expr_to_cmd(*x)?;
+            return cmd_fail(span, beside(beside(crate::pretty::ppr::ppr_prefix_occ(&n.node), text("@")), ppr_cmd(&c)));
+        }
         other => return cmd_err(&Located::new(span, other)),
     };
     Ok(Located::new(span, node))

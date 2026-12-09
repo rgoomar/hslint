@@ -628,22 +628,15 @@ impl<'a> Parser<'a> {
                     v.push(Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name: None, kind: None }));
                 }
                 Tok::OParen => {
-                    let s = self.snapshot();
+                    // binders follow `forall`, so `(' starts one
                     self.advance()?;
                     let name = if *self.t() == Tok::Underscore {
                         self.advance()?;
                         None
-                    } else if Self::tyvarid_text(self.t()).is_some() {
-                        Some(self.varid(NameSpace::TvName)?)
                     } else {
-                        self.restore(s);
-                        break;
+                        Some(self.varid(NameSpace::TvName)?)
                     };
-                    if *self.t() != Tok::DColon {
-                        self.restore(s);
-                        break;
-                    }
-                    self.advance()?;
+                    self.expect(Tok::DColon)?;
                     let k = self.ctype()?;
                     self.expect(Tok::CParen)?;
                     v.push(Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name, kind: Some(k) }));

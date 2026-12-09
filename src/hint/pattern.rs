@@ -67,6 +67,13 @@ fn as_pattern(d: &LDecl) -> Vec<Pattern<'_>> {
             self.0.push(&b.node);
             walk_bind(self, b)
         }
+        // declarations in quotes
+        fn visit_decl(&mut self, d: &'a LDecl) {
+            if let Decl::Val(b) = &d.node {
+                self.0.push(b);
+            }
+            crate::visit::walk_decl(self, d)
+        }
     }
     let mut c = C(Vec::new());
     crate::visit::walk_decl(&mut c, d);

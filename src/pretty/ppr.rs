@@ -706,10 +706,20 @@ fn ppr_cmd_match(herald: Doc, m: &Located<CmdMatch>) -> Doc {
     sep(vec![hsep(hd), nest(2, vcat(rhs))])
 }
 
-fn ppr_cmd(c: &LCmd) -> Doc {
+pub fn ppr_cmd(c: &LCmd) -> Doc {
     match &c.node {
         Cmd::Par(c) => parens(ppr_cmd(c)),
-        Cmd::App(c, e) => hang(ppr_cmd(c), 2, ppr_lexpr(e)),
+        Cmd::App(..) => {
+            // `collect_args`
+            let mut args = Vec::new();
+            let mut f = c;
+            while let Cmd::App(g, e) = &f.node {
+                args.push(ppr_lexpr(e));
+                f = g;
+            }
+            args.reverse();
+            hang(ppr_cmd(f), 2, sep(args))
+        }
         Cmd::ArrApp(f, a, ho, ltr) => {
             let (l, r) = if *ltr { (f, a) } else { (a, f) };
             let op = match (ho, ltr) {

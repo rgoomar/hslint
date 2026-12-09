@@ -599,18 +599,34 @@ impl<'a> Parser<'a> {
     pub fn pat(&mut self) -> PResult<LPat> {
         let start = self.start();
         let e = self.exp()?;
-        let p = self.expr_to_pat(e)?;
-        if *self.t() == Tok::Semi && self.lex.exts.has(Ext::OrPatterns) {
-            // orpats
-            let mut ps = vec![p];
-            while *self.t() == Tok::Semi {
-                self.advance()?;
-                let e = self.exp()?;
-                ps.push(self.expr_to_pat(e)?);
-            }
-            return Ok(Located::new(self.span_from(start), Pat::Or(ps)));
+        if *self.t() != Tok::Semi {
+            return self.expr_to_pat(e);
         }
-        Ok(p)
+        // `orpats`: the patterns are checked as the rule reduces, the last
+        // one first
+        let mut es = vec![e];
+        while *self.t() == Tok::Semi {
+            self.advance()?;
+            es.push(self.exp()?);
+        }
+        let ps = self.or_pats(es)?;
+        Ok(Located::new(self.span_from(start), Pat::Or(ps)))
+    }
+
+    /// The patterns of `orpats`, checked last first, and `hintOrPats`.
+    pub fn or_pats(&mut self, es: Vec<LExpr>) -> PResult<Vec<LPat>> {
+        let span = es[0].span.combine(es[es.len() - 1].span);
+        let mut ps = Vec::with_capacity(es.len());
+        for e in es.into_iter().rev() {
+            ps.push(self.expr_to_pat(e)?);
+        }
+        ps.reverse();
+        if !self.lex.exts.has(Ext::OrPatterns) {
+            let p = Located::new(span, Pat::Or(ps.clone()));
+            let msg = crate::pretty::ppr::msg_with("Illegal or-pattern:", crate::pretty::ppr::ppr_lpat(&p));
+            self.lex.nonfatal.push(crate::lexer::LexError { loc: span.start(), end: span.end(), file: span.file, msg, code: 29847 });
+        }
+        Ok(ps)
     }
 
     fn alt_rhs(&mut self) -> PResult<GRHSs> {
@@ -1134,15 +1150,12 @@ impl<'a> Parser<'a> {
             self.expect(Tok::CParen)?;
             return Ok(Located::new(self.span_from(start), Expr::Projection(fields)));
         }
-        // (->)
+        // (->): nothing else starts with an arrow
         if *self.t() == Tok::RArrow {
-            let nx = self.peek2()?;
-            if nx.tok == Tok::CParen {
-                self.advance()?;
-                self.advance()?;
-                let span = self.span_from(start);
-                return Ok(Located::new(span, Expr::Var(Located::new(span, RdrName::exact("->", NameSpace::TcClsName)))));
-            }
+            self.advance()?;
+            self.expect(Tok::CParen)?;
+            let span = self.span_from(start);
+            return Ok(Located::new(span, Expr::Var(Located::new(span, RdrName::exact("->", NameSpace::TcClsName)))));
         }
         // (op) or right section (op e)
         if self.is_qop_start() {
@@ -1206,11 +1219,7 @@ impl<'a> Parser<'a> {
                     self.advance()?;
                     ps.push(self.exp2()?);
                 }
-                // `orpats` checks each element as a pattern when it is
-                // reduced, the last element first
-                for p in ps.iter().rev() {
-                    self.expr_to_pat(p.clone())?;
-                }
+                self.or_pats(ps.clone())?;
                 self.expect(Tok::CParen)?;
                 let span = self.span_from(start);
                 let inner_span = ps.first().unwrap().span.combine(ps.last().unwrap().span);
@@ -1403,7 +1412,10 @@ impl<'a> Parser<'a> {
                 let start = self.start();
                 self.advance()?;
                 let stmts = std::mem::take(&mut v);
-                let st = if *self.t() == Tok::Group {
+                // `then group` needs `by` or `using` next; otherwise `group`
+                // is a variable
+                let group = *self.t() == Tok::Group && matches!(self.peek2()?.tok, Tok::By | Tok::Using);
+                let st = if group {
                     self.advance()?;
                     if *self.t() == Tok::By {
                         self.advance()?;

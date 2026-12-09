@@ -2352,7 +2352,7 @@ impl<'a> Lexer<'a> {
                 // `tok_prim_num_ext` with an unknown suffix: `srcParseFail`
                 let text = self.src[self.pos..q].to_string();
                 self.bump_n(q - self.pos);
-                return self.err_code(start, self.loc(), 58481, format!("parse error on input `{}'", text));
+                return self.err_code(start, self.loc(), 58481, format!("parse error on input {}", crate::parser::ascii_quotes(&text)));
             }
         }
         let underscores = !exts.has(Ext::NumericUnderscores) && self.src[self.pos..end].contains('_');
@@ -2580,84 +2580,248 @@ impl<'a> Lexer<'a> {
 
     fn lex_multiline_string(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
         self.bump_n(3);
-        // in the leading whitespace of a line, where tabs are allowed
-        let mut line_start = false;
-        loop {
-            match self.char_at(self.pos) {
-                None => {
-                    // `checkSmartQuotes`: the first double smart quote,
-                    // skipping escapes
-                    let mut l = start;
-                    let mut it = self.src[sb..].chars();
-                    while let Some(c) = it.next() {
-                        if c == '\\' {
-                            l = advance_loc(l, c);
-                            if let Some(d) = it.next() {
-                                l = advance_loc(l, d);
-                            }
-                            continue;
-                        }
-                        if is_double_smart_quote(c) {
-                            return self.smart_quote_error(c, l);
-                        }
-                        l = advance_loc(l, c);
-                    }
-                    let here = self.loc();
-                    return self.err_code(here, here, 21231, "lexical error at end of input");
+        // GHC 9.12's `tok_string_multi` runs `alexScan` in the
+        // `string_multi_content` state, where the rules without a start code
+        // (whitespace and line comments) also apply. A comment can run over
+        // the closing quotes.
+        let mut p = self.pos;
+        let content_end = loop {
+            let a = match self.ml_content_len(p) {
+                Ok(e) => e - p,
+                Err(at) => {
+                    self.advance_to(at);
+                    let d = self.char_at(at).unwrap_or('0');
+                    return self.escape_range_error(d);
                 }
-                Some('"') if self.src[self.pos..].starts_with("\"\"\"") => {
-                    self.bump_n(3);
-                    break;
-                }
-                Some('\\') => {
-                    let here = self.loc();
-                    let save = self.snapshot();
-                    self.bump();
-                    if self.char_at(self.pos).is_some_and(is_gap_white) {
-                        // a string gap: whitespace up to the closing backslash
-                        while self.char_at(self.pos).is_some_and(is_gap_white) {
-                            self.bump();
-                        }
-                        if self.char_at(self.pos) == Some('\\') {
-                            self.bump();
-                            continue;
-                        }
-                    } else if self.char_at(self.pos) == Some('&') {
-                        self.bump();
-                        line_start = false;
-                        continue;
-                    } else if self.lex_escape()?.is_some() {
-                        line_start = false;
-                        continue;
-                    }
-                    // no rule matches at the backslash
-                    self.restore(save);
-                    return self.err_code(here, here, 21231, "lexical error at character '\\\\'");
-                }
-                Some('\n') => {
-                    self.bump();
-                    line_start = true;
-                }
-                Some(' ') => {
-                    self.bump();
-                }
-                Some('\t') if line_start => {
-                    self.bump();
-                }
-                Some('\t') => {
-                    let here = self.loc();
-                    return self.err_code(here, here, 21231, "lexical error at character '\\t'");
-                }
-                Some(_) => {
-                    self.bump();
-                    line_start = false;
+            };
+            let mut best = (a, 12u8, false);
+            if let Some(b) = self.ml_bare_quotes_len(p) {
+                if b > best.0 {
+                    best = (b, 13, false);
                 }
             }
-        }
+            if let Some((len, rule, skip)) = self.ml_global_rule(p) {
+                if len > best.0 || (len == best.0 && rule < best.1) {
+                    best = (len, rule, skip);
+                }
+            }
+            let (len, _, skip) = best;
+            if skip {
+                p += len;
+                continue;
+            }
+            let i1 = p + len;
+            if self.src[i1..].starts_with("\"\"\"") {
+                break i1;
+            }
+            if i1 >= self.src.len() {
+                // `checkSmartQuotes`: the first double smart quote,
+                // skipping escapes
+                let mut l = start;
+                let mut it = self.src[sb..].chars();
+                while let Some(c) = it.next() {
+                    if c == '\\' {
+                        l = advance_loc(l, c);
+                        if let Some(d) = it.next() {
+                            l = advance_loc(l, d);
+                        }
+                        continue;
+                    }
+                    if is_double_smart_quote(c) {
+                        return self.smart_quote_error(c, l);
+                    }
+                    l = advance_loc(l, c);
+                }
+                self.advance_to(i1);
+                let here = self.loc();
+                return self.err_code(here, here, 21231, "lexical error at end of input");
+            }
+            if len == 0 || self.byte_at(i1) == b'\t' {
+                self.advance_to(i1);
+                return self.lex_fail(self.loc());
+            }
+            p = i1;
+        };
+        self.advance_to(content_end + 3);
         let src = &self.src[sb..self.pos];
         let body = &src[3..src.len() - 3];
         let decoded = process_multiline_string(body);
         Ok(self.make(Tok::StringMulti(Str::from(src), decoded), start, sb))
+    }
+
+    /// Move forward to byte offset `p`, keeping the location.
+    fn advance_to(&mut self, p: usize) {
+        while self.pos < p {
+            self.bump();
+        }
+    }
+
+    /// The end of the longest match of the multiline string content rule,
+    /// `@stringchar* ($nl ([\  $tab] | @gap)* @stringchar*)*`, from `p`; or
+    /// where a numeric escape goes out of range.
+    fn ml_content_len(&self, p: usize) -> Result<usize, usize> {
+        let mut q = p;
+        // after a newline, where tabs may come before the text
+        let mut indent = false;
+        while let Some(c) = self.char_at(q) {
+            match c {
+                '\n' | '\r' | '\x0c' => {
+                    q += 1;
+                    indent = true;
+                }
+                ' ' => q += 1,
+                '\t' if indent => q += 1,
+                '\\' => {
+                    if let Some(e) = self.gap_end(q) {
+                        q = e;
+                    } else {
+                        match self.escape_end(q)? {
+                            Some(e) => {
+                                q = e;
+                                indent = false;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                '"' => break,
+                c if is_graphic(c) || (!c.is_ascii() && uni_class(c) == UniClass::Space) => {
+                    q += c.len_utf8();
+                    indent = false;
+                }
+                _ => break,
+            }
+        }
+        Ok(q)
+    }
+
+    /// `@gap` at `p` (a backslash): its end.
+    fn gap_end(&self, p: usize) -> Option<usize> {
+        let mut q = p + 1;
+        let mut any = false;
+        while let Some(c) = self.char_at(q).filter(|c| is_gap_white(*c)) {
+            q += c.len_utf8();
+            any = true;
+        }
+        (any && self.byte_at(q) == b'\\').then_some(q + 1)
+    }
+
+    /// `@escape` at `p` (a backslash): the end of the longest escape, or
+    /// where a numeric escape goes out of range.
+    fn escape_end(&self, p: usize) -> Result<Option<usize>, usize> {
+        let b = |q: usize| self.byte_at(q);
+        // `@decimal`, `@octal`, `@hexadecimal`: digits with `_` between
+        let number = |q: usize, radix: u32| -> Result<Option<usize>, usize> {
+            if !(b(q) as char).is_digit(radix) {
+                return Ok(None);
+            }
+            let mut v: u32 = 0;
+            let mut e = q;
+            let mut r = q;
+            loop {
+                let d = (b(r) as char).to_digit(radix);
+                let Some(d) = d else { break };
+                v = v.saturating_mul(radix).saturating_add(d);
+                if v > 0x10FFFF {
+                    return Err(r);
+                }
+                r += 1;
+                e = r;
+                while b(r) == b'_' {
+                    r += 1;
+                }
+            }
+            Ok(Some(e))
+        };
+        match b(p + 1) {
+            b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"' | b'\'' | b'&' => Ok(Some(p + 2)),
+            b'0'..=b'9' => number(p + 1, 10),
+            b'o' => number(p + 2, 8),
+            b'x' => number(p + 2, 16),
+            b'^' => Ok(matches!(b(p + 2), b'A'..=b'Z' | b'@' | b'[' | b'\\' | b']' | b'^' | b'_').then_some(p + 3)),
+            _ => {
+                const NAMES: &[&str] = &[
+                    "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE",
+                    "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US", "SP", "DEL",
+                ];
+                let rest = &self.src[p + 1..];
+                Ok(NAMES.iter().filter(|n| rest.starts_with(*n)).map(|n| p + 1 + n.len()).max())
+            }
+        }
+    }
+
+    /// `(\" | \"\") / ([\n .] # \")`: bare quotes inside a multiline string.
+    fn ml_bare_quotes_len(&self, p: usize) -> Option<usize> {
+        let b = |q: usize| self.byte_at(q);
+        if b(p) != b'"' {
+            return None;
+        }
+        if b(p + 1) == b'"' {
+            (p + 2 < self.src.len() && b(p + 2) != b'"').then_some(2)
+        } else {
+            (p + 1 < self.src.len()).then_some(1)
+        }
+    }
+
+    /// The rules without a start code that match at `p`: the longest, as
+    /// (length, rule number, skipped). Rules whose predicate needs the
+    /// lexer state (block and Haddock comments) make GHC's `alexScan` fail,
+    /// so they are left out.
+    fn ml_global_rule(&self, p: usize) -> Option<(usize, u8, bool)> {
+        let rest = &self.src[p..];
+        let line_end = |from: usize| -> usize { self.src[from..].find('\n').map_or(self.src.len(), |e| from + e) };
+        let at_eol = |q: usize| q >= self.src.len() || self.byte_at(q) == b'\n';
+        let is_sym = |c: char| is_symbol_char(c) && !matches!(c, '_' | '"' | '\'');
+        let mut cands: Vec<(usize, u8, bool)> = Vec::new();
+        // `$white_no_nl+ ;`
+        let w: usize = rest.chars().take_while(|c| is_white_no_nl(*c)).map(char::len_utf8).sum();
+        if w > 0 {
+            cands.push((w, 0, true));
+        }
+        // `$tab`
+        if rest.starts_with('\t') {
+            cands.push((1, 1, false));
+        }
+        if rest.starts_with("--") {
+            let c2 = rest[2..].chars().next();
+            // `"-- " ~$docsym .*`
+            if rest.starts_with("-- ") {
+                if let Some(c) = rest[3..].chars().next() {
+                    if c != '\n' && !matches!(c, '|' | '^' | '*' | '$') {
+                        cands.push((line_end(p + 3) - p, 3, false));
+                    }
+                }
+            }
+            // `"--" [^$symbol \ ] .*`
+            if let Some(c) = c2 {
+                if c != '\n' && c != ' ' && !is_sym(c) {
+                    cands.push((line_end(p + 2) - p, 4, false));
+                }
+            }
+            // `"---"\-* ~$symbol .*`
+            if rest.starts_with("---") {
+                let d = p + 2 + rest[2..].bytes().take_while(|b| *b == b'-').count();
+                if let Some(c) = self.char_at(d) {
+                    if c != '\n' && !is_sym(c) {
+                        cands.push((line_end(d) - p, 6, false));
+                    }
+                }
+            }
+            // `"--"\-* / { atEOL }`
+            let d = p + 2 + rest[2..].bytes().take_while(|b| *b == b'-').count();
+            if at_eol(d) {
+                cands.push((d - p, 7, false));
+            }
+            // `"-- " / { atEOL }`
+            if rest.starts_with("-- ") && at_eol(p + 3) {
+                cands.push((3, 8, false));
+            }
+        }
+        // `$unigraphic / { isSmartQuote }`
+        if let Some(c) = rest.chars().next().filter(|c| is_smart_quote(*c)) {
+            cands.push((c.len_utf8(), 9, false));
+        }
+        cands.into_iter().max_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)))
     }
 
     fn lex_quote(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {

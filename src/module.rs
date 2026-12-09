@@ -117,8 +117,8 @@ pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
 
 fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header::FileFlags, ParseFailure> {
     let (h, herr) = crate::header::header_flags_checked(src);
-    let r = file_flags_at(base, &h);
-    if let (Ok(_), Some(e)) = (&r, herr) {
+    // a malformed header pragma is reported before the flags are checked
+    if let Some(e) = herr {
         let (line, col) = offset_loc(src, e.off);
         return Err(ParseFailure {
             file: file.to_string(),
@@ -129,6 +129,7 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
             fatal: false,
         });
     }
+    let r = file_flags_at(base, &h);
     r.map_err(|e| {
         let msg = match e {
             crate::header::FlagError::Unsupported(msg, off) => {

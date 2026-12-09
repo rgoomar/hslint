@@ -199,8 +199,8 @@ impl<'a> Parser<'a> {
                 e.span,
                 94426,
                 format!(
-                    "Invalid data constructor `{}' in type signature:\nYou can only define data constructors in data type declarations.",
-                    crate::pretty::ppr::show_expr(e)
+                    "Invalid data constructor {} in type signature:\nYou can only define data constructors in data type declarations.",
+                    crate::parser::ascii_quotes(&crate::pretty::ppr::show_expr(e))
                 ),
             )),
             Expr::Var(n) => Ok(Located::new(e.span, n.node.clone())),
@@ -926,7 +926,7 @@ impl<'a> Parser<'a> {
                         let Pat::Con(ln, details) = &lhs.node else { unreachable!() };
                         if ln.node != id.node {
                             let name = show(&crate::pretty::ppr::ppr_rdr(&id.node));
-                            return bad(24737, format!("pattern synonym 'where' clause must bind the pattern synonym's name `{}'\n{}", name, show_decl(&d)));
+                            return bad(24737, format!("pattern synonym 'where' clause must bind the pattern synonym's name {}\n{}", crate::parser::ascii_quotes(&name), show_decl(&d)));
                         }
                         let (pats, infix) = match details {
                             ConPatDetails::Prefix(_, ps) => (ps.clone(), false),
@@ -988,11 +988,15 @@ impl<'a> Parser<'a> {
     fn check_tycl_hdr(&self, t: &LType, what: &str, eq_or_where: &str) -> PResult<(LName, Vec<LTyVarBndr>, bool)> {
         use crate::pretty::ppr::{ppr_ltype, ppr_rdr, show};
         fn is_tc_name(n: &RdrName) -> bool {
+            // `(:)` is a data constructor
+            if n.exact && &*n.occ == ":" {
+                return false;
+            }
             matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym()
         }
         // `checkTyClHdr`
         let malformed = |at: Span| {
-            ParseError::new(at, 47568, format!("Malformed head of type or class declaration: {}", show(&ppr_ltype(t))))
+            ParseError::new(at, 47568, crate::pretty::ppr::msg_with("Malformed head of type or class declaration:", ppr_ltype(t)))
         };
         let mut args: Vec<TypeArg> = Vec::new();
         let mut cur = t;
@@ -1037,10 +1041,10 @@ impl<'a> Parser<'a> {
                 bad.span,
                 77878,
                 format!(
-                    "Unexpected type `{}'\nIn the {} declaration for `{}'\n{} {} declaration should have form\n  {}",
-                    show(&ppr_ltype(bad)),
+                    "Unexpected type {}\nIn the {} declaration for {}\n{} {} declaration should have form\n  {}",
+                    crate::parser::ascii_quotes(&show(&ppr_ltype(bad))),
                     what,
-                    tc,
+                    crate::parser::ascii_quotes(&tc),
                     article,
                     what,
                     form.join(" ")
@@ -1239,7 +1243,16 @@ impl<'a> Parser<'a> {
             return Err(ParseError::new(
                 self.span_from(start),
                 5380,
-                format!("A newtype must have exactly one constructor, but `{}' has {}\nIn the newtype declaration for `{}'", tc, n, tc),
+                {
+                    use crate::pretty::doc::{nest, sep, text, vcat};
+                    crate::pretty::ppr::show_msg(vcat(vec![
+                        sep(vec![
+                            text("A newtype must have exactly one constructor,"),
+                            nest(2, text(&format!("but {} has {}", crate::parser::ascii_quotes(&tc), n))),
+                        ]),
+                        text(&format!("In the newtype declaration for {}", crate::parser::ascii_quotes(&tc))),
+                    ]))
+                },
             ));
         }
         // `checkDatatypeContext`
@@ -1343,7 +1356,7 @@ impl<'a> Parser<'a> {
         let is_con = (n.node.exact && &**occ != "->") || occ.starts_with(':') || occ.starts_with('(') || occ.chars().next().is_some_and(crate::lexer::is_large) || &**occ == "[]";
         if !is_con {
             let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
-            return Err(ParseError::new(n.span, 25742, format!("Not a data constructor: `{}'", shown)));
+            return Err(ParseError::new(n.span, 25742, format!("Not a data constructor: {}", crate::parser::ascii_quotes(&shown))));
         }
         if !n.node.exact {
             n.node.ns = NameSpace::Data;
@@ -1695,7 +1708,7 @@ impl<'a> Parser<'a> {
                 for r in &roles {
                     if let Some(s) = &r.node {
                         if !matches!(&**s, "nominal" | "representational" | "phantom") {
-                            return Err(ParseError::new(r.span, 9009, format!("Illegal role name `{}'", s)));
+                            return Err(ParseError::new(r.span, 9009, format!("Illegal role name {}", crate::parser::ascii_quotes(s))));
                         }
                     }
                 }
@@ -1839,7 +1852,7 @@ impl<'a> Parser<'a> {
         let lhs = self.type_()?;
         self.expect(Tok::Equal)?;
         let rhs = self.ktype()?;
-        let (tycon, pats, infix) = split_fam_head(&lhs).ok_or_else(|| ParseError::new(lhs.span, 85316, "Malformed type family equation"))?;
+        let (tycon, pats, infix) = split_fam_head(&lhs)?;
         Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
     }
 
@@ -1857,7 +1870,7 @@ impl<'a> Parser<'a> {
             self.expect_dot()?;
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError::new(hdr.span, 85316, "Malformed data family instance"))?;
+        let (tycon, pats, infix) = split_fam_head(&hdr)?;
         let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
         self.check_data_defn(is_newtype, &mut defn, start, &tycon.node)?;
         defn.ctype = ctype;
@@ -2079,9 +2092,10 @@ fn all_name_string(i: usize) -> String {
     }
 }
 
-fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
+fn split_fam_head(t: &LType) -> Result<(LName, Vec<TypeArg>, bool), ParseError> {
     // GHC's `checkTyClHdr`
-    let is_tc = |n: &RdrName| matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym();
+    // `(:)` is a data constructor
+    let is_tc = |n: &RdrName| !(n.exact && &*n.occ == ":") && (matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym());
     let mut args = Vec::new();
     let mut cur = t;
     let mut infix = false;
@@ -2101,13 +2115,21 @@ fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
                 args.push(TypeArg::Val((**l).clone()));
                 infix = true;
                 args.reverse();
-                return Some((op.clone(), args, infix));
+                return Ok((op.clone(), args, infix));
             }
             Type::TyVar(_, n) if is_tc(&n.node) => {
                 args.reverse();
-                return Some((n.clone(), args, infix));
+                return Ok((n.clone(), args, infix));
             }
-            _ => return None,
+            Type::Tuple(TupleSort::BoxedOrConstraint, ts) if args.is_empty() => {
+                let name = format!("({})", ",".repeat(ts.len().saturating_sub(1)));
+                let args = ts.iter().map(|x| TypeArg::Val(x.clone())).collect();
+                return Ok((Located::new(cur.span, RdrName::exact(&name, NameSpace::TcClsName)), args, false));
+            }
+            _ => {
+                let msg = crate::pretty::ppr::msg_with("Malformed head of type or class declaration:", crate::pretty::ppr::ppr_ltype(t));
+                return Err(ParseError::new(cur.span, 47568, msg));
+            }
         }
     }
 }
