@@ -126,7 +126,7 @@ impl<'a> Parser<'a> {
                 msg: "parse error (possibly incorrect indentation or mismatched brackets)".to_string(),
             });
         }
-        Err(ParseError { span: self.tok.span, msg: format!("parse error on input \u{2018}{}\u{2019}", text) })
+        Err(ParseError { span: self.tok.span, msg: format!("parse error on input {}", ascii_quotes(&text)) })
     }
 
     pub fn expect(&mut self, t: Tok) -> PResult<Token> {
@@ -1032,4 +1032,14 @@ pub fn parse_decl(src: &str, exts: ExtSet) -> PResult<LDecl> {
         return p.parse_error_here();
     }
     Ok(d)
+}
+
+/// GHC's `quotes` without Unicode: `x', unless the text already starts or
+/// ends with a quote.
+pub fn ascii_quotes(s: &str) -> String {
+    if s.starts_with('\'') || s.ends_with('\'') {
+        s.to_string()
+    } else {
+        format!("`{}'", s)
+    }
 }

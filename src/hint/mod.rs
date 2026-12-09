@@ -15,6 +15,7 @@ pub mod newtype;
 pub mod numliteral;
 pub mod pattern;
 pub mod pragma;
+pub mod restrict;
 pub mod stutter;
 pub mod unsafe_;
 
@@ -54,6 +55,7 @@ pub struct Hints {
     pub rebindable_matcher: matching::Matcher,
     pub classifiers: Vec<Classify>,
     pub builtin: Vec<Builtin>,
+    pub restrictions: restrict::Restrictions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +170,13 @@ impl Hints {
                 _ => None,
             })
             .collect();
-        Hints { matcher: matching::Matcher::new(&rules), rebindable_matcher: matching::Matcher::new(&rebindable), classifiers, builtin }
+        Hints {
+            matcher: matching::Matcher::new(&rules),
+            rebindable_matcher: matching::Matcher::new(&rebindable),
+            classifiers,
+            builtin,
+            restrictions: restrict::Restrictions::new(settings),
+        }
     }
 }
 
@@ -571,6 +579,7 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
             Builtin::Import => out.extend(import::import_hint(ctx)),
             Builtin::Pragma => out.extend(pragma::pragma_hint(ctx)),
             Builtin::Comment => out.extend(comment::comment_hint(ctx)),
+            Builtin::Restrict => out.extend(restrict::restrict_hint(ctx, &hints.restrictions)),
             _ => {}
         }
     }

@@ -634,7 +634,18 @@ pub fn run(args: Vec<String>) -> i32 {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(64 * 1024 * 1024).build().expect("thread pool");
     let results: Vec<Vec<Idea>> = pool.install(|| {
         use rayon::prelude::*;
-        files.par_iter().map(|f| lint_file(&flags, &settings, &hints, f).into_iter().filter(|i| keep(i)).collect()).collect()
+        let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();
+        files
+            .par_iter()
+            .map(|f| {
+                let t = std::time::Instant::now();
+                let r: Vec<Idea> = lint_file(&flags, &settings, &hints, f).into_iter().filter(|i| keep(i)).collect();
+                if timing {
+                    eprintln!("TIMING {:.3} {}", t.elapsed().as_secs_f64(), f);
+                }
+                r
+            })
+            .collect()
     });
     let ideas: Vec<Idea> = results.into_iter().flatten().collect();
     if cmd.json {

@@ -879,6 +879,106 @@ pub type NameMatch<'n> = &'n dyn Fn(&RdrName, &RdrName) -> bool;
 
 pub use crate::config::is_unify_var;
 
+use std::rc::Rc;
+
+/// A view of the code being matched. Unification rewrites the code (`$` to
+/// application, operators to prefix form); the rewritten nodes are built
+/// here without copying the code, and only a successful match is turned
+/// back into syntax.
+#[derive(Clone)]
+pub enum E<'a> {
+    R(&'a LExpr),
+    App(Rc<E<'a>>, Rc<E<'a>>),
+    Op(Rc<E<'a>>, Rc<E<'a>>, Rc<E<'a>>),
+    Par(Rc<E<'a>>),
+    Var(RdrName),
+    /// A type bound to a type variable, as HLint's `HsAppType __unused__`.
+    TyApp(crate::span::Span, &'a LType),
+}
+
+impl<'a> E<'a> {
+    fn var(&self) -> Option<&RdrName> {
+        match self {
+            E::R(Located { node: Expr::Var(n), .. }) => Some(&n.node),
+            E::Var(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn is_type_app(&self) -> bool {
+        matches!(self, E::R(Located { node: Expr::AppType(..), .. }) | E::TyApp(..))
+    }
+    fn app(&self) -> Option<(E<'a>, E<'a>)> {
+        match self {
+            E::R(Located { node: Expr::App(a, b), .. }) => Some((E::R(a), E::R(b))),
+            E::App(a, b) => Some(((**a).clone(), (**b).clone())),
+            _ => None,
+        }
+    }
+    fn opapp(&self) -> Option<(E<'a>, E<'a>, E<'a>)> {
+        match self {
+            E::R(Located { node: Expr::OpApp(a, o, b), .. }) => Some((E::R(a), E::R(o), E::R(b))),
+            E::Op(a, o, b) => Some(((**a).clone(), (**o).clone(), (**b).clone())),
+            _ => None,
+        }
+    }
+    fn is_section(&self) -> bool {
+        matches!(self, E::R(Located { node: Expr::SectionL(..) | Expr::SectionR(..), .. }))
+    }
+    /// `remParen`
+    fn rem_paren(&self) -> Option<E<'a>> {
+        match self {
+            E::R(e) => rem_paren(e).map(E::R),
+            E::Par(x) if !x.is_section() => Some((**x).clone()),
+            _ => None,
+        }
+    }
+    fn from_paren(&self) -> E<'a> {
+        let mut cur = self.clone();
+        while let Some(x) = cur.rem_paren() {
+            cur = x;
+        }
+        cur
+    }
+    fn is_tag(&self, t: &str) -> bool {
+        self.var().map(|n| n.occ == t).unwrap_or(false)
+    }
+    fn is_atom(&self) -> bool {
+        match self {
+            E::R(e) => is_atom(e),
+            E::Par(_) | E::Var(_) => true,
+            _ => false,
+        }
+    }
+    /// Turn back into syntax.
+    pub fn build(&self) -> LExpr {
+        match self {
+            E::R(e) => (*e).clone(),
+            E::App(a, b) => app(a.build(), b.build()),
+            E::Op(a, o, b) => op_app(a.build(), o.build(), b.build()),
+            E::Par(a) => add_paren(a.build()),
+            E::Var(n) => noloc(Expr::Var(noloc(n.clone()))),
+            E::TyApp(span, t) => Located::new(*span, Expr::AppType(bx(str_to_var("__unused__")), (*t).clone())),
+        }
+    }
+    fn span(&self) -> crate::span::Span {
+        match self {
+            E::R(e) => e.span,
+            E::TyApp(s, _) => *s,
+            _ => crate::span::NO_SPAN,
+        }
+    }
+}
+
+fn evar<'a>(s: &str) -> E<'a> {
+    E::Var(RdrName::var(s))
+}
+
+fn eapp<'a>(a: E<'a>, b: E<'a>) -> E<'a> {
+    E::App(Rc::new(a), Rc::new(b))
+}
+
+pub type ESubst<'a> = Vec<(Str, E<'a>)>;
+
 fn kind_of(n: &RdrName) -> u8 {
     if n.exact {
         2
@@ -890,15 +990,14 @@ fn kind_of(n: &RdrName) -> u8 {
 }
 
 /// `unifyDef'`: same constructor, and every field unifies.
-fn unify_def<T: Flat>(nm: NameMatch, x: &T, y: &T) -> Option<Subst> {
+fn unify_def<'a, T: Flat>(nm: NameMatch, x: &T, y: &'a T, out: &mut ESubst<'a>) -> bool {
     let mut ox = Out { toks: Vec::new() };
     let mut oy = Out { toks: Vec::new() };
     x.flat(&mut ox);
     y.flat(&mut oy);
     if ox.toks.len() != oy.toks.len() {
-        return None;
+        return false;
     }
-    // compare the cheap tokens first
     for (a, b) in ox.toks.iter().zip(oy.toks.iter()) {
         let ok = match (a, b) {
             (Tok::Int(a), Tok::Int(b)) => a == b,
@@ -910,19 +1009,21 @@ fn unify_def<T: Flat>(nm: NameMatch, x: &T, y: &T) -> Option<Subst> {
             _ => false,
         };
         if !ok {
-            return None;
+            return false;
         }
     }
-    let mut s = Subst::new();
-    for (a, b) in ox.toks.iter().zip(oy.toks.iter()) {
-        match (a, b) {
-            (Tok::Expr(a), Tok::Expr(b)) => s.extend(unify_exp_(nm, false, a, b)?),
-            (Tok::Pat(a), Tok::Pat(b)) => s.extend(unify_pat(nm, a, b)?),
-            (Tok::Type(a), Tok::Type(b)) => s.extend(unify_type(nm, a, b)?),
-            _ => {}
+    for (a, b) in ox.toks.iter().zip(oy.toks.into_iter()) {
+        let ok = match (a, b) {
+            (Tok::Expr(a), Tok::Expr(b)) => unify_exp_(nm, false, a, &E::R(b), out),
+            (Tok::Pat(a), Tok::Pat(b)) => unify_pat(nm, a, b, out),
+            (Tok::Type(a), Tok::Type(b)) => unify_type(nm, a, b, out),
+            _ => true,
+        };
+        if !ok {
+            return false;
         }
     }
-    Some(s)
+    true
 }
 
 fn op_var(e: &LExpr) -> Option<&RdrName> {
@@ -932,184 +1033,237 @@ fn op_var(e: &LExpr) -> Option<&RdrName> {
     }
 }
 
-fn add_par(x: &LExpr) -> LExpr {
-    if is_atom(x) { x.clone() } else { add_paren(x.clone()) }
+fn add_par<'a>(x: E<'a>) -> E<'a> {
+    if x.is_atom() { x } else { E::Par(Rc::new(x)) }
 }
 
-fn unify_composed(nm: NameMatch, x1: &LExpr, y11: &LExpr, dot: &LExpr, y12: &LExpr) -> Option<(Subst, Option<LExpr>)> {
-    if let Some(s) = unify_exp_(nm, false, x1, y12) {
-        return Some((s, Some(y11.clone())));
+/// `unifyComposed'`
+fn unify_composed<'a>(nm: NameMatch, x1: &LExpr, y11: E<'a>, dot: E<'a>, y12: E<'a>, out: &mut ESubst<'a>) -> Option<Option<E<'a>>> {
+    let mark = out.len();
+    if unify_exp_(nm, false, x1, &y12, out) {
+        return Some(Some(y11));
     }
-    match &y12.node {
-        Expr::OpApp(y121, dot2, y122) if is_dot(dot2) => {
-            let new11 = noloc(Expr::OpApp(bx(y11.clone()), bx(dot.clone()), y121.clone()));
-            unify_composed(nm, x1, &new11, dot2, y122)
+    out.truncate(mark);
+    if let Some((y121, dot2, y122)) = y12.opapp() {
+        if dot2.is_tag(".") {
+            let new11 = E::Op(Rc::new(y11), Rc::new(dot), Rc::new(y121));
+            return unify_composed(nm, x1, new11, dot2, y122, out);
         }
-        _ => None,
     }
+    None
 }
 
-/// `unifyExp`
-pub fn unify_exp(nm: NameMatch, root: bool, x: &LExpr, y: &LExpr) -> Option<(Subst, Option<LExpr>)> {
+/// `unifyExp`: on success the bindings are appended to `out`, and the
+/// unmatched head of a composition is returned.
+pub fn unify_exp<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut ESubst<'a>) -> Option<Option<E<'a>>> {
     // Match wildcard operators.
-    if let (Expr::OpApp(lhs1, op1, rhs1), Expr::OpApp(lhs2, op2, rhs2)) = (&x.node, &y.node) {
-        if let (Some(v), Some(o2)) = (op_var(op1), op_var(op2)) {
+    if let (Expr::OpApp(lhs1, op1, rhs1), Some((lhs2, op2, rhs2))) = (&x.node, y.opapp()) {
+        if let (Some(v), Some(o2)) = (op_var(op1), op2.var()) {
             if is_unify_var(&v.occ) {
-                let a = unify_exp_(nm, false, lhs1, lhs2);
-                let b = unify_exp_(nm, false, rhs1, rhs2);
-                let mut s = vec![(v.occ.clone(), str_to_var(&o2.occ))];
-                s.extend(a?);
-                s.extend(b?);
-                return Some((s, None));
+                out.push((v.occ.clone(), evar(&o2.occ)));
+                if unify_exp_(nm, false, lhs1, &lhs2, out) && unify_exp_(nm, false, rhs1, &rhs2, out) {
+                    return Some(None);
+                }
+                return None;
             }
         }
     }
     // Options: match directly, and expand through '.'
-    if let (Expr::App(x1, x2), Expr::App(y1, y2)) = (&x.node, &y.node) {
-        if let Some(a) = unify_exp_(nm, false, x1, y1) {
-            if let Some(b) = unify_exp_(nm, false, x2, y2) {
-                let mut s = a;
-                s.extend(b);
-                return Some((s, None));
-            }
+    if let (Expr::App(x1, x2), Some((y1, y2))) = (&x.node, y.app()) {
+        let mark = out.len();
+        if unify_exp_(nm, false, x1, &y1, out) && unify_exp_(nm, false, x2, &y2, out) {
+            return Some(None);
         }
-        let y1p = from_paren(y1);
-        if let Expr::OpApp(y11, dot, y12) = &y1p.node {
-            if is_dot(dot) {
+        out.truncate(mark);
+        let y1p = y1.from_paren();
+        if let Some((y11, dot, y12)) = y1p.opapp() {
+            if dot.is_tag(".") {
                 if !root {
-                    let synth = app((**y11).clone(), app((**y12).clone(), (**y2).clone()));
-                    return unify_exp_(nm, root, x, &synth).map(|s| (s, None));
+                    let synth = eapp(y11, eapp(y12, y2));
+                    return if unify_exp_(nm, root, x, &synth, out) { Some(None) } else { None };
                 } else {
-                    let rhs = unify_exp_(nm, false, x2, y2)?;
-                    let (mut lhs, extra) = unify_composed(nm, x1, y11, dot, y12)?;
-                    lhs.extend(rhs);
-                    return Some((lhs, extra));
+                    let mut rhs = Vec::new();
+                    if !unify_exp_(nm, false, x2, &y2, &mut rhs) {
+                        return None;
+                    }
+                    let extra = unify_composed(nm, x1, y11, dot, y12, out)?;
+                    out.extend(rhs);
+                    return Some(extra);
                 }
             }
         }
         return None;
     }
     // Options: match directly, then expand through '$', then desugar infix.
-    if let Expr::OpApp(lhs2, op2, rhs2) = &y.node {
-        if let Some(op2n) = op_var(op2) {
+    if let Some((lhs2, op2, rhs2)) = y.opapp() {
+        if let Some(op2n) = op2.var() {
             if let Expr::OpApp(lhs1, op1, rhs1) = &x.node {
                 if let Some(op1n) = op_var(op1) {
                     if !nm(op1n, op2n) {
                         return None;
                     }
-                    let a = unify_exp_(nm, false, lhs1, lhs2);
-                    let b = unify_exp_(nm, false, rhs1, rhs2);
-                    let mut s = a?;
-                    s.extend(b?);
-                    return Some((s, None));
+                    if unify_exp_(nm, false, lhs1, &lhs2, out) && unify_exp_(nm, false, rhs1, &rhs2, out) {
+                        return Some(None);
+                    }
+                    return None;
                 }
             }
-            if is_dol(op2) {
-                return unify_exp(nm, root, x, &app((**lhs2).clone(), (**rhs2).clone()));
+            if op2.is_tag("$") {
+                return unify_exp(nm, root, x, &eapp(lhs2, rhs2), out);
             }
-            if is_tag("&", op2) {
-                return unify_exp(nm, root, x, &app((**rhs2).clone(), (**lhs2).clone()));
+            if op2.is_tag("&") {
+                return unify_exp(nm, root, x, &eapp(rhs2, lhs2), out);
             }
-            let desugared = app(app((**op2).clone(), add_par(lhs2)), add_par(rhs2));
-            return unify_exp(nm, root, x, &desugared);
+            let desugared = eapp(eapp(op2, add_par(lhs2)), add_par(rhs2));
+            return unify_exp(nm, root, x, &desugared, out);
         }
     }
-    unify_exp_(nm, root, x, y).map(|s| (s, None))
+    if unify_exp_(nm, root, x, y, out) { Some(None) } else { None }
 }
 
-fn no_extra(r: Option<(Subst, Option<LExpr>)>) -> Option<Subst> {
-    match r {
-        Some((s, None)) => Some(s),
-        _ => None,
-    }
+fn no_extra<'a>(r: Option<Option<E<'a>>>) -> bool {
+    matches!(r, Some(None))
 }
 
 /// `unifyExp'`
-pub fn unify_exp_(nm: NameMatch, root: bool, x: &LExpr, y: &LExpr) -> Option<Subst> {
+pub fn unify_exp_<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut ESubst<'a>) -> bool {
     if let Expr::Var(v) = &x.node {
-        if is_unify_var(&v.node.occ) && !is_type_app(y) {
-            return Some(vec![(v.node.occ.clone(), y.clone())]);
+        if is_unify_var(&v.node.occ) && !y.is_type_app() {
+            out.push((v.node.occ.clone(), y.clone()));
+            return true;
         }
-        if let Expr::Var(w) = &y.node {
-            if nm(&v.node, &w.node) {
-                return Some(vec![]);
+        if let Some(w) = y.var() {
+            if nm(&v.node, w) {
+                return true;
             }
         }
     }
     if !root {
         let x2 = rem_paren(x);
-        let y2 = rem_paren(y);
+        let y2 = y.rem_paren();
         if x2.is_some() || y2.is_some() {
-            return unify_exp_(nm, root, x2.unwrap_or(x), y2.unwrap_or(y));
+            let y3 = y2.unwrap_or_else(|| y.clone());
+            return unify_exp_(nm, root, x2.unwrap_or(x), &y3, out);
         }
     }
-    match (&x.node, &y.node) {
-        (Expr::OpApp(_, op1, _), Expr::OpApp(_, op2, _)) if op_var(op1).is_some() && op_var(op2).is_some() => {
-            return no_extra(unify_exp(nm, root, x, y));
+    let y_op = y.opapp();
+    if let (Expr::OpApp(_, op1, _), Some((_, op2, _))) = (&x.node, &y_op) {
+        if op_var(op1).is_some() && op2.var().is_some() {
+            let mark = out.len();
+            let ok = no_extra(unify_exp(nm, root, x, y, out));
+            if !ok {
+                out.truncate(mark);
+            }
+            return ok;
         }
-        _ => {}
     }
-    if let (Expr::SectionL(e1, op1), Expr::SectionL(e2, op2)) = (&x.node, &y.node) {
-        if let (Some(v), Some(o2)) = (op_var(op1), op_var(op2)) {
-            if is_unify_var(&v.occ) {
-                let mut s = vec![(v.occ.clone(), str_to_var(&o2.occ))];
-                s.extend(unify_exp_(nm, false, e1, e2)?);
-                return Some(s);
+    if let E::R(ye) = y {
+        if let (Expr::SectionL(e1, op1), Expr::SectionL(e2, op2)) = (&x.node, &ye.node) {
+            if let (Some(v), Some(o2)) = (op_var(op1), op_var(op2)) {
+                if is_unify_var(&v.occ) {
+                    out.push((v.occ.clone(), evar(&o2.occ)));
+                    return unify_exp_(nm, false, e1, &E::R(e2), out);
+                }
+            }
+        }
+        if let (Expr::SectionR(op1, e1), Expr::SectionR(op2, e2)) = (&x.node, &ye.node) {
+            if let (Some(v), Some(o2)) = (op_var(op1), op_var(op2)) {
+                if is_unify_var(&v.occ) {
+                    out.push((v.occ.clone(), evar(&o2.occ)));
+                    return unify_exp_(nm, false, e1, &E::R(e2), out);
+                }
             }
         }
     }
-    if let (Expr::SectionR(op1, e1), Expr::SectionR(op2, e2)) = (&x.node, &y.node) {
-        if let (Some(v), Some(o2)) = (op_var(op1), op_var(op2)) {
-            if is_unify_var(&v.occ) {
-                let mut s = vec![(v.occ.clone(), str_to_var(&o2.occ))];
-                s.extend(unify_exp_(nm, false, e1, e2)?);
-                return Some(s);
+    if matches!(x.node, Expr::App(..)) && y.app().is_some() {
+        let mark = out.len();
+        let ok = no_extra(unify_exp(nm, root, x, y, out));
+        if !ok {
+            out.truncate(mark);
+        }
+        return ok;
+    }
+    if let Some((_, op2, _)) = &y_op {
+        if op2.var().is_some() {
+            let mark = out.len();
+            let ok = no_extra(unify_exp(nm, root, x, y, out));
+            if !ok {
+                out.truncate(mark);
+            }
+            return ok;
+        }
+    }
+    if let E::R(ye) = y {
+        if let (Expr::UntypedBracket(Quote::VarBr(b0, v1)), Expr::UntypedBracket(Quote::VarBr(b1, v2))) = (&x.node, &ye.node) {
+            if b0 == b1 && is_unify_var(&v1.node.occ) {
+                out.push((v1.node.occ.clone(), evar(&v2.node.occ)));
+                return true;
             }
         }
     }
-    if let (Expr::App(..), Expr::App(..)) = (&x.node, &y.node) {
-        return no_extra(unify_exp(nm, root, x, y));
-    }
-    if let Expr::OpApp(_, op2, _) = &y.node {
-        if op_var(op2).is_some() {
-            return no_extra(unify_exp(nm, root, x, y));
+    let x_other = !matches!(x.node, Expr::Var(_) | Expr::App(..) | Expr::OpApp(..));
+    match y {
+        E::R(ye) => {
+            let y_other = !matches!(ye.node, Expr::Var(_) | Expr::App(..) | Expr::OpApp(..));
+            if x_other && y_other {
+                let mark = out.len();
+                let ok = unify_def(nm, &x.node, &ye.node, out);
+                if !ok {
+                    out.truncate(mark);
+                }
+                return ok;
+            }
+            false
         }
-    }
-    if let (Expr::UntypedBracket(Quote::VarBr(b0, v1)), Expr::UntypedBracket(Quote::VarBr(b1, v2))) = (&x.node, &y.node) {
-        if b0 == b1 && is_unify_var(&v1.node.occ) {
-            return Some(vec![(v1.node.occ.clone(), str_to_var(&v2.node.occ))]);
+        E::Par(inner) => {
+            // A bracket added while desugaring: the same as a real one.
+            if let Expr::Par(xi) = &x.node {
+                return unify_exp_(nm, false, xi, inner, out);
+            }
+            false
         }
+        _ => false,
     }
-    let is_other = |e: &LExpr| !matches!(e.node, Expr::Var(_) | Expr::App(..) | Expr::OpApp(..));
-    if is_other(x) && is_other(y) {
-        return unify_def(nm, &x.node, &y.node);
-    }
-    None
 }
 
 /// `unifyPat'`
-pub fn unify_pat(nm: NameMatch, x: &LPat, y: &LPat) -> Option<Subst> {
+pub fn unify_pat<'a>(nm: NameMatch, x: &LPat, y: &'a LPat, out: &mut ESubst<'a>) -> bool {
     match (&x.node, &y.node) {
-        (Pat::Var(a), Pat::Var(b)) => Some(vec![(a.node.occ.clone(), str_to_var(&b.node.occ))]),
-        (Pat::Var(a), Pat::Wild) => Some(vec![(a.node.occ.clone(), str_to_var(&format!("_{}", a.node.occ)))]),
-        (Pat::Con(a, _), Pat::Con(b, _)) if a.node.occ != b.node.occ => None,
-        _ => unify_def(nm, &x.node, &y.node),
+        (Pat::Var(a), Pat::Var(b)) => {
+            out.push((a.node.occ.clone(), evar(&b.node.occ)));
+            true
+        }
+        (Pat::Var(a), Pat::Wild) => {
+            out.push((a.node.occ.clone(), evar(&format!("_{}", a.node.occ))));
+            true
+        }
+        (Pat::Con(a, _), Pat::Con(b, _)) if a.node.occ != b.node.occ => false,
+        _ => unify_def(nm, &x.node, &y.node, out),
     }
 }
 
 /// `unifyType'`
-pub fn unify_type(nm: NameMatch, x: &LType, y: &LType) -> Option<Subst> {
+pub fn unify_type<'a>(nm: NameMatch, x: &LType, y: &'a LType, out: &mut ESubst<'a>) -> bool {
     match &x.node {
         Type::TyVar(_, n) => {
-            let e = Located::new(x.span, Expr::AppType(bx(str_to_var("__unused__")), y.clone()));
-            Some(vec![(n.node.occ.clone(), e)])
+            out.push((n.node.occ.clone(), E::TyApp(x.span, y)));
+            true
         }
-        _ => unify_def(nm, &x.node, &y.node),
+        _ => unify_def(nm, &x.node, &y.node, out),
+    }
+}
+
+/// Equality of bound code, as `astEq`.
+fn e_eq(a: &E, b: &E) -> bool {
+    match (a, b) {
+        (E::R(x), E::R(y)) => x == y,
+        _ => a.build() == b.build(),
     }
 }
 
 /// `validSubst`: group by name; every binding of a name must be equal.
-pub fn valid_subst(s: Subst) -> Option<Subst> {
+/// Returns the bindings as syntax.
+pub fn valid_subst(s: &ESubst) -> Option<Subst> {
     let mut idx: Vec<usize> = (0..s.len()).collect();
     idx.sort_by(|&a, &b| s[a].0.cmp(&s[b].0));
     let mut out: Subst = Vec::new();
@@ -1119,15 +1273,20 @@ pub fn valid_subst(s: Subst) -> Option<Subst> {
         let first = &s[idx[i]].1;
         let mut j = i + 1;
         while j < idx.len() && s[idx[j]].0 == *key {
-            if !ast_eq_expr(first, &s[idx[j]].1) {
+            if !e_eq(first, &s[idx[j]].1) {
                 return None;
             }
             j += 1;
         }
-        out.push((key.clone(), first.clone()));
+        out.push((key.clone(), first.build()));
         i = j;
     }
     Some(out)
+}
+
+/// The span of a binding, without building it.
+pub fn e_span(e: &E) -> crate::span::Span {
+    e.span()
 }
 
 pub fn lookup<'s>(s: &'s Subst, k: &str) -> Option<&'s LExpr> {

@@ -417,9 +417,9 @@ fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(u
             let xs = &stmts.node;
             let span = x.span;
             for k in 0..xs.len() {
-                let prefix: Vec<LStmt> = xs[..k].to_vec();
+                let prefix: &[LStmt] = &xs[..k];
                 let wrap = |rest: Vec<LStmt>| {
-                    let mut all = prefix.clone();
+                    let mut all = prefix.to_vec();
                     all.extend(rest);
                     do_expr(span, flavour, all)
                 };

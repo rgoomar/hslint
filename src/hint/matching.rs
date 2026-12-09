@@ -10,7 +10,7 @@ use crate::idea::{Idea, RType, Refactoring};
 use crate::pretty::ppr::show_expr;
 use crate::scope::{scope_match, scope_move, Scope};
 use crate::span::{Str, NO_SPAN};
-use crate::unify::{substitute, unify_exp, valid_subst, Subst};
+use crate::unify::{substitute, unify_exp, valid_subst, Subst, E};
 use crate::visit::{walk_expr_mut, walk_pat_mut, walk_type_mut, MutVisitor, Visitor};
 use std::collections::{HashMap, HashSet};
 
@@ -327,8 +327,10 @@ fn match_idea(
     let rhs = &rule.rhs;
     let sa = &rule.scope;
     let nm = |a: &RdrName, b: &RdrName| scope_match(sa, a, sb, b);
-    let (u, extra) = unify_exp(&nm, true, lhs, x)?;
-    let u = valid_subst(u)?;
+    let mut eu = Vec::new();
+    let extra = unify_exp(&nm, true, lhs, &E::R(x), &mut eu)?;
+    let u = valid_subst(&eu)?;
+    let extra = extra.map(|e| e.build());
     let rhs2 = match extra {
         Some(fun) => rebracket1(app(fun, rhs.clone())),
         None => rhs.clone(),
