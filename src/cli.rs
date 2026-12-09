@@ -47,6 +47,7 @@ pub struct Cmd {
     pub with_refactor: String,
     pub quiet: bool,
     pub cross: bool,
+    pub find: Vec<String>,
 }
 
 const HELP: &str = "hslint-rs: a fast HLint-compatible Haskell linter
@@ -73,6 +74,7 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
   -r --report[=FILE]        Generate a report in HTML
   -g --git                  Run on files tracked by git
      --cross                Work between modules
+  -f --find=FILE            Find hints in a Haskell file
   -d --default              Print a default file to stdout
      --serialise            Serialise hint data for consumption by apply-refact
      --refactor             Automatically invoke `refactor` to apply hints
@@ -153,6 +155,7 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
         }
         "colour" | "color" => cmd.color = Some(if v.is_empty() { "always".to_string() } else { v }),
         "report" => cmd.reports.push(if v.is_empty() { "report.html".to_string() } else { v }),
+        "find" => cmd.find.push(v),
         "refactor-options" => cmd.refactor_options = v,
         "with-refactor" => cmd.with_refactor = v,
         _ => {}
@@ -420,9 +423,15 @@ pub fn read_all_settings(args: &[String], cmd: Cmd) -> Result<(Cmd, Vec<Setting>
     } else {
         let mut all = args2;
         all.extend(args.iter().cloned());
-        parse_args(&all)?
+        add_git_files(parse_args(&all)?)?
     };
     let mut settings = settings1;
+    if !cmd.find.is_empty() {
+        let flags = parse_flags(&cmd, &[])?;
+        for f in &cmd.find {
+            settings.extend(crate::compute::compute_settings(&flags, f).1);
+        }
+    }
     for x in &cmd.ignore {
         settings.push(Setting::Classify(Classify { severity: Severity::Ignore, hint: x.clone(), module: String::new(), decl: String::new() }));
     }
@@ -667,6 +676,9 @@ pub fn run(args: Vec<String>) -> i32 {
     if cmd.default {
         return print_default(&args, cmd);
     }
+    if cmd.files.is_empty() && !cmd.find.is_empty() {
+        return print_found_hints(&cmd);
+    }
     if cmd.files.is_empty() {
         print!("{}", HELP);
         return 0;
@@ -819,6 +831,30 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
         results.into_iter().flat_map(|r| r.0).collect()
     };
     Ok((cmd, ideas))
+}
+
+/// `--find` without files: print the hints found in each file.
+fn print_found_hints(cmd: &Cmd) -> i32 {
+    let flags = match parse_flags(cmd, &[]) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    for f in &cmd.find {
+        let files = match resolve_file(cmd, f) {
+            Ok(xs) => xs,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 1;
+            }
+        };
+        for file in files {
+            println!("{}", crate::compute::compute_settings(&flags, &file).0);
+        }
+    }
+    0
 }
 
 /// The default configuration file, `data/default.yaml`.

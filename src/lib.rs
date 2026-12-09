@@ -1,6 +1,7 @@
 pub mod annotate;
 pub mod ast;
 pub mod cli;
+pub mod compute;
 pub mod config;
 pub mod cpp;
 pub mod exts;
