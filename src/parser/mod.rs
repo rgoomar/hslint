@@ -62,16 +62,13 @@ pub struct ParsedModule {
 
 /// The errors of GHC's `DisambECP HsExpr` instance: pattern and command
 /// syntax left in an expression.
-fn check_expr_context(decls: &[LDecl]) -> PResult<()> {
+fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
     use crate::pretty::doc::{nest, sep, text, vcat, beside};
     use crate::pretty::ppr::{ppr_lexpr, ppr_prefix_occ, show};
     use crate::visit::{walk_expr, Visitor};
-    struct V(Option<ParseError>);
+    struct V(Vec<ParseError>);
     impl<'a> Visitor<'a> for V {
         fn visit_expr(&mut self, e: &'a LExpr) {
-            if self.0.is_some() {
-                return;
-            }
             let err = |code: u32, msg: String| Some(ParseError { span: e.span, msg, code });
             let found = match &e.node {
                 Expr::PAs(n, x) => err(
@@ -103,21 +100,18 @@ fn check_expr_context(decls: &[LDecl]) -> PResult<()> {
                 }
                 _ => None,
             };
-            if found.is_some() {
-                self.0 = found;
-                return;
+            // the parser reduces the children first
+            walk_expr(self, e);
+            if let Some(f) = found {
+                self.0.push(f);
             }
-            walk_expr(self, e)
         }
     }
-    let mut v = V(None);
+    let mut v = V(Vec::new());
     for d in decls {
         v.visit_decl(d);
-        if let Some(e) = v.0 {
-            return Err(e);
-        }
     }
-    Ok(())
+    v.0
 }
 
 pub fn is_virtual(t: &Token) -> bool {
@@ -519,7 +513,13 @@ impl<'a> Parser<'a> {
         let end = self.tok.span;
         let span = Span { sl: 1, sc: 1, el: end.el, ec: end.ec, file: file_span_start.file };
         let decls = getmonobind_decls(decls);
-        check_expr_context(&decls)?;
+        // The non-fatal errors: GHC reports the last one added, which is
+        // roughly the one that ends last.
+        let mut errs: Vec<ParseError> = self.lex.nonfatal.iter().cloned().map(ParseError::from).collect();
+        errs.extend(check_expr_context(&decls));
+        if let Some(e) = errs.into_iter().max_by_key(|e| (e.span.el, e.span.ec)) {
+            return Err(e);
+        }
         let module = Module { name, warning, exports, imports, decls, span, header_span };
         let comments = std::mem::take(&mut self.lex.comments);
         let files = std::mem::take(&mut self.lex.files);

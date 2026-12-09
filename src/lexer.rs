@@ -263,6 +263,7 @@ pub struct LexerSnapshot {
     last_tok_lam: bool,
     last_tok_span: Span,
     ncomments: usize,
+    nnonfatal: usize,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
 }
@@ -319,6 +320,9 @@ pub struct Lexer<'a> {
     last_tok_lam: bool,
     pub last_tok_span: Span,
     pub comments: Vec<Comment>,
+    /// Errors GHC reports with `addError`: parsing goes on, and the last
+    /// error is reported if parsing does not fail later.
+    pub nonfatal: Vec<LexError>,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
 }
@@ -396,6 +400,27 @@ fn hs_is_alphanum(c: char) -> bool {
                 | LetterNumber | OtherNumber
         )
     }
+}
+
+/// GHC's `advanceSrcLoc`.
+fn advance_loc(l: Loc, c: char) -> Loc {
+    if c == '\n' {
+        Loc::new(l.line + 1, 1)
+    } else {
+        Loc::new(l.line, advance_col(l.col, c))
+    }
+}
+
+fn is_double_smart_quote(c: char) -> bool {
+    matches!(c, '\u{201C}' | '\u{201D}')
+}
+
+fn is_single_smart_quote(c: char) -> bool {
+    matches!(c, '\u{2018}' | '\u{2019}')
+}
+
+fn is_smart_quote(c: char) -> bool {
+    is_double_smart_quote(c) || is_single_smart_quote(c)
 }
 
 fn is_whitechar(c: char) -> bool {
@@ -540,6 +565,7 @@ impl<'a> Lexer<'a> {
             last_tok_lam: false,
             last_tok_span: Span::default(),
             comments: Vec::new(),
+            nonfatal: Vec::new(),
             in_rule_prag: false,
             alr: if exts.has(Ext::AlternativeLayoutRule) {
                 let l = Loc::new(1, 1);
@@ -568,6 +594,7 @@ impl<'a> Lexer<'a> {
             last_tok_lam: self.last_tok_lam,
             last_tok_span: self.last_tok_span,
             ncomments: self.comments.len(),
+            nnonfatal: self.nonfatal.len(),
             in_rule_prag: self.in_rule_prag,
             alr: self.alr.clone(),
         }
@@ -583,6 +610,7 @@ impl<'a> Lexer<'a> {
         self.last_tok_lam = s.last_tok_lam;
         self.last_tok_span = s.last_tok_span;
         self.comments.truncate(s.ncomments);
+        self.nonfatal.truncate(s.nnonfatal);
         self.in_rule_prag = s.in_rule_prag;
         self.alr = s.alr;
     }
@@ -642,6 +670,34 @@ impl<'a> Lexer<'a> {
 
     fn err_code<T>(&self, loc: Loc, end: Loc, code: u32, msg: impl Into<String>) -> Result<T, LexError> {
         Err(LexError { loc, end, file: self.file, msg: msg.into(), code })
+    }
+
+    /// A non-fatal error over the token from `start` to here.
+    fn add_error(&mut self, start: Loc, code: u32, msg: &str) {
+        let e = LexError { loc: start, end: self.loc(), file: self.file, msg: msg.to_string(), code };
+        self.nonfatal.push(e);
+    }
+
+    /// GHC's `PsErrUnicodeCharLooksLike`.
+    fn smart_quote_error<T>(&self, c: char, at: Loc) -> Result<T, LexError> {
+        let (ch, name) = if is_single_smart_quote(c) { ('\'', "Single Quote") } else { ('"', "Quotation Mark") };
+        let msg = format!(
+            "Unicode character '{}' ({}) looks like '{}' ({}), but it is not",
+            c,
+            hs_show_char(c),
+            ch,
+            name
+        );
+        self.err_code(at, at, 31623, msg)
+    }
+
+    /// The location at the end of the input.
+    fn eof_loc(&self) -> Loc {
+        let mut l = self.loc();
+        for c in self.src[self.pos..].chars() {
+            l = advance_loc(l, c);
+        }
+        l
     }
 
     /// GHC's `reportLexError` for a token that does not lex: from the start
@@ -863,7 +919,7 @@ impl<'a> Lexer<'a> {
         let mut depth = 1;
         loop {
             match self.char_at(self.pos) {
-                None => return self.err(start, "unterminated `{-' at end of input"),
+                None => return self.err_code(start, self.loc(), 21231, "unterminated `{-' at end of input"),
                 Some('-') if self.byte_at(self.pos + 1) == b'}' => {
                     self.bump();
                     self.bump();
@@ -1157,7 +1213,8 @@ impl<'a> Lexer<'a> {
                                 _ => true,
                             };
                         if !ok {
-                            return self.err_code(self.loc(), self.loc(), 16849, "Missing block");
+                            let l = self.loc();
+                            return self.err_code(l, Loc::new(l.line, l.col + 1), 16849, "Missing block");
                         }
                         self.pop_state();
                         let start = self.loc();
@@ -1460,7 +1517,7 @@ impl<'a> Lexer<'a> {
                     let src = Str::from(&self.src[self.pos..end]);
                     self.bump_n(end - self.pos);
                     if !exts.has(Ext::NumericUnderscores) {
-                        return self.err_code(start, self.loc(), 62330, "Illegal underscores in floating literals");
+                        self.add_error(start, 62330, "Illegal underscores in floating literals");
                     }
                     return Ok(self.make(Tok::Rational(src), start, sb));
                 }
@@ -1514,7 +1571,55 @@ impl<'a> Lexer<'a> {
             return self.lex_symbol(start, sb);
         }
 
+        if is_smart_quote(c) {
+            return self.smart_quote_error(c, start);
+        }
         self.err(start, format!("lexical error at character {}", hs_show_char(c)))
+    }
+
+    /// Whether a string that does not lex matches GHC's smart quote rules:
+    /// `\" @stringchar* \\? $unigraphic` ending with a smart quote. `p` is
+    /// just after the opening quote.
+    fn string_smart_quote(&self, mut p: usize) -> bool {
+        loop {
+            let c = match self.char_at(p) {
+                Some(c) => c,
+                None => return false,
+            };
+            if is_smart_quote(c) {
+                return true;
+            }
+            if c == '\\' {
+                let n = match self.char_at(p + 1) {
+                    Some(n) => n,
+                    None => return false,
+                };
+                if is_smart_quote(n) {
+                    return true;
+                }
+                if is_whitechar(n) {
+                    // a gap
+                    let mut q = p + 1;
+                    while let Some(w) = self.char_at(q).filter(|w| is_whitechar(*w)) {
+                        q += w.len_utf8();
+                    }
+                    if self.char_at(q) != Some('\\') {
+                        return false;
+                    }
+                    p = q + 1;
+                    continue;
+                }
+                if "abfnrtv\\\"'&^ox".contains(n) || n.is_ascii_uppercase() || n.is_ascii_digit() {
+                    p += 1 + n.len_utf8();
+                    continue;
+                }
+                return false;
+            }
+            if c == '"' || c == '\n' || c == '\t' || !(is_graphic(c) || c == ' ' || (!c.is_ascii() && uni_class(c) == UniClass::Space)) {
+                return false;
+            }
+            p += c.len_utf8();
+        }
     }
 
     fn try_quasiquote(&mut self, start: Loc, sb: usize) -> Result<Option<Token>, LexError> {
@@ -1574,7 +1679,7 @@ impl<'a> Lexer<'a> {
         // Read until "|]"
         loop {
             match self.char_at(self.pos) {
-                None => return self.err(start, "unterminated quasi-quotation at end of input"),
+                None => return self.err_code(body_start, self.loc(), 21231, "unterminated quasiquotation at end of input"),
                 Some('|') if self.byte_at(self.pos + 1) == b']' => break,
                 Some(_) => {
                     self.bump();
@@ -1982,7 +2087,25 @@ impl<'a> Lexer<'a> {
                     _ => Tok::VarSym(Str::from(s)),
                 },
                 OpWs::Suffix => match s {
-                    "@" => return self.err_code(start, start, 33856, "Suffix occurrence of @. For an as-pattern, remove the leading whitespace."),
+                    "@" => {
+                        // `errSuffixAt`: up to the first character after the
+                        // spaces that follow the `@`
+                        let mut l = start;
+                        let mut q = p;
+                        while let Some(ch) = self.char_at(q) {
+                            l = advance_loc(l, ch);
+                            q += ch.len_utf8();
+                            if ch != ' ' {
+                                break;
+                            }
+                        }
+                        return self.err_code(
+                            start,
+                            l,
+                            33856,
+                            "The symbol '@' occurs as a suffix.\nFor an as-pattern, there must not be any whitespace surrounding '@'.",
+                        );
+                    }
                     "." => Tok::Dot,
                     _ => Tok::VarSym(Str::from(s)),
                 },
@@ -2210,7 +2333,7 @@ impl<'a> Lexer<'a> {
             };
             self.bump_n(end + hashes - self.pos);
             if underscores {
-                return self.err_code(start, self.loc(), 62330, "Illegal underscores in floating literals");
+                self.add_error(start, 62330, "Illegal underscores in floating literals");
             }
             return Ok(self.make(tok, start, sb));
         }
@@ -2234,7 +2357,7 @@ impl<'a> Lexer<'a> {
         };
         self.bump_n(consumed - self.pos);
         if underscores {
-            return self.err_code(start, self.loc(), 62330, "Illegal underscores in integer literals");
+            self.add_error(start, 62330, "Illegal underscores in integer literals");
         }
         Ok(self.make(tok, start, sb))
     }
@@ -2390,7 +2513,13 @@ impl<'a> Lexer<'a> {
                 let src = Str::from(&self.src[sb..self.pos]);
                 Ok(self.make(Tok::String(src, s), start, sb))
             }
-            None => self.lex_fail(start),
+            None => {
+                if self.string_smart_quote(sb + 1) {
+                    let c = self.src[sb + 1..].chars().find(|c| is_smart_quote(*c)).unwrap_or('\u{201D}');
+                    return self.smart_quote_error(c, start);
+                }
+                self.lex_fail(start)
+            }
         }
     }
 
@@ -2398,7 +2527,27 @@ impl<'a> Lexer<'a> {
         self.bump_n(3);
         loop {
             match self.char_at(self.pos) {
-                None => return self.lex_fail(start),
+                None => {
+                    // `checkSmartQuotes`: the first double smart quote,
+                    // skipping escapes
+                    let mut l = start;
+                    let mut it = self.src[sb..].chars();
+                    while let Some(c) = it.next() {
+                        if c == '\\' {
+                            l = advance_loc(l, c);
+                            if let Some(d) = it.next() {
+                                l = advance_loc(l, d);
+                            }
+                            continue;
+                        }
+                        if is_double_smart_quote(c) {
+                            return self.smart_quote_error(c, l);
+                        }
+                        l = advance_loc(l, c);
+                    }
+                    let here = self.loc();
+                    return self.err_code(here, here, 21231, "lexical error at end of input");
+                }
                 Some('"') if self.src[self.pos..].starts_with("\"\"\"") => {
                     self.bump_n(3);
                     break;
@@ -2472,7 +2621,74 @@ impl<'a> Lexer<'a> {
                 self.bump();
                 Ok(self.make(Tok::SimpleQuote, start, sb))
             }
-            _ => self.err(start, "lexical error in string/character literal at character '\\''"),
+            _ => {
+                // No rule matches: GHC's lexer gets stuck after the longest
+                // prefix of `' @char '` it can read.
+                let p = self.pos + 1;
+                let stuck = if self.char_at(p) == Some('\\') {
+                    if let Some(c) = self.char_at(p + 1).filter(|c| is_smart_quote(*c)) {
+                        return self.smart_quote_error(c, start);
+                    }
+                    self.escape_prefix_end(p + 1)
+                } else {
+                    p
+                };
+                let mut l = start;
+                for c in self.src[self.pos..stuck].chars() {
+                    l = advance_loc(l, c);
+                }
+                match self.char_at(stuck) {
+                    None => self.err_code(start, l, 21231, "lexical error at end of input"),
+                    Some(c) => self.err_code(start, l, 21231, format!("lexical error at character {}", hs_show_char(c))),
+                }
+            }
+        }
+    }
+
+    /// The end of the longest prefix of a character escape (after the
+    /// backslash) starting at `p`.
+    fn escape_prefix_end(&self, p: usize) -> usize {
+        const ASCII: &[&str] = &[
+            "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE", "DC1",
+            "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US", "SP", "DEL",
+        ];
+        let b = |q: usize| self.byte_at(q);
+        match b(p) {
+            b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"' | b'\'' => p + 1,
+            b'^' => {
+                if matches!(b(p + 1), b'@'..=b'_') {
+                    p + 2
+                } else {
+                    p + 1
+                }
+            }
+            b'0'..=b'9' => {
+                let mut q = p;
+                while b(q).is_ascii_digit() {
+                    q += 1;
+                }
+                q
+            }
+            b'o' | b'x' => {
+                let radix = if b(p) == b'o' { 8 } else { 16 };
+                let mut q = p + 1;
+                while (b(q) as char).is_digit(radix) {
+                    q += 1;
+                }
+                q
+            }
+            b'A'..=b'Z' => {
+                let mut q = p;
+                while b(q).is_ascii_uppercase() || b(q).is_ascii_digit() {
+                    let pre = &self.src[p..q + 1];
+                    if !ASCII.iter().any(|n| n.starts_with(pre)) {
+                        break;
+                    }
+                    q += 1;
+                }
+                q
+            }
+            _ => p,
         }
     }
 }

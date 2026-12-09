@@ -185,9 +185,25 @@ impl<'a> Parser<'a> {
     }
 
     fn check_val_sig_lhs(&self, e: &LExpr) -> PResult<LName> {
+        // `checkValSigLhs`
         match &e.node {
-            Expr::Var(n) if !is_data_con(&n.node) && n.node.qual.is_none() => Ok(Located::new(e.span, n.node.clone())),
-            _ => Err(ParseError::new(e.span, 94426, "Invalid type signature")),
+            Expr::Var(n) if n.node.qual.is_some() || n.node.exact => {
+                Err(ParseError::new(e.span, 94426, "Invalid qualified name in type signature."))
+            }
+            Expr::Var(n) if is_data_con(&n.node) => Err(ParseError::new(
+                e.span,
+                94426,
+                format!(
+                    "Invalid data constructor `{}' in type signature:\nYou can only define data constructors in data type declarations.",
+                    crate::pretty::ppr::show_expr(e)
+                ),
+            )),
+            Expr::Var(n) => Ok(Located::new(e.span, n.node.clone())),
+            _ => Err(ParseError::new(
+                e.span,
+                94426,
+                "Invalid type signature:\nA type signature should be of form <variables> :: <type>.",
+            )),
         }
     }
 
@@ -879,6 +895,7 @@ impl<'a> Parser<'a> {
 
     /// `tycl_hdr`: an optional context, then the declaration head.
     fn tycl_hdr(&mut self) -> PResult<(Option<Located<Vec<LType>>>, LType)> {
+        let s = self.snapshot();
         let b = self.btype()?;
         if *self.t() == Tok::DArrow {
             self.advance()?;
@@ -886,76 +903,122 @@ impl<'a> Parser<'a> {
             let t = self.type_()?;
             return Ok((Some(ctx), t));
         }
+        if matches!(self.t(), Tok::RArrow | Tok::Lolly | Tok::Percent) {
+            // `tycl_hdr : type`, which `checkTyClHdr` rejects
+            self.restore(s);
+            return Ok((None, self.type_()?));
+        }
         Ok((None, b))
     }
 
-    /// GHC's `checkTyClHdr`: split a declaration head into the name, its
-    /// binders and whether it was infix.
-    fn check_tycl_hdr(&self, t: &LType) -> PResult<(LName, Vec<LTyVarBndr>, bool)> {
+    /// GHC's `checkTyClHdr` and `checkTyVars`: split a declaration head
+    /// into the name, its binders and whether it was infix. `what` and
+    /// `eq_or_where` describe the declaration in error messages.
+    fn check_tycl_hdr(&self, t: &LType, what: &str, eq_or_where: &str) -> PResult<(LName, Vec<LTyVarBndr>, bool)> {
+        use crate::pretty::ppr::{ppr_ltype, ppr_rdr, show};
+        fn is_tc_name(n: &RdrName) -> bool {
+            matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym()
+        }
+        // `checkTyClHdr`
+        let malformed = |at: Span| {
+            ParseError::new(at, 47568, format!("Malformed head of type or class declaration: {}", show(&ppr_ltype(t))))
+        };
+        let mut args: Vec<TypeArg> = Vec::new();
+        let mut cur = t;
+        let (name, infix) = loop {
+            match &cur.node {
+                Type::TyVar(_, n) if is_tc_name(&n.node) => break (n.clone(), false),
+                Type::Op(_, l, op, r) if is_tc_name(&op.node) => {
+                    args.insert(0, TypeArg::Val((**r).clone()));
+                    args.insert(0, TypeArg::Val((**l).clone()));
+                    break (op.clone(), true);
+                }
+                Type::Par(inner) => cur = inner,
+                Type::App(f, a) => {
+                    args.insert(0, TypeArg::Val((**a).clone()));
+                    cur = f;
+                }
+                Type::AppKind(f, k) => {
+                    args.insert(0, TypeArg::Ty(Anno(k.span), (**k).clone()));
+                    cur = f;
+                }
+                Type::Tuple(TupleSort::BoxedOrConstraint, ts) if args.is_empty() => {
+                    args = ts.iter().map(|x| TypeArg::Val(x.clone())).collect();
+                    let name = format!("({})", ",".repeat(ts.len().saturating_sub(1)));
+                    break (Located::new(cur.span, RdrName::exact(&name, NameSpace::TcClsName)), false);
+                }
+                _ => return Err(malformed(cur.span)),
+            }
+        };
         // `checkTyVars`: a type variable or wildcard, possibly with a kind
         // signature, inside any number of parentheses
-        fn to_bndr(t: &LType) -> Option<LTyVarBndr> {
+        let nargs = args.len();
+        let unexpected = |bad: &LType| {
+            let tc = show(&ppr_rdr(&name.node));
+            let params: Vec<String> = (0..nargs).map(all_name_string).collect();
+            let mut form = vec![what.to_string(), tc.clone()];
+            form.extend(params);
+            if !eq_or_where.is_empty() {
+                form.push(eq_or_where.to_string());
+            }
+            let article = "A";
+            ParseError::new(
+                bad.span,
+                77878,
+                format!(
+                    "Unexpected type `{}'\nIn the {} declaration for `{}'\n{} {} declaration should have form\n  {}",
+                    show(&ppr_ltype(bad)),
+                    what,
+                    tc,
+                    article,
+                    what,
+                    form.join(" ")
+                ),
+            )
+        };
+        let to_bndr = |t: &LType, flag: BndrFlag, span: Span| -> PResult<LTyVarBndr> {
             let mut cur = t;
             while let Type::Par(inner) = &cur.node {
                 cur = inner;
             }
             let var = |v: &LType| match &v.node {
-                Type::TyVar(_, n) if !is_tc_name(&n.node) && !n.node.is_sym() => Some(Some(n.clone())),
+                Type::TyVar(_, n) if !is_tc_name(&n.node) => Some(Some(n.clone())),
                 Type::Wildcard => Some(None),
                 _ => None,
             };
             let (name, kind) = match &cur.node {
-                Type::KindSig(v, k) => (var(v)?, Some((**k).clone())),
-                _ => (var(cur)?, None),
+                Type::KindSig(v, k) => match var(v) {
+                    Some(n) => (n, Some((**k).clone())),
+                    None => return Err(unexpected(cur)),
+                },
+                _ => match var(cur) {
+                    Some(n) => (n, None),
+                    None => return Err(unexpected(cur)),
+                },
             };
-            Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name, kind }))
-        }
-        fn is_tc_name(n: &RdrName) -> bool {
-            matches!(n.ns, NameSpace::TcClsName | NameSpace::Data)
-        }
-        fn go(t: &LType, acc: &mut Vec<LTyVarBndr>) -> Option<(LName, bool)> {
-            match &t.node {
-                Type::TyVar(_, n) if is_tc_name(&n.node) || n.node.is_sym() => Some((n.clone(), false)),
-                Type::Op(_, l, op, r) => {
-                    acc.insert(0, to_bndr(r)?);
-                    acc.insert(0, to_bndr(l)?);
-                    Some((op.clone(), true))
-                }
-                Type::App(f, a) => {
-                    acc.insert(0, to_bndr(a)?);
-                    go(f, acc)
-                }
-                Type::AppKind(f, k) => {
-                    let mut b = to_bndr(k)?;
-                    b.node.flag = BndrFlag::Invisible;
+            Ok(Located::new(span, TyVarBndr { flag, name, kind }))
+        };
+        let mut bndrs = Vec::new();
+        for a in &args {
+            match a {
+                TypeArg::Val(x) => bndrs.push(to_bndr(x, BndrFlag::Specified, x.span)?),
+                TypeArg::Ty(_, k) => {
                     // the binder includes the `@`, which is prefix
-                    b.span.sc -= 1;
-                    acc.insert(0, b);
-                    go(f, acc)
+                    let mut span = k.span;
+                    span.sc -= 1;
+                    bndrs.push(to_bndr(k, BndrFlag::Invisible, span)?);
                 }
-                Type::Par(inner) => go(inner, acc),
-                Type::Tuple(TupleSort::BoxedOrConstraint, ts) if acc.is_empty() => {
-                    for x in ts {
-                        acc.push(to_bndr(x)?);
-                    }
-                    let name = format!("({})", ",".repeat(ts.len().saturating_sub(1)));
-                    Some((Located::new(t.span, RdrName::exact(&name, NameSpace::TcClsName)), false))
-                }
-                _ => None,
+                TypeArg::Arg(_) => {}
             }
         }
-        let mut acc = Vec::new();
-        match go(t, &mut acc) {
-            Some((n, infix)) => Ok((n, acc, infix)),
-            None => Err(ParseError::new(t.span, 47568, "Malformed head of type or class declaration")),
-        }
+        Ok((name, bndrs, infix))
     }
 
     fn class_decl(&mut self) -> PResult<LDecl> {
         let start = self.start();
         self.expect(Tok::Class)?;
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "class", "where ...")?;
         let mut fundeps = Vec::new();
         if *self.t() == Tok::Vbar {
             self.advance()?;
@@ -1026,7 +1089,7 @@ impl<'a> Parser<'a> {
             // data family
             self.advance()?;
             let hdr = self.type_()?;
-            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let rs = self.start();
             let result = if *self.t() == Tok::DColon {
                 self.advance()?;
@@ -1048,7 +1111,7 @@ impl<'a> Parser<'a> {
         }
         let ctype = self.capi_ctype()?;
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, if is_newtype { "newtype" } else { "data" }, "= ...")?;
         let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
         defn.ctype = ctype;
         Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
@@ -1164,8 +1227,53 @@ impl<'a> Parser<'a> {
 
     /// GHC's `DataConBuilder`: read a constructor and its arguments from a
     /// type.
-    fn data_con_builder(&self, t: LType) -> PResult<(LName, ConDetails)> {
+    fn data_con_builder(&mut self, t: LType) -> PResult<(LName, ConDetails)> {
+        use crate::pretty::doc::{hang, text};
+        use crate::pretty::ppr::{ppr_ltype, show};
         let span = t.span;
+        let invalid = |t: &LType| {
+            let d = hang(text("Cannot parse data constructor in a data/newtype declaration:"), 2, ppr_ltype(t));
+            ParseError::new(t.span, 46574, show(&d))
+        };
+        // `mkHsAppKindTyPV`: the leftmost kind application
+        {
+            let mut cur = &t;
+            let mut kind_app = None;
+            loop {
+                match &cur.node {
+                    Type::App(f, _) => cur = f,
+                    Type::AppKind(f, k) => {
+                        kind_app = Some((f, k));
+                        cur = f;
+                    }
+                    _ => break,
+                }
+            }
+            if let Some((f, k)) = kind_app {
+                let at = Span { sc: k.span.sc - 1, ec: k.span.sc, el: k.span.sl, ..k.span };
+                let d = hang(
+                    text("Unexpected kind application in a data/newtype declaration:"),
+                    2,
+                    crate::pretty::doc::beside_sp(ppr_ltype(f), crate::pretty::doc::beside(text("@"), ppr_ltype(k))),
+                );
+                return Err(ParseError::new(at, 83653, show(&d)));
+            }
+        }
+        if let Type::Bang(b, inner) = &t.node {
+            if let (Some((src, true)), None, false) = (&b.unpack, b.strict, matches!(inner.node, Type::Op(..))) {
+                // `mkUnpackednessPV`: a non-fatal error at the pragma
+                let end = crate::span::Loc::new(span.sl, span.sc + src.chars().count() as u32 + 4);
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: span.start(),
+                    end,
+                    file: span.file,
+                    msg: "{-# UNPACK #-} cannot be applied to a data constructor.".to_string(),
+                    code: 40845,
+                });
+                let Type::Bang(_, inner) = t.node else { unreachable!() };
+                return self.data_con_builder(*inner);
+            }
+        }
         match t.node {
             Type::Op(_, l, op, r) => {
                 let mut n = op;
@@ -1181,7 +1289,7 @@ impl<'a> Parser<'a> {
                     n.node.ns = NameSpace::Data;
                     return Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: l2 }, ScaledType { mult: Arrow::Unrestricted, ty: *r })));
                 }
-                Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration"))
+                Err(invalid(&Located::new(span, Type::Bang(b, inner))))
             }
             _ => {
                 let mut args = Vec::new();
@@ -1225,10 +1333,10 @@ impl<'a> Parser<'a> {
                             n.node.ns = NameSpace::Data;
                             Located::new(cur.span, n.node)
                         } else {
-                            return Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration"));
+                            return Err(invalid(&Located::new(cur.span, Type::Par(inner))));
                         }
                     }
-                    _ => return Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration")),
+                    node => return Err(invalid(&Located::new(cur.span, node))),
                 };
                 if args.len() == 1 {
                     if let Type::Record(_) = &args[0].node {
@@ -1373,9 +1481,10 @@ impl<'a> Parser<'a> {
             Tok::Family => {
                 self.advance()?;
                 let hdr = self.type_()?;
-                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
                 let (result, injectivity) = self.fam_result_sig(true)?;
-                let info = if *self.t() == Tok::Where {
+                let closed = *self.t() == Tok::Where;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", if closed { "where ..." } else { "" })?;
+                let info = if closed {
                     self.advance()?;
                     if matches!(self.t(), Tok::OCurly | Tok::VOCurly) {
                         let s = self.snapshot();
@@ -1430,7 +1539,7 @@ impl<'a> Parser<'a> {
                 // type data
                 self.advance()?;
                 let (ctxt, hdr) = self.tycl_hdr()?;
-                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data", "= ...")?;
                 let defn = self.data_defn_rest(false, true, ctxt)?;
                 Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
             }
@@ -1462,7 +1571,7 @@ impl<'a> Parser<'a> {
                 }
                 self.restore(s);
                 let hdr = self.type_()?;
-                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type", "= ...")?;
                 self.expect(Tok::Equal)?;
                 let rhs = self.ktype()?;
                 Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Syn { name, tyvars, infix, rhs })))
@@ -1563,7 +1672,7 @@ impl<'a> Parser<'a> {
             self.advance()?;
             self.eat(&Tok::Family)?;
             let hdr = self.type_()?;
-            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let (result, _) = self.fam_result_sig(false)?;
             let span = self.span_from(start);
             return Ok(Located::new(
@@ -1598,7 +1707,7 @@ impl<'a> Parser<'a> {
                 _ => {
                     self.restore(s2);
                     let hdr = self.type_()?;
-                    let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                    let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
                     let (result, injectivity) = self.fam_result_sig(true)?;
                     let span = self.span_from(start);
                     return Ok(Located::new(
@@ -1608,7 +1717,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
         let (result, injectivity) = self.fam_result_sig(true)?;
         let span = self.span_from(start);
         Ok(Located::new(
@@ -1696,6 +1805,16 @@ impl<'a> Parser<'a> {
 
 /// Split the head of a type family equation or data instance into the
 /// family name and its argument types.
+/// GHC's `allNameStringList`: a, b, ..., z, a1, b1, ...
+fn all_name_string(i: usize) -> String {
+    let c = (b'a' + (i % 26) as u8) as char;
+    if i < 26 {
+        c.to_string()
+    } else {
+        format!("{}{}", c, i / 26)
+    }
+}
+
 fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
     // GHC's `checkTyClHdr`
     let is_tc = |n: &RdrName| matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym();

@@ -248,6 +248,36 @@ impl<'a> Parser<'a> {
     /// `ftype`: type application.
     pub fn ftype(&mut self) -> PResult<LType> {
         let start = self.start();
+        // `ftype : tyop` is `failOpFewArgs`
+        let op = match self.t().clone() {
+            Tok::VarSym(s) | Tok::ConSym(s) => Some(s.to_string()),
+            Tok::QVarSym(q, s) | Tok::QConSym(q, s) => Some(format!("{}.{}", q, s)),
+            Tok::Colon => Some(":".to_string()),
+            Tok::Minus => Some("-".to_string()),
+            Tok::Dot => Some(".".to_string()),
+            _ => None,
+        };
+        if let Some(op) = op {
+            return Err(super::ParseError::new(start, 24180, format!("Operator applied to too few arguments: {}", op)));
+        }
+        if *self.t() == Tok::Backquote {
+            let s = self.snapshot();
+            self.advance()?;
+            let name = match self.t().clone() {
+                Tok::ConId(n) | Tok::VarId(n) => Some(n.to_string()),
+                Tok::QConId(q, n) => Some(format!("{}.{}", q, n)),
+                _ => None,
+            };
+            if let Some(name) = name {
+                self.advance()?;
+                if *self.t() == Tok::Backquote {
+                    self.advance()?;
+                    let span = self.span_from(start);
+                    return Err(super::ParseError::new(span, 24180, format!("Operator applied to too few arguments: {}", name)));
+                }
+            }
+            self.restore(s);
+        }
         let mut t = self.atype()?;
         loop {
             if *self.t() == Tok::TypeApp {

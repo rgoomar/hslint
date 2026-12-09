@@ -847,7 +847,15 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::VarBr(true, n))))
             }
             Tok::TyQuote => {
-                self.advance()?;
+                let q = self.advance()?;
+                let starts_tycon = matches!(
+                    self.t(),
+                    Tok::OParen | Tok::OBrack | Tok::OUbxParen | Tok::ConId(_) | Tok::QConId(..) | Tok::ConSym(_) | Tok::QConSym(..)
+                );
+                if Self::varid_text(self.t()).is_none() && !starts_tycon {
+                    // `reportEmptyDoubleQuotes`
+                    return Err(super::ParseError::new(q.span, 11861, "Parser error on `''`\nCharacter literals may not be empty"));
+                }
                 let n = if let Some(s) = Self::varid_text(self.t()) {
                     let s = Str::from(s);
                     let t = self.advance()?;
