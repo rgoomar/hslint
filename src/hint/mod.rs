@@ -4,6 +4,9 @@ pub mod bracket;
 pub mod lambda;
 pub mod matching;
 pub mod naming;
+pub mod numliteral;
+pub mod pattern;
+pub mod stutter;
 
 use crate::ast::*;
 use crate::config::{get_severity, word1, Classify, HintRule, Note, Setting, Severity};
@@ -240,8 +243,93 @@ fn order(module: &str, decl: &[String], mut ideas: Vec<Idea>) -> Vec<Idea> {
         ds.extend(std::mem::take(&mut i.decl));
         i.decl = nub_nonempty(ds);
     }
-    ideas.sort_by(|a, b| compare_ispan(&a.span, &b.span));
-    ideas
+    hs_sort_by(ideas, &|a: &Idea, b: &Idea| compare_ispan(&a.span, &b.span))
+}
+
+/// Haskell's `Data.List.sortBy` (a merge sort of ascending and descending
+/// runs). It gives the same result as HLint when the comparison is not a
+/// total order, as with unhelpful spans.
+pub fn hs_sort_by<T>(xs: Vec<T>, cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering) -> Vec<T> {
+    use std::cmp::Ordering::Greater;
+    use std::collections::VecDeque;
+    if xs.len() < 2 {
+        return xs;
+    }
+    // sequences
+    let mut runs: Vec<VecDeque<T>> = Vec::new();
+    let mut it = xs.into_iter().peekable();
+    while let Some(a) = it.next() {
+        let Some(b) = it.next() else {
+            runs.push(VecDeque::from(vec![a]));
+            break;
+        };
+        if cmp(&a, &b) == Greater {
+            // descending: b < a
+            let mut run = VecDeque::new();
+            run.push_front(a);
+            let mut cur = b;
+            while let Some(n) = it.peek() {
+                if cmp(&cur, n) == Greater {
+                    run.push_front(cur);
+                    cur = it.next().unwrap();
+                } else {
+                    break;
+                }
+            }
+            run.push_front(cur);
+            runs.push(run);
+        } else {
+            let mut run = VecDeque::new();
+            run.push_back(a);
+            let mut cur = b;
+            while let Some(n) = it.peek() {
+                if cmp(&cur, n) != Greater {
+                    run.push_back(cur);
+                    cur = it.next().unwrap();
+                } else {
+                    break;
+                }
+            }
+            run.push_back(cur);
+            runs.push(run);
+        }
+    }
+    while runs.len() > 1 {
+        let mut next = Vec::with_capacity(runs.len() / 2 + 1);
+        let mut r = runs.into_iter();
+        while let Some(a) = r.next() {
+            match r.next() {
+                Some(b) => next.push(hs_merge(a, b, cmp)),
+                None => next.push(a),
+            }
+        }
+        runs = next;
+    }
+    runs.pop().map(|r| r.into_iter().collect()).unwrap_or_default()
+}
+
+fn hs_merge<T>(mut a: std::collections::VecDeque<T>, mut b: std::collections::VecDeque<T>, cmp: &dyn Fn(&T, &T) -> std::cmp::Ordering) -> std::collections::VecDeque<T> {
+    let mut out = std::collections::VecDeque::with_capacity(a.len() + b.len());
+    loop {
+        match (a.front(), b.front()) {
+            (Some(x), Some(y)) => {
+                if cmp(x, y) == std::cmp::Ordering::Greater {
+                    out.push_back(b.pop_front().unwrap());
+                } else {
+                    out.push_back(a.pop_front().unwrap());
+                }
+            }
+            (Some(_), None) => {
+                out.extend(a.drain(..));
+                break;
+            }
+            (None, _) => {
+                out.extend(b.drain(..));
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn compare_ispan(a: &ISpan, b: &ISpan) -> std::cmp::Ordering {
@@ -476,11 +564,19 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
 pub struct ModEnv {
     pub seen_names: std::collections::HashSet<String>,
     pub rebindable: bool,
+    pub numeric_underscores: bool,
 }
 
 impl ModEnv {
     fn new(ctx: &Ctx) -> ModEnv {
-        ModEnv { seen_names: naming::seen_names(&ctx.m.module), rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m) }
+        let module_exts: Vec<crate::exts::Ext> =
+            crate::pragmas::language_pragma_names(ctx.m).iter().filter_map(|x| crate::exts::read_extension(x)).collect();
+        let has = |e: crate::exts::Ext| ctx.m.configured.contains(&e) || module_exts.contains(&e);
+        ModEnv {
+            seen_names: naming::seen_names(&ctx.m.module),
+            rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
+            numeric_underscores: has(crate::exts::Ext::NumericUnderscores),
+        }
     }
 }
 
@@ -493,6 +589,9 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::Naming => out.extend(naming::naming_hint(ctx, &env.seen_names, d)),
             Builtin::Bracket => out.extend(bracket::bracket_hint(ctx, d)),
             Builtin::Lambda => out.extend(lambda::lambda_hint(ctx, d)),
+            Builtin::Stutter => out.extend(stutter::stutter_hint(ctx, d)),
+            Builtin::Pattern => out.extend(pattern::pattern_hint(ctx, d)),
+            Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
         }
     }
