@@ -649,7 +649,7 @@ fn walk_type_args<'a, V: Visitor<'a>>(v: &mut V, args: &'a [TypeArg]) {
     }
 }
 
-fn walk_tyfam_eqn<'a, V: Visitor<'a>>(v: &mut V, e: &'a TyFamInstEqn) {
+pub fn walk_tyfam_eqn<'a, V: Visitor<'a>>(v: &mut V, e: &'a TyFamInstEqn) {
     v.visit_name(&e.tycon);
     if let Some(b) = &e.bndrs {
         walk_bndrs(v, b);
@@ -673,7 +673,7 @@ fn walk_family<'a, V: Visitor<'a>>(v: &mut V, f: &'a FamilyDecl) {
     }
 }
 
-fn walk_datafam<'a, V: Visitor<'a>>(v: &mut V, d: &'a DataFamInstDecl) {
+pub fn walk_datafam<'a, V: Visitor<'a>>(v: &mut V, d: &'a DataFamInstDecl) {
     v.visit_name(&d.tycon);
     if let Some(b) = &d.bndrs {
         walk_bndrs(v, b);
