@@ -250,6 +250,8 @@ impl<'a> Visitor<'a> for Facts {
                     self.empty_case = true;
                 }
             }
+            // ghc-lib-parser-ex 9.14's `isLCase` also matches `\cases`
+            Expr::Lam(LamVariant::Cases, _) if crate::ghc::is_914() => self.lambda_case = true,
             Expr::TypedSplice(_) => self.typed_splice = true,
             Expr::UntypedSplice(Splice::QuasiQuote(..)) => self.qq_expr = true,
             Expr::UntypedSplice(s) => self.splice(s),

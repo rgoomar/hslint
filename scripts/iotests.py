@@ -3,6 +3,9 @@
 hslint-rs, and compare their stdout and exit codes.
 
 Usage: iotests.py HLINT_SOURCE_DIR [TEST_NAME...]
+
+The environment variable REF overrides the reference HLint binary, and
+NEWARGS gives extra arguments for hslint-rs only, such as --ghc-version=9.14.
 """
 import os
 import re
@@ -12,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 
-REF = "/nix/store/2fr9ma87vhdvynsv9l162dbc4qv3dryl-hlint-3.10/bin/.hlint-wrapped"
+REF = os.environ.get("REF", "/nix/store/2fr9ma87vhdvynsv9l162dbc4qv3dryl-hlint-3.10/bin/.hlint-wrapped")
 NEW = os.path.expanduser("~/Developer/hslint-rs/target/release/hslint-rs")
+NEWARGS = shlex.split(os.environ.get("NEWARGS", ""))
 
 INTEREST = ("----", "FILE", "RUN", "OUTPUT", "EXIT", "STDIN", "LINK")
 
@@ -120,7 +124,7 @@ def main():
                 os.symlink(target, path)
             args = shlex.split(c["run"] or "")
             r = run(REF, args, work, c["stdin"])
-            n = run(NEW, args, work, c["stdin"])
+            n = run(NEW, args + NEWARGS, work, c["stdin"])
             shutil.rmtree(work)
             if r == n:
                 same += 1

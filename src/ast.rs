@@ -524,6 +524,9 @@ pub enum Sig {
     FixSig(FixitySig),
     InlineSig(LName, InlinePragma),
     SpecSig(LName, Vec<LSigType>, InlinePragma),
+    /// A GHC 9.14 `SPECIALISE` pragma of an expression: every form but the
+    /// old one with several types.
+    SpecSigE(RuleBndrs, LExpr, InlinePragma),
     SpecInstSig(Str, LSigType),
     MinimalSig(Str, Located<BooleanFormula>),
     SCCFunSig(Str, LName, Option<Located<(Str, String)>>),
@@ -716,6 +719,9 @@ pub type LConDeclField = Located<ConDeclField>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConDeclField {
     pub names: Vec<LName>,
+    /// The multiplicity of a GHC 9.14 field (`x %1 :: T`): `Linear` or
+    /// `Explicit`.
+    pub mult: Option<Arrow>,
     pub ty: LType,
 }
 
@@ -831,6 +837,9 @@ pub enum ConDecl {
     GADT {
         names: Vec<LName>,
         bndrs: Option<Vec<LTyVarBndr>>,
+        /// GHC 9.14's inner binders: the `forall`s right after the outer
+        /// ones (`K :: forall k. forall (a :: k) -> ...`).
+        inner: Vec<ForAllTelescope>,
         ctxt: Option<Located<Vec<LType>>>,
         args: GADTDetails,
         res_ty: LType,
@@ -1008,6 +1017,14 @@ pub struct RuleDecl {
     pub rhs: LExpr,
 }
 
+/// The binders of a rule or of a GHC 9.14 `SPECIALISE` pragma: `forall a.
+/// forall (x :: a).`
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuleBndrs {
+    pub ty_bndrs: Option<Vec<LTyVarBndr>>,
+    pub tm_bndrs: Vec<Located<RuleBndr>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RuleBndr {
     Plain(LName),
@@ -1047,8 +1064,23 @@ pub struct ImportDecl {
     pub qualified: ImportQualified,
     pub as_: Option<Located<Str>>,
     pub list: Option<(ImportListKind, Located<Vec<LIE>>)>,
-    /// `import ... (level)` for explicit level imports; unused.
-    pub level: Option<Str>,
+    /// The level of an `ExplicitLevelImports` import (GHC 9.14), before or
+    /// after the module name. GHC does not print it.
+    pub level: Option<ImportLevelStyle>,
+}
+
+/// `splice` or `quote` in an import.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImportLevel {
+    Splice,
+    Quote,
+}
+
+/// Where the level of an import is: `import splice M` or `import M splice`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImportLevelStyle {
+    Pre(ImportLevel),
+    Post(ImportLevel),
 }
 
 pub type LIE = Located<IE>;

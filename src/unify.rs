@@ -187,6 +187,7 @@ flat_located!(
     SigType,
     TyVarBndr,
     ConDeclField,
+    RuleBndr,
     usize,
     (Str, String),
     BooleanFormula,
@@ -506,8 +507,14 @@ impl Flat for MatchGroup {
     }
 }
 
+/// The annotation of alternatives and statements (GHC's `SrcSpanAnnLW`).
+/// HLint's port to GHC 9.14 ignores it, so explicit braces and comments no
+/// longer stop a rule from matching.
 impl Flat for ListAnn {
     fn flat<'a>(&'a self, o: &mut Out<'a>) {
+        if crate::ghc::is_914() {
+            return;
+        }
         o.int(self.braces as i128);
         o.int(self.comments as i128);
     }
@@ -645,6 +652,12 @@ impl Flat for Sig {
                 ts.flat(o);
                 p.flat(o)
             }
+            Sig::SpecSigE(b, e, p) => {
+                b.ty_bndrs.flat(o);
+                b.tm_bndrs.flat(o);
+                e.flat(o);
+                p.flat(o)
+            }
             Sig::SpecInstSig(s, t) => {
                 s.flat(o);
                 t.flat(o)
@@ -712,6 +725,19 @@ impl Flat for SigType {
     fn flat<'a>(&'a self, o: &mut Out<'a>) {
         self.bndrs.flat(o);
         self.body.flat(o);
+    }
+}
+
+impl Flat for RuleBndr {
+    fn flat<'a>(&'a self, o: &mut Out<'a>) {
+        o.tag(self);
+        match self {
+            RuleBndr::Plain(n) => n.flat(o),
+            RuleBndr::Sig(n, t) => {
+                n.flat(o);
+                t.flat(o)
+            }
+        }
     }
 }
 
@@ -836,6 +862,7 @@ impl Flat for SrcBang {
 impl Flat for ConDeclField {
     fn flat<'a>(&'a self, o: &mut Out<'a>) {
         self.names.flat(o);
+        self.mult.flat(o);
         self.ty.flat(o);
     }
 }

@@ -1,4 +1,5 @@
-// Generated from GHC.Internal.LanguageExtensions (ghc-lib-parser 9.12).
+// Generated from GHC.Internal.LanguageExtensions (ghc-lib-parser 9.12, and
+// the two extensions that ghc-lib-parser 9.14 adds at the end).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Ext {
@@ -135,8 +136,14 @@ pub enum Ext {
     ExtendedLiterals,
     ListTuplePuns,
     MultilineStrings,
+    ExplicitLevelImports,
+    ImplicitStagePersistence,
 }
-pub const NUM_EXTS: usize = 133;
+/// The number of extensions of GHC 9.12.
+pub const NUM_EXTS_912: usize = 133;
+pub const NUM_EXTS: usize = 135;
+/// Every extension, in GHC's order. GHC 9.12 has the first
+/// [`NUM_EXTS_912`].
 pub const ALL_EXTS: [Ext; NUM_EXTS] = [
     Ext::Cpp,
     Ext::OverlappingInstances,
@@ -271,7 +278,18 @@ pub const ALL_EXTS: [Ext; NUM_EXTS] = [
     Ext::ExtendedLiterals,
     Ext::ListTuplePuns,
     Ext::MultilineStrings,
+    Ext::ExplicitLevelImports,
+    Ext::ImplicitStagePersistence,
 ];
+
+/// The extensions of the GHC version of the run, in GHC's order.
+pub fn all_exts() -> &'static [Ext] {
+    if crate::ghc::is_914() {
+        &ALL_EXTS
+    } else {
+        &ALL_EXTS[..NUM_EXTS_912]
+    }
+}
 impl Ext {
     /// The constructor name, as Haskell's `show` gives it.
     pub fn show(self) -> &'static str {
@@ -409,6 +427,8 @@ impl Ext {
             Ext::ExtendedLiterals => "ExtendedLiterals",
             Ext::ListTuplePuns => "ListTuplePuns",
             Ext::MultilineStrings => "MultilineStrings",
+            Ext::ExplicitLevelImports => "ExplicitLevelImports",
+            Ext::ImplicitStagePersistence => "ImplicitStagePersistence",
         }
     }
     /// The flag name, as GHC's `extensionName` gives it.
@@ -547,6 +567,8 @@ impl Ext {
             Ext::ExtendedLiterals => "ExtendedLiterals",
             Ext::ListTuplePuns => "ListTuplePuns",
             Ext::MultilineStrings => "MultilineStrings",
+            Ext::ExplicitLevelImports => "ExplicitLevelImports",
+            Ext::ImplicitStagePersistence => "ImplicitStagePersistence",
         }
     }
 }
@@ -600,7 +622,7 @@ fn alternate_names(e: Ext) -> &'static [&'static str] {
 
 /// ghc-lib-parser-ex's `readExtension`: look a name up among GHC's flag names.
 pub fn read_extension(s: &str) -> Option<Ext> {
-    for e in ALL_EXTS.iter() {
+    for e in all_exts().iter() {
         if e.flag_name() == s || alternate_names(*e).contains(&s) {
             return Some(*e);
         }
@@ -608,8 +630,29 @@ pub fn read_extension(s: &str) -> Option<Ext> {
     None
 }
 
-/// GHC's `impliedXFlags`: (extension, turn on?, implied extension).
-pub const IMPLIED_X_FLAGS: &[(Ext, bool, Ext)] = &[
+/// GHC's `impliedXFlags` for the GHC version of the run: (extension, turn
+/// on?, implied extension).
+pub fn implied_x_flags() -> &'static [(Ext, bool, Ext)] {
+    if crate::ghc::is_914() {
+        &IMPLIED_X_FLAGS_914
+    } else {
+        IMPLIED_X_FLAGS_912
+    }
+}
+
+/// GHC 9.14's `impliedXFlags`: GHC 9.12's, and `MonadComprehensions` implies
+/// `ParallelListComp` and `ExplicitLevelImports` turns off
+/// `ImplicitStagePersistence`.
+static IMPLIED_X_FLAGS_914: std::sync::LazyLock<Vec<(Ext, bool, Ext)>> = std::sync::LazyLock::new(|| {
+    let mut v = IMPLIED_X_FLAGS_912.to_vec();
+    let at = v.iter().position(|x| *x == (Ext::ParallelArrays, true, Ext::ParallelListComp)).map_or(v.len(), |k| k + 1);
+    v.insert(at, (Ext::MonadComprehensions, true, Ext::ParallelListComp));
+    v.push((Ext::ExplicitLevelImports, false, Ext::ImplicitStagePersistence));
+    v
+});
+
+/// GHC 9.12's `impliedXFlags`.
+const IMPLIED_X_FLAGS_912: &[(Ext, bool, Ext)] = &[
     (Ext::RankNTypes, true, Ext::ExplicitForAll),
     (Ext::QuantifiedConstraints, true, Ext::ExplicitForAll),
     (Ext::ScopedTypeVariables, true, Ext::ExplicitForAll),
@@ -654,7 +697,7 @@ pub const IMPLIED_X_FLAGS: &[(Ext, bool, Ext)] = &[
 pub fn extension_implies(e: Ext) -> (Vec<Ext>, Vec<Ext>) {
     let mut on = Vec::new();
     let mut off = Vec::new();
-    for (a, b, c) in IMPLIED_X_FLAGS.iter().rev() {
+    for (a, b, c) in implied_x_flags().iter().rev() {
         if *a == e {
             if *b {
                 on.push(*c)
@@ -671,7 +714,7 @@ pub fn extension_implied_enabled_by(e: Ext) -> Vec<Ext> {
     let mut res = Vec::new();
     // Map.fromListWith (++) over the sorted implications map: keys in
     // order of `show`, values accumulated newest first.
-    let mut keys: Vec<Ext> = IMPLIED_X_FLAGS.iter().map(|x| x.0).collect();
+    let mut keys: Vec<Ext> = implied_x_flags().iter().map(|x| x.0).collect();
     keys.sort_by_key(|k| k.show());
     keys.dedup();
     for k in keys {
@@ -704,8 +747,17 @@ impl Language {
     }
 }
 
-/// GHC's `languageExtensions`.
+/// GHC's `languageExtensions`. GHC 9.14 adds `ImplicitStagePersistence` to
+/// every language.
 pub fn language_extensions(l: Option<Language>) -> Vec<Ext> {
+    let mut v = language_extensions_912(l);
+    if crate::ghc::is_914() {
+        v.push(Ext::ImplicitStagePersistence);
+    }
+    v
+}
+
+fn language_extensions_912(l: Option<Language>) -> Vec<Ext> {
     use Ext::*;
     match l.unwrap_or(Language::GHC2021) {
         Language::Haskell98 => vec![
@@ -769,13 +821,13 @@ pub fn bad_extensions() -> Vec<Ext> {
 /// HLint's `defaultExtensions`: every extension except the bad ones.
 pub fn default_extensions() -> Vec<Ext> {
     let bad = bad_extensions();
-    ALL_EXTS.iter().copied().filter(|e| !bad.contains(e)).collect()
+    all_exts().iter().copied().filter(|e| !bad.contains(e)).collect()
 }
 
 /// HLint's `configExtensions`.
 pub fn config_extensions() -> Vec<Ext> {
     let bad = really_bad_extensions();
-    ALL_EXTS.iter().copied().filter(|e| !bad.contains(e)).collect()
+    all_exts().iter().copied().filter(|e| !bad.contains(e)).collect()
 }
 
 /// A GHC `DynFlags` extension state: the language and the list of

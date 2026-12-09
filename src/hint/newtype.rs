@@ -31,7 +31,13 @@ fn simple_cons(c: &ConDecl) -> Option<&LType> {
                 ConDetails::Rec(fs) if fs.node.len() == 1 && fs.node[0].node.names.len() == 1 => &fs.node[0].node.ty,
                 _ => return None,
             };
-            if is_unboxed_tuple(t) || is_hashy(t) {
+            // GHC 9.14 keeps a field's strictness and unpackedness apart from
+            // its type, so the checks see the type under them
+            let inner = match &t.node {
+                Type::Bang(_, inner) if crate::ghc::is_914() => inner,
+                _ => t,
+            };
+            if is_unboxed_tuple(inner) || is_hashy(inner) {
                 return None;
             }
             Some(t)

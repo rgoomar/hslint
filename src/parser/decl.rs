@@ -492,12 +492,16 @@ impl<'a> Parser<'a> {
                     Tok::SpecInlinePrag(_, false) => InlineSpec::NoInline,
                     _ => InlineSpec::NoUserInline,
                 };
-                self.advance()?;
-                if *self.t() == Tok::Instance {
+                let prag = self.advance()?;
+                // `SPECIALISE instance`, but not `SPECIALISE INLINE instance`
+                if *self.t() == Tok::Instance && matches!(prag.tok, Tok::SpecPrag(_)) {
                     self.advance()?;
                     let t = self.sigtype()?;
                     self.expect(Tok::ClosePrag)?;
                     Sig::SpecInstSig(src, t)
+                } else if crate::ghc::is_914() {
+                    let act = self.activation()?;
+                    self.spec_sig_914(InlinePragma { src, kind: inl, conlike: false, activation: act })?
                 } else {
                     let act = self.activation()?;
                     let n = self.qvar()?;
@@ -544,7 +548,7 @@ impl<'a> Parser<'a> {
         Ok(Located::new(self.span_from(start), Decl::Sig(sig)))
     }
 
-    fn qvarcon(&mut self) -> PResult<LName> {
+    pub(crate) fn qvarcon(&mut self) -> PResult<LName> {
         if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..)) {
             return self.qcon();
         }
@@ -652,29 +656,7 @@ impl<'a> Parser<'a> {
             };
             let nt = self.advance()?;
             let act = self.activation()?;
-            let mut ty_bndrs = None;
-            let mut tm_bndrs = Vec::new();
-            if *self.t() == Tok::Forall {
-                self.advance()?;
-                let vars = self.rule_vars()?;
-                self.expect_dot()?;
-                if *self.t() == Tok::Forall {
-                    self.advance()?;
-                    let vars2 = self.rule_vars()?;
-                    self.expect_dot()?;
-                    ty_bndrs = Some(
-                        vars.into_iter()
-                            .map(|r| match r.node {
-                                RuleBndr::Plain(n) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: None }),
-                                RuleBndr::Sig(n, k) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: Some(k) }),
-                            })
-                            .collect(),
-                    );
-                    tm_bndrs = vars2;
-                } else {
-                    tm_bndrs = vars;
-                }
-            }
+            let RuleBndrs { ty_bndrs, tm_bndrs } = self.rule_foralls()?.unwrap_or_default();
             let lhs = self.infixexp(false)?;
             self.expect(Tok::Equal)?;
             let rhs = self.exp()?;
@@ -701,6 +683,63 @@ impl<'a> Parser<'a> {
                 Ok(())
             }
             _ => self.parse_error_here(),
+        }
+    }
+
+    /// `rule_foralls`: none, `forall vs.`, or `forall tvs. forall vs.`
+    fn rule_foralls(&mut self) -> PResult<Option<RuleBndrs>> {
+        if *self.t() != Tok::Forall {
+            return Ok(None);
+        }
+        self.advance()?;
+        let vars = self.rule_vars()?;
+        self.expect_dot()?;
+        if *self.t() != Tok::Forall {
+            return Ok(Some(RuleBndrs { ty_bndrs: None, tm_bndrs: vars }));
+        }
+        self.advance()?;
+        let vars2 = self.rule_vars()?;
+        self.expect_dot()?;
+        let ty_bndrs = vars
+            .into_iter()
+            .map(|r| match r.node {
+                RuleBndr::Plain(n) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: None }),
+                RuleBndr::Sig(n, k) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: Some(k) }),
+            })
+            .collect();
+        Ok(Some(RuleBndrs { ty_bndrs: Some(ty_bndrs), tm_bndrs: vars2 }))
+    }
+
+    /// GHC 9.14's `SPECIALISE` pragma, after the activation: `rule_foralls
+    /// infixexp sigtypes_maybe '#-}'`, built by `mkSpecSig`.
+    fn spec_sig_914(&mut self, inl: InlinePragma) -> PResult<Sig> {
+        let bndrs = self.rule_foralls()?;
+        let mut e = self.infixexp(false)?;
+        let mut sigs = None;
+        if *self.t() == Tok::DColon {
+            let colon = self.advance()?;
+            let mut tys = vec![self.sigtype()?];
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+                tys.push(self.sigtype()?);
+            }
+            sigs = Some((colon.span, tys));
+        }
+        self.expect(Tok::ClosePrag)?;
+        // the expression is built in an expression context (`runPV`)
+        crate::parser::resolve_expr(&mut self.lex, &mut e);
+        let Some((colon, mut tys)) = sigs else {
+            return Ok(Sig::SpecSigE(bndrs.unwrap_or_default(), e, inl));
+        };
+        let last = tys.last().map_or(colon, |t| t.span);
+        if tys.len() == 1 {
+            let span = e.span.combine(Span { sl: colon.sl, sc: colon.sc, ..last });
+            let ty = tys.remove(0);
+            return Ok(Sig::SpecSigE(bndrs.unwrap_or_default(), Located::new(span, Expr::ExprWithTySig(Box::new(e), ty)), inl));
+        }
+        match (bndrs, e.node) {
+            (None, Expr::Var(n)) => Ok(Sig::SpecSig(n, tys, inl)),
+            _ => Err(ParseError::new(colon.combine(last), 62037, "SPECIALISE expression doesn't support multiple type ascriptions")),
         }
     }
 
@@ -811,11 +850,17 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let entity = if let Tok::String(s, v) = self.t().clone() {
-            let t = self.advance()?;
-            Some(Located::new(t.span, (s, v)))
-        } else {
-            None
+        // GHC 9.14 also takes a multiline string (GHC #25157)
+        let entity = match self.t().clone() {
+            Tok::String(s, v) => {
+                let t = self.advance()?;
+                Some(Located::new(t.span, (s, v)))
+            }
+            Tok::StringMulti(s, v) if crate::ghc::is_914() => {
+                let t = self.advance()?;
+                Some(Located::new(t.span, (s, v)))
+            }
+            _ => None,
         };
         let name = self.var()?;
         self.expect(Tok::DColon)?;
@@ -1042,8 +1087,10 @@ impl<'a> Parser<'a> {
             while let Type::Par(inner) = &cur.node {
                 cur = inner;
             }
+            // `isRdrTyVar`: a promoted variable (`'a`) is in the variable
+            // name space, so it is not a type variable
             let var = |v: &LType| match &v.node {
-                Type::TyVar(_, n) if !is_tc_name(&n.node) => Some(Some(n.clone())),
+                Type::TyVar(Promoted::NotPromoted, n) if !is_tc_name(&n.node) => Some(Some(n.clone())),
                 Type::Wildcard => Some(None),
                 _ => None,
             };
@@ -1513,6 +1560,17 @@ impl<'a> Parser<'a> {
         let span = self.span_from(start);
         let bndrs = t.node.bndrs;
         let mut body = t.node.body;
+        // `splitLHsGadtTy`: GHC 9.14 also splits the `forall`s after the
+        // outer binders, unless that leaves a record constructor
+        let mut inner = Vec::new();
+        let sigma = if crate::ghc::is_914() && matches!(body.node, Type::ForAll(..)) { Some(body.clone()) } else { None };
+        if sigma.is_some() {
+            while let Type::ForAll(..) = &body.node {
+                let Type::ForAll(tele, b) = body.node else { unreachable!() };
+                inner.push(*tele);
+                body = *b;
+            }
+        }
         let mut ctxt = None;
         if let Type::Qual(_, _) = &body.node {
             if let Type::Qual(c, b) = body.node {
@@ -1521,6 +1579,13 @@ impl<'a> Parser<'a> {
             } else {
                 unreachable!()
             }
+        }
+        if let Some(sigma) = sigma
+            && matches!(&body.node, Type::Fun(_, a, _) if matches!(a.node, Type::Record(_)))
+        {
+            inner.clear();
+            ctxt = None;
+            body = sigma;
         }
         // `mkGadtDecl`: a record argument, or `splitHsFunType`, which looks
         // through parentheses
@@ -1544,7 +1609,7 @@ impl<'a> Parser<'a> {
                 let Type::Fun(_, a, r) = body.node else { unreachable!() };
                 let Type::Record(fields) = a.node else { unreachable!() };
                 let gargs = GADTDetails::Rec(Located::new(a.span, fields));
-                return Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: gargs, res_ty: *r }));
+                return Ok(Located::new(span, ConDecl::GADT { names, bndrs, inner, ctxt, args: gargs, res_ty: *r }));
             }
         }
         let mut args = Vec::new();
@@ -1562,7 +1627,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: GADTDetails::Prefix(args), res_ty: cur }))
+        Ok(Located::new(span, ConDecl::GADT { names, bndrs, inner, ctxt, args: GADTDetails::Prefix(args), res_ty: cur }))
     }
 
     fn con_name(&mut self) -> PResult<LName> {

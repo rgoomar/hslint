@@ -65,49 +65,55 @@ pub struct ParsedModule {
 
 /// The errors of GHC's `DisambECP HsExpr` instance: pattern and command
 /// syntax left in an expression.
-fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
-    use crate::pretty::doc::{nest, sep, text, vcat, beside};
+/// The error for an expression that is only valid as a pattern or a
+/// command, or is otherwise not a valid expression.
+fn expr_context_error(e: &LExpr) -> Option<ParseError> {
+    use crate::pretty::doc::{beside, nest, sep, text, vcat};
     use crate::pretty::ppr::{ppr_lexpr, ppr_prefix_occ, show_msg};
+    let err = |code: u32, msg: String| Some(ParseError { span: e.span, msg, code });
+    match &e.node {
+        Expr::PAs(n, x) => err(
+            84077,
+            show_msg(vcat(vec![
+                sep(vec![text("@-pattern in expression context:"), nest(4, beside(beside(ppr_prefix_occ(&n.node), text("@")), ppr_lexpr(x)))]),
+                text("Type application syntax requires a space before '@'"),
+            ])),
+        ),
+        Expr::PLazy(x) => err(
+            27207,
+            show_msg(vcat(vec![
+                sep(vec![text("Lazy pattern in expression context:"), nest(4, beside(text("~"), ppr_lexpr(x)))]),
+                text("Did you mean to add a space after the '~'?"),
+            ])),
+        ),
+        Expr::PBang(x) => err(
+            95644,
+            show_msg(vcat(vec![
+                sep(vec![text("Bang pattern in expression context:"), nest(4, beside(text("!"), ppr_lexpr(x)))]),
+                text("Did you mean to add a space after the '!'?"),
+            ])),
+        ),
+        Expr::Par(x) if matches!(x.node, Expr::POr(_)) => {
+            err(66718, show_msg(sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
+        }
+        Expr::PBoxedSum(..) => err(9550, show_msg(sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
+        // `checkLamMatchGroup`
+        Expr::Lam(LamVariant::Single, mg) if mg.alts.node.first().is_some_and(|m| m.node.pats.node.is_empty()) => {
+            err(71614, "A lambda requires at least one parameter".to_string())
+        }
+        Expr::PArrApp(..) | Expr::PArrForm(..) => {
+            err(66043, show_msg(vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
+        }
+        _ => None,
+    }
+}
+
+fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
     use crate::visit::{walk_expr, Visitor};
     struct V(Vec<ParseError>);
     impl<'a> Visitor<'a> for V {
         fn visit_expr(&mut self, e: &'a LExpr) {
-            let err = |code: u32, msg: String| Some(ParseError { span: e.span, msg, code });
-            let found = match &e.node {
-                Expr::PAs(n, x) => err(
-                    84077,
-                    show_msg(vcat(vec![
-                        sep(vec![text("@-pattern in expression context:"), nest(4, beside(beside(ppr_prefix_occ(&n.node), text("@")), ppr_lexpr(x)))]),
-                        text("Type application syntax requires a space before '@'"),
-                    ])),
-                ),
-                Expr::PLazy(x) => err(
-                    27207,
-                    show_msg(vcat(vec![
-                        sep(vec![text("Lazy pattern in expression context:"), nest(4, beside(text("~"), ppr_lexpr(x)))]),
-                        text("Did you mean to add a space after the '~'?"),
-                    ])),
-                ),
-                Expr::PBang(x) => err(
-                    95644,
-                    show_msg(vcat(vec![
-                        sep(vec![text("Bang pattern in expression context:"), nest(4, beside(text("!"), ppr_lexpr(x)))]),
-                        text("Did you mean to add a space after the '!'?"),
-                    ])),
-                ),
-                Expr::Par(x) if matches!(x.node, Expr::POr(_)) => {
-                    err(66718, show_msg(sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
-                }
-                Expr::PBoxedSum(..) => err(9550, show_msg(sep(vec![text("Boxed sums not supported:"), nest(2, ppr_lexpr(e))]))),
-                // `checkLamMatchGroup`
-                Expr::Lam(LamVariant::Single, mg) if mg.alts.node.first().is_some_and(|m| m.node.pats.node.is_empty()) => {
-                    err(71614, "A lambda requires at least one parameter".to_string())
-                }
-                Expr::PArrApp(..) | Expr::PArrForm(..) => {
-                    err(66043, show_msg(vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
-                }
-                _ => None,
-            };
+            let found = expr_context_error(e);
             // the parser reduces the children first
             walk_expr(self, e);
             if let Some(f) = found {
@@ -120,6 +126,44 @@ fn check_expr_context(decls: &[LDecl]) -> Vec<ParseError> {
         v.visit_decl(d);
     }
     v.0
+}
+
+/// Resolve an expression as GHC's `runPV` does when it builds it in an
+/// expression context: lazy, bang and as-patterns, or-patterns and arrow
+/// commands are recorded as non-fatal errors and become `_` holes, children
+/// first.
+pub fn resolve_expr(lex: &mut Lexer, e: &mut LExpr) {
+    use crate::visit::{walk_expr_mut, MutVisitor};
+    struct V<'b, 'a>(&'b mut Lexer<'a>);
+    impl MutVisitor for V<'_, '_> {
+        fn visit_expr(&mut self, e: &mut LExpr) {
+            walk_expr_mut(self, e);
+            let hole = match &e.node {
+                Expr::PLazy(_) | Expr::PBang(_) | Expr::PAs(..) | Expr::PArrApp(..) | Expr::PArrForm(..) => true,
+                Expr::Par(x) => matches!(x.node, Expr::POr(_)),
+                _ => false,
+            };
+            if !hole {
+                return;
+            }
+            if let Some(err) = expr_context_error(e) {
+                self.0.nonfatal.push(LexError { loc: err.span.start(), end: err.span.end(), file: err.span.file, msg: err.msg, code: err.code });
+            }
+            e.node = Expr::UnboundVar(RdrName::var("_"));
+        }
+    }
+    V(lex).visit_expr(e);
+}
+
+/// The span of the quoter of a quasi-quote token with a quoter of `len`
+/// characters. GHC 9.14 locates the quoter, just after the `[`; GHC 9.12
+/// does not, and the whole quasi-quote stands in.
+pub fn quoter_span(t: &Token, len: usize) -> Span {
+    if !crate::ghc::is_914() {
+        return t.span;
+    }
+    let sc = t.span.sc + 1;
+    Span { sl: t.span.sl, sc, el: t.span.sl, ec: sc + len as u32, file: t.span.file }
 }
 
 pub fn is_virtual(t: &Token) -> bool {
@@ -135,7 +179,7 @@ impl<'a> Parser<'a> {
     /// `strings_9_12_3` is set.
     pub fn new_with(src: &'a str, file: &str, exts: ExtSet, strings_9_12_3: bool) -> PResult<Parser<'a>> {
         let mut lex = Lexer::new(src, file, exts);
-        lex.strings_9_12_3 = strings_9_12_3;
+        lex.strings_9_12_3 |= strings_9_12_3;
         let tok = lex.next_token()?;
         Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1), ty_op_err: None })
     }
@@ -375,6 +419,8 @@ impl<'a> Parser<'a> {
                 | Tok::Interruptible
                 | Tok::Family
                 | Tok::Role
+                | Tok::Splice
+                | Tok::Quote
         )
     }
 
@@ -404,6 +450,8 @@ impl<'a> Parser<'a> {
             Tok::Interruptible => "interruptible",
             Tok::Family => "family",
             Tok::Role => "role",
+            Tok::Splice => "splice",
+            Tok::Quote => "quote",
             _ => return None,
         })
     }
@@ -741,7 +789,7 @@ impl<'a> Parser<'a> {
             if matches!(wildcard, IEWildcard::Wildcard(_)) && !subs.is_empty() && !self.lex.exts.has(crate::exts::Ext::PatternSynonyms) {
                 return Err(ParseError::new(w.span, 89515, "Illegal export form"));
             }
-            if let IEWrappedName::Name(n) = &w.node {
+            if let IEWrappedName::Name(n) | IEWrappedName::Data(_, n) = &w.node {
                 if matches!(n.node.ns, NameSpace::Var) && !n.node.exact {
                     let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
                     let mut msg = format!("Expecting a type constructor but found a variable, {}.", ascii_quotes(&shown));
@@ -758,7 +806,9 @@ impl<'a> Parser<'a> {
         }
         let span = self.span_from(start);
         let n = w.node.name();
-        let is_var = !n.node.exact && !matches!(n.node.ns, NameSpace::TcClsName | NameSpace::Data) && matches!(w.node, IEWrappedName::Name(_));
+        let is_var = !n.node.exact
+            && !matches!(n.node.ns, NameSpace::TcClsName | NameSpace::Data)
+            && matches!(w.node, IEWrappedName::Name(_) | IEWrappedName::Data(..));
         if is_var {
             Ok(Located::new(span, IE::Var(w)))
         } else {
@@ -770,13 +820,36 @@ impl<'a> Parser<'a> {
     fn qcname_ext(&mut self) -> PResult<LIEWrappedName> {
         let start = self.start();
         if *self.t() == Tok::Type {
-            self.advance()?;
+            let kw = self.advance()?;
             let n = self.oqtycon()?;
+            self.require_explicit_namespaces(&kw, n.span);
             return Ok(Located::new(self.span_from(start), IEWrappedName::Type(Anno(start), n)));
         }
-        // GHC 9.12 has no `data` namespace in import and export lists.
+        // GHC 9.14 adds the `data` namespace
+        if *self.t() == Tok::Data && crate::ghc::is_914() {
+            let kw = self.advance()?;
+            let n = self.qvarcon()?;
+            self.require_explicit_namespaces(&kw, n.span);
+            return Ok(Located::new(self.span_from(start), IEWrappedName::Data(Anno(start), n)));
+        }
         let n = self.qcname()?;
         Ok(Located::new(n.span, IEWrappedName::Name(n)))
+    }
+
+    /// `requireExplicitNamespaces`: a namespace keyword in an import or
+    /// export item needs `ExplicitNamespaces`. GHC 9.12 reports the error at
+    /// the name, and GHC 9.14 at the keyword.
+    fn require_explicit_namespaces(&mut self, kw: &Token, name: Span) {
+        if self.lex.exts.has(crate::exts::Ext::ExplicitNamespaces) {
+            return;
+        }
+        let (span, msg) = if crate::ghc::is_914() {
+            let word = if kw.tok == Tok::Data { "data" } else { "type" };
+            (kw.span, format!("Illegal keyword `{}'", word))
+        } else {
+            (name, "Illegal keyword 'type'".to_string())
+        };
+        self.lex.nonfatal.push(crate::lexer::LexError { loc: span.start(), end: span.end(), file: span.file, msg, code: 47007 });
     }
 
 
@@ -940,6 +1013,7 @@ impl<'a> Parser<'a> {
             self.expect(Tok::ClosePrag)?;
             source = true;
         }
+        let pre_level = self.maybe_splice()?;
         let mut safe = false;
         if *self.t() == Tok::Safe {
             self.advance()?;
@@ -966,6 +1040,23 @@ impl<'a> Parser<'a> {
             pkg_qual = Some((src, s));
         }
         let module = self.modid()?;
+        let post_level = self.maybe_splice()?;
+        // `importDeclLevelStyle`
+        let level = match (pre_level, post_level) {
+            (Some(_), Some((l, t))) => {
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: t.span.start(),
+                    end: t.span.end(),
+                    file: t.span.file,
+                    msg: "Multiple occurrences of a splice or quote keyword".to_string(),
+                    code: 26105,
+                });
+                Some(ImportLevelStyle::Post(l))
+            }
+            (None, Some((l, _))) => Some(ImportLevelStyle::Post(l)),
+            (Some((l, _)), None) => Some(ImportLevelStyle::Pre(l)),
+            (None, None) => None,
+        };
         if *self.t() == Tok::Qualified {
             let t = self.advance()?;
             // `checkImportDecl`
@@ -1012,7 +1103,17 @@ impl<'a> Parser<'a> {
             list = Some((kind, Located::new(self.span_from(ls), items)));
         }
         let span = self.span_from(start);
-        Ok(Located::new(span, ImportDecl { module, pkg_qual, source, safe, qualified, as_, list, level: None }))
+        Ok(Located::new(span, ImportDecl { module, pkg_qual, source, safe, qualified, as_, list, level }))
+    }
+
+    /// `maybe_splice`: the level of an import, with its token.
+    fn maybe_splice(&mut self) -> PResult<Option<(ImportLevel, Token)>> {
+        let level = match self.t() {
+            Tok::Splice => ImportLevel::Splice,
+            Tok::Quote => ImportLevel::Quote,
+            _ => return Ok(None),
+        };
+        Ok(Some((level, self.advance()?)))
     }
 
     pub fn maybe_warning_pragma(&mut self) -> PResult<Option<Located<WarningTxt>>> {

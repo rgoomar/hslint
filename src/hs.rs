@@ -476,10 +476,16 @@ pub fn view_pvar(p: &LPat) -> Option<&str> {
     }
 }
 
+/// The value arguments of a prefix constructor pattern. A GHC 9.14 type
+/// argument after a value argument is an invisible pattern among them.
+pub fn con_pat_value_args(args: &[LPat]) -> impl Iterator<Item = &LPat> {
+    args.iter().filter(|a| !matches!(a.node, Pat::Invis(_)))
+}
+
 /// `view -> PApp_ name args`
 pub fn view_papp(p: &LPat) -> Option<(&str, Vec<&LPat>)> {
     match &from_pparen(p).node {
-        Pat::Con(n, ConPatDetails::Prefix(_, args)) => Some((&n.node.occ, args.iter().collect())),
+        Pat::Con(n, ConPatDetails::Prefix(_, args)) => Some((&n.node.occ, con_pat_value_args(args).collect())),
         Pat::Con(n, ConPatDetails::Infix(a, b)) => Some((&n.node.occ, vec![&**a, &**b])),
         _ => None,
     }

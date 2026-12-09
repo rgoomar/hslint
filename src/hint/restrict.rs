@@ -353,8 +353,12 @@ fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
 }
 
 /// Every located name in a declaration, in traversal order. A quasi-quoter
-/// is an unlocated name in GHC, so `universeBi` does not find it.
+/// is an unlocated name in GHC 9.12, so `universeBi` does not find it. GHC
+/// 9.14 locates it.
 fn decl_all_names(d: &LDecl) -> Vec<&LName> {
+    if crate::ghc::is_914() {
+        return crate::hs::decl_names(d);
+    }
     struct Q(HashSet<*const LName>);
     impl Q {
         fn splice(&mut self, s: &Splice) {

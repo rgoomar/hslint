@@ -1,6 +1,6 @@
 //! Expression grammar (`exp`, `infixexp`, `fexp`, `aexp`, ...).
 
-use super::{PResult, Parser};
+use super::{quoter_span, PResult, Parser};
 use crate::ast::*;
 use crate::exts::Ext;
 use crate::lexer::Tok;
@@ -1024,12 +1024,12 @@ impl<'a> Parser<'a> {
             }
             Tok::QuasiQuote(q, body, bspan) => {
                 let t = self.advance()?;
-                let qn = Located::new(t.span, RdrName::var(&q));
+                let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
                 Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
             Tok::QQuasiQuote(m, q, body, bspan) => {
                 let t = self.advance()?;
-                let qn = Located::new(t.span, RdrName::qual(&m, &q, NameSpace::Var));
+                let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
                 Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
             t if Self::is_varid_tok(&t) => {

@@ -35,6 +35,17 @@ pub trait Visitor<'a>: Sized {
     fn visit_local_binds(&mut self, b: &'a LocalBinds) {
         walk_local_binds(self, b)
     }
+    fn visit_con_decl_field(&mut self, f: &'a LConDeclField) {
+        walk_con_decl_field(self, f)
+    }
+}
+
+pub fn walk_con_decl_field<'a, V: Visitor<'a>>(v: &mut V, f: &'a LConDeclField) {
+    walk_name_list(v, &f.node.names);
+    if let Some(m) = &f.node.mult {
+        walk_arrow(v, m);
+    }
+    v.visit_type(&f.node.ty);
 }
 
 pub fn walk_name_list<'a, V: Visitor<'a>>(v: &mut V, ns: &'a [LName]) {
@@ -538,8 +549,22 @@ pub fn walk_type<'a, V: Visitor<'a>>(v: &mut V, t: &'a LType) {
         Type::Splice(s) => walk_splice(v, s),
         Type::Record(fs) => {
             for f in fs {
-                walk_name_list(v, &f.node.names);
-                v.visit_type(&f.node.ty);
+                v.visit_con_decl_field(f);
+            }
+        }
+    }
+}
+
+fn walk_rule_bndrs<'a, V: Visitor<'a>>(v: &mut V, ty_bndrs: &'a Option<Vec<LTyVarBndr>>, tm_bndrs: &'a [Located<RuleBndr>]) {
+    if let Some(b) = ty_bndrs {
+        walk_bndrs(v, b);
+    }
+    for b in tm_bndrs {
+        match &b.node {
+            RuleBndr::Plain(n) => v.visit_name(n),
+            RuleBndr::Sig(n, t) => {
+                v.visit_name(n);
+                v.visit_type(t);
             }
         }
     }
@@ -558,6 +583,10 @@ pub fn walk_sig<'a, V: Visitor<'a>>(v: &mut V, s: &'a LSig) {
             for t in ts {
                 walk_sig_type(v, t);
             }
+        }
+        Sig::SpecSigE(b, e, _) => {
+            walk_rule_bndrs(v, &b.ty_bndrs, &b.tm_bndrs);
+            v.visit_expr(e);
         }
         Sig::SpecInstSig(_, t) => walk_sig_type(v, t),
         Sig::MinimalSig(..) => {}
@@ -600,16 +629,18 @@ fn walk_con_decl<'a, V: Visitor<'a>>(v: &mut V, c: &'a LConDecl) {
                 }
                 ConDetails::Rec(fs) => {
                     for f in &fs.node {
-                        walk_name_list(v, &f.node.names);
-                        v.visit_type(&f.node.ty);
+                        v.visit_con_decl_field(f);
                     }
                 }
             }
         }
-        ConDecl::GADT { names, bndrs, ctxt, args, res_ty } => {
+        ConDecl::GADT { names, bndrs, inner, ctxt, args, res_ty } => {
             walk_name_list(v, names);
             if let Some(b) = bndrs {
                 walk_bndrs(v, b);
+            }
+            for t in inner {
+                walk_tele(v, t);
             }
             walk_ctxt(v, ctxt);
             match args {
@@ -621,8 +652,7 @@ fn walk_con_decl<'a, V: Visitor<'a>>(v: &mut V, c: &'a LConDecl) {
                 }
                 GADTDetails::Rec(fs) => {
                     for f in &fs.node {
-                        walk_name_list(v, &f.node.names);
-                        v.visit_type(&f.node.ty);
+                        v.visit_con_decl_field(f);
                     }
                 }
             }
@@ -818,18 +848,7 @@ pub fn walk_decl<'a, V: Visitor<'a>>(v: &mut V, d: &'a LDecl) {
         }
         Decl::Rule(r) => {
             for x in &r.rules {
-                if let Some(b) = &x.node.ty_bndrs {
-                    walk_bndrs(v, b);
-                }
-                for b in &x.node.tm_bndrs {
-                    match &b.node {
-                        RuleBndr::Plain(n) => v.visit_name(n),
-                        RuleBndr::Sig(n, t) => {
-                            v.visit_name(n);
-                            v.visit_type(t);
-                        }
-                    }
-                }
+                walk_rule_bndrs(v, &x.node.ty_bndrs, &x.node.tm_bndrs);
                 v.visit_expr(&x.node.lhs);
                 v.visit_expr(&x.node.rhs);
             }
@@ -853,6 +872,10 @@ pub fn walk_sig_inner<'a, V: Visitor<'a>>(v: &mut V, s: &'a Sig) {
             for t in ts {
                 walk_sig_type(v, t);
             }
+        }
+        Sig::SpecSigE(b, e, _) => {
+            walk_rule_bndrs(v, &b.ty_bndrs, &b.tm_bndrs);
+            v.visit_expr(e);
         }
         Sig::SpecInstSig(_, t) => walk_sig_type(v, t),
         Sig::MinimalSig(..) => {}
@@ -982,6 +1005,7 @@ fn sig_mut<V: MutVisitor>(v: &mut V, s: &mut Sig) {
             }
         }
         Sig::SpecInstSig(_, t) => sig_type_mut(v, t),
+        Sig::SpecSigE(_, e, _) => v.visit_expr(e),
         _ => {}
     }
 }

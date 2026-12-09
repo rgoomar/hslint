@@ -1,7 +1,7 @@
 //! Type grammar (`ktype`, `ctype`, `btype`, `atype`, ...).
 
 use super::expr::bx;
-use super::{PResult, Parser};
+use super::{quoter_span, PResult, Parser};
 use crate::ast::*;
 use crate::lexer::Tok;
 use crate::span::{Span, Str};
@@ -411,20 +411,21 @@ impl<'a> Parser<'a> {
                     let name = RdrName::exact(&format!("(#{}#)", ",".repeat(n)), NameSpace::TcClsName);
                     return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
                 }
+                // `'(#' bars '#)'`: no type can start with a bar, so only more
+                // bars or the closing bracket can follow
                 if *self.t() == Tok::Vbar {
-                    let s = self.snapshot();
                     let mut n = 0;
                     while *self.t() == Tok::Vbar {
                         self.advance()?;
                         n += 1;
                     }
-                    if *self.t() == Tok::CUbxParen {
-                        self.advance()?;
-                        let span = self.span_from(start);
-                        let name = RdrName::exact(&format!("Sum{}#", n + 1), NameSpace::TcClsName);
-                        return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
+                    if *self.t() != Tok::CUbxParen {
+                        return self.parse_error_here();
                     }
-                    self.restore(s);
+                    self.advance()?;
+                    let span = self.span_from(start);
+                    let name = RdrName::exact(&format!("Sum{}#", n + 1), NameSpace::TcClsName);
+                    return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
                 }
                 // `comma_types1` or `bar_types2`: the first separator
                 // decides
@@ -547,12 +548,12 @@ impl<'a> Parser<'a> {
             }
             Tok::QuasiQuote(q, body, bspan) => {
                 let t = self.advance()?;
-                let qn = Located::new(t.span, RdrName::var(&q));
+                let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
                 Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
             Tok::QQuasiQuote(m, q, body, bspan) => {
                 let t = self.advance()?;
-                let qn = Located::new(t.span, RdrName::qual(&m, &q, NameSpace::Var));
+                let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
                 Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
             Tok::Dollar => {
@@ -632,9 +633,19 @@ impl<'a> Parser<'a> {
             self.advance()?;
             names.push(self.var()?);
         }
+        // `sig_vars PREFIX_PERCENT atype '::' ctype` (GHC 9.14)
+        let mut mult = None;
+        if *self.t() == Tok::Percent && crate::ghc::is_914() {
+            self.advance()?;
+            let m = self.atype()?;
+            mult = Some(match &m.node {
+                Type::Lit(TyLit::Num(src, 1)) if &**src == "1" => Arrow::Linear,
+                _ => Arrow::Explicit(Box::new(m)),
+            });
+        }
         self.expect(Tok::DColon)?;
         let ty = self.ctype()?;
-        Ok(Located::new(self.span_from(start), ConDeclField { names, ty }))
+        Ok(Located::new(self.span_from(start), ConDeclField { names, mult, ty }))
     }
 
     /// `tv_bndrs`

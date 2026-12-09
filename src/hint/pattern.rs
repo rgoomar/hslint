@@ -216,7 +216,9 @@ fn warn_p(ctx: &Ctx, hint: &str, o: &LPat, to: &LPat, rs: Vec<Refactoring>) -> O
 /// `patHint lang strict`
 fn pat_hint(ctx: &Ctx, lang: bool, strict: bool, o: &LPat, out: &mut Vec<Idea>) {
     match &o.node {
-        Pat::Con(name, ConPatDetails::Prefix(_, args)) if args.len() >= 3 && args.iter().all(|a| matches!(a.node, Pat::Wild)) => {
+        Pat::Con(name, ConPatDetails::Prefix(_, args))
+            if con_pat_value_args(args).count() >= 3 && con_pat_value_args(args).all(|a| matches!(a.node, Pat::Wild)) =>
+        {
             let new = noloc(Pat::Con(name.clone(), ConPatDetails::Rec(RecFields { fields: vec![], dotdot: None })));
             let r = Refactoring::Replace { rtype: RType::Pattern, pos: rspan(o.span), subts: vec![], orig: show_pat(&new) };
             out.push(ctx.raw_idea(Severity::Suggestion, "Use record patterns", o.span, show_pat(o), Some(show_pat(&new)), vec![], vec![r]));

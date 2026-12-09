@@ -418,11 +418,38 @@ fn ppr_pat_builder(e: &LExpr) -> crate::pretty::doc::Doc {
         Expr::Par(x) => beside(beside(text("("), ppr_pat_builder(x)), text(")")),
         Expr::Var(n) => ppr_rdr(&n.node),
         // anything else was built as a pattern already
-        _ => match expr_to_pat_ctx(e.clone(), false, None, true, &mut Vec::new()) {
+        _ => match expr_to_pat_ctx(resolve_in_quotes(e), false, None, true, &mut Vec::new()) {
             Ok(p) => crate::pretty::ppr::ppr_lpat(&p),
             Err(_) => ppr_lexpr(e),
         },
     }
+}
+
+/// GHC builds the bodies of splices and quotes as expressions, so by the
+/// time a pattern error prints them, a lazy, bang or as-pattern, an
+/// or-pattern or an arrow command inside them is a `_` hole.
+fn resolve_in_quotes(e: &LExpr) -> LExpr {
+    use crate::visit::{walk_expr_mut, MutVisitor};
+    struct V(usize);
+    impl MutVisitor for V {
+        fn visit_expr(&mut self, e: &mut LExpr) {
+            let quote = matches!(e.node, Expr::UntypedSplice(_) | Expr::TypedSplice(_) | Expr::UntypedBracket(_) | Expr::TypedBracket(_));
+            self.0 += quote as usize;
+            walk_expr_mut(self, e);
+            self.0 -= quote as usize;
+            let placeholder = match &e.node {
+                Expr::PLazy(_) | Expr::PBang(_) | Expr::PAs(..) | Expr::PArrApp(..) | Expr::PArrForm(..) => true,
+                Expr::Par(x) => matches!(x.node, Expr::POr(_)),
+                _ => false,
+            };
+            if self.0 > 0 && placeholder {
+                e.node = Expr::UnboundVar(RdrName::var("_"));
+            }
+        }
+    }
+    let mut e = e.clone();
+    V(0).visit_expr(&mut e);
+    e
 }
 
 /// GHC's `PsErrInPat` with its parse context.
@@ -457,9 +484,13 @@ fn check_pat(loc: Span, e: LExpr, tyargs: Vec<LType>, args: Vec<LPat>, cx: &Cx) 
             ts.extend(tyargs);
             check_pat(loc, *f, ts, args, cx)
         }
-        Expr::App(f, a) if tyargs.is_empty() => {
+        // GHC 9.14 keeps type arguments in the argument list, so they may
+        // follow value arguments: those become invisible patterns, which
+        // start at the `@` just before the type
+        Expr::App(f, a) if tyargs.is_empty() || crate::ghc::is_914() => {
             let p = check_lpat(*a, cx)?;
             let mut ps = vec![p];
+            ps.extend(tyargs.into_iter().map(|t| Located::new(Span { sc: t.span.sc - 1, ..t.span }, Pat::Invis(t))));
             ps.extend(args);
             check_pat(loc, *f, Vec::new(), ps, cx)
         }

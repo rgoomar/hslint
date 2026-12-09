@@ -426,44 +426,39 @@ fn ctxs_in_decl(d: &mut LDecl) {
     }
 }
 
-struct CollectFields<'a> {
-    out: Vec<&'a LConDeclField>,
-}
-
+/// `childrenBi` for fields: the outermost fields of the declaration, in
+/// traversal order, including those of record types used as arguments or
+/// elsewhere.
 fn collect_fields(d: &LDecl) -> Vec<&LConDeclField> {
-    let mut c = CollectFields { out: Vec::new() };
-    match &d.node {
-        Decl::TyCl(TyClDecl::Data { defn, .. }) => fields_in_defn(defn, &mut c.out),
-        Decl::Inst(InstDecl::DataFamInst(f)) => fields_in_defn(&f.defn, &mut c.out),
-        Decl::Inst(InstDecl::ClsInst(ci)) => {
-            for f in &ci.datafam_insts {
-                fields_in_defn(&f.node.defn, &mut c.out);
-            }
-        }
-        _ => {}
-    }
-    c.out
-}
-
-fn fields_in_defn<'a>(defn: &'a DataDefn, out: &mut Vec<&'a LConDeclField>) {
-    for c in defn.cons.cons() {
-        match &c.node {
-            ConDecl::H98 { args: ConDetails::Rec(fs), .. } => out.extend(fs.node.iter()),
-            ConDecl::GADT { args: GADTDetails::Rec(fs), .. } => out.extend(fs.node.iter()),
-            _ => {}
+    struct C<'a>(Vec<&'a LConDeclField>);
+    impl<'a> Visitor<'a> for C<'a> {
+        fn visit_con_decl_field(&mut self, f: &'a LConDeclField) {
+            self.0.push(f)
         }
     }
+    let mut c = C(Vec::new());
+    c.visit_decl(d);
+    c.0
 }
 
+/// The field as HLint shows it: with its own printer for GHC 9.12, and with
+/// GHC 9.14's `Outputable` instance, which prints operators in prefix form
+/// and the multiplicity.
 fn show_field(f: &ConDeclField, ty: &LType) -> String {
     use crate::pretty::doc::*;
-    use crate::pretty::ppr::{ppr_ltype, ppr_rdr};
+    use crate::pretty::ppr::{ppr_ltype, ppr_mult_ann, ppr_prefix_occ, ppr_rdr};
+    let name = |n: &RdrName| if crate::ghc::is_914() { ppr_prefix_occ(n) } else { ppr_rdr(n) };
     let names = if f.names.len() == 1 {
-        ppr_rdr(&f.names[0].node)
+        name(&f.names[0].node)
     } else {
-        sep(punctuate(text(","), f.names.iter().map(|x| ppr_rdr(&x.node)).collect()))
+        sep(punctuate(text(","), f.names.iter().map(|x| name(&x.node)).collect()))
     };
-    render(&hsep(vec![names, text("::"), ppr_ltype(ty)]))
+    let mut parts = vec![names];
+    if let Some(m) = &f.mult {
+        parts.push(ppr_mult_ann(m));
+    }
+    parts.extend([text("::"), ppr_ltype(ty)]);
+    render(&hsep(parts))
 }
 
 pub fn bracket_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {

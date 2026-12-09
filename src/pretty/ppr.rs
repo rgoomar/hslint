@@ -890,12 +890,16 @@ pub fn ppr_sig(s: &Sig) -> Doc {
         }
         Sig::SpecSig(n, tys, p) => {
             let pfx = if p.src.is_empty() { t("{-# SPECIALISE") } else { t(&p.src) };
-            let inl = match p.kind {
-                InlineSpec::NoUserInline => empty(),
-                k => t(inline_name(k)),
-            };
-            let pp_inl = sp(inl, ppr_activation(&p.activation));
+            // `pprInline` leaves the keyword to the pragma's source text
+            let pp_inl = ppr_activation(&p.activation);
             let body = sp(pp_inl, ppr_var_sig(std::slice::from_ref(n), interpp_sp_comma(tys.iter().map(ppr_sig_type).collect())));
+            sp(sp(pfx, body), t("#-}"))
+        }
+        Sig::SpecSigE(b, e, p) => {
+            let pfx = if p.src.is_empty() { t("{-# SPECIALISE") } else { t(&p.src) };
+            // `pprInline` leaves the keyword to the pragma's source text
+            let pp_inl = ppr_activation(&p.activation);
+            let body = sp(pp_inl, hang(ppr_rule_bndrs(&b.ty_bndrs, &b.tm_bndrs), 2, ppr_lexpr(e)));
             sp(sp(pfx, body), t("#-}"))
         }
         Sig::SpecInstSig(src, ty) => sp(sp(t(src), sp(t("instance"), ppr_sig_type(ty))), t("#-}")),
@@ -1107,6 +1111,36 @@ fn ppr_arrow(a: &Arrow) -> Doc {
     }
 }
 
+/// The binders of a rule: `forall a. forall (x :: a).`
+fn ppr_rule_bndrs(ty_bndrs: &Option<Vec<LTyVarBndr>>, tm_bndrs: &[Located<RuleBndr>]) -> Doc {
+    let fa_ty = match ty_bndrs {
+        None => empty(),
+        Some(b) => bs(sp(t("forall"), fsep(b.iter().map(|x| ppr_tv_bndr(&x.node)).collect())), char('.')),
+    };
+    let fa_tm = if ty_bndrs.is_none() && tm_bndrs.is_empty() {
+        empty()
+    } else {
+        let bndrs = tm_bndrs
+            .iter()
+            .map(|b| match &b.node {
+                RuleBndr::Plain(n) => ppr_rdr(&n.node),
+                RuleBndr::Sig(n, ty) => parens(bs(bs(ppr_rdr(&n.node), dcolon()), ppr_ltype(ty))),
+            })
+            .collect();
+        bs(sp(t("forall"), fsep(bndrs)), char('.'))
+    };
+    sp(fa_ty, fa_tm)
+}
+
+/// GHC 9.14's `pprHsMultAnn` for the multiplicity of a field.
+pub fn ppr_mult_ann(m: &Arrow) -> Doc {
+    match m {
+        Arrow::Unrestricted => empty(),
+        Arrow::Linear => t("%1"),
+        Arrow::Explicit(m) => bs(t("%"), ppr_ltype(m)),
+    }
+}
+
 fn ppr_occ_with_tick(infix: bool, prom: Promoted, n: &RdrName) -> Doc {
     let d = if infix { ppr_infix_occ(n) } else { ppr_prefix_occ(n) };
     if prom == Promoted::IsPromoted { bs(char('\''), d) } else { d }
@@ -1122,6 +1156,10 @@ pub fn ppr_con_decl_fields(fields: &[LConDeclField]) -> Doc {
                     ppr_prefix_occ(&f.node.names[0].node)
                 } else {
                     sep(punctuate(comma(), f.node.names.iter().map(|n| ppr_prefix_occ(&n.node)).collect()))
+                };
+                let names = match &f.node.mult {
+                    Some(m) => sp(names, ppr_mult_ann(m)),
+                    None => names,
                 };
                 sp(sp(names, dcolon()), ppr_ltype(&f.node.ty))
             })
@@ -1280,12 +1318,13 @@ fn ppr_con_decl(c: &ConDecl) -> Doc {
             };
             sep(vec![head, details])
         }
-        ConDecl::GADT { names, bndrs, ctxt, args, res_ty } => {
+        ConDecl::GADT { names, bndrs, inner, ctxt, args, res_ty } => {
             let names_d = ppr_with_commas(names.iter().map(|n| ppr_prefix_occ(&n.node)).collect());
             let outer = match bndrs {
                 None => empty(),
                 Some(b) => ppr_forall_tele(&ForAllTelescope::Invis(b.clone())),
             };
+            let outer = if inner.is_empty() { outer } else { sp(outer, hsep(inner.iter().map(ppr_forall_tele).collect())) };
             let mut argv: Vec<Doc> = match args {
                 GADTDetails::Prefix(ts) => ts.iter().map(|x| sp(ppr_ltype(&x.ty), ppr_arrow(&x.mult))).collect(),
                 GADTDetails::Rec(fs) => vec![sp(ppr_con_decl_fields(&fs.node), arrow())],
@@ -1554,32 +1593,9 @@ pub fn ppr_decl(d: &Decl) -> Doc {
                 .map(|x| {
                     let rd = &x.node;
                     let name = t(&rd.name.node.0);
-                    let fa_ty = match &rd.ty_bndrs {
-                        None => empty(),
-                        Some(b) => bs(sp(t("forall"), fsep(b.iter().map(|x| ppr_tv_bndr(&x.node)).collect())), char('.')),
-                    };
-                    let fa_tm = if rd.ty_bndrs.is_none() && rd.tm_bndrs.is_empty() {
-                        empty()
-                    } else {
-                        bs(
-                            sp(
-                                t("forall"),
-                                fsep(
-                                    rd.tm_bndrs
-                                        .iter()
-                                        .map(|b| match &b.node {
-                                            RuleBndr::Plain(n) => ppr_rdr(&n.node),
-                                            RuleBndr::Sig(n, ty) => parens(bs(bs(ppr_rdr(&n.node), dcolon()), ppr_ltype(ty))),
-                                        })
-                                        .collect(),
-                                ),
-                            ),
-                            char('.'),
-                        )
-                    };
                     sep(vec![
                         sp(name, ppr_activation(&rd.act)),
-                        nest(4, sp(sp(fa_ty, fa_tm), ppr_lexpr(&rd.lhs))),
+                        nest(4, sp(ppr_rule_bndrs(&rd.ty_bndrs, &rd.tm_bndrs), ppr_lexpr(&rd.lhs))),
                         nest(6, sp(equals(), ppr_lexpr(&rd.rhs))),
                     ])
                 })

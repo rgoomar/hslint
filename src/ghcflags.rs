@@ -1,6 +1,7 @@
 //! GHC's dynamic flags (`flagsDynamic`) and the arguments they take,
-//! from `GHC.Driver.Session` in ghc-lib-parser 9.12. Flags generated from
-//! lists (warnings, `-f` and `-X` flags) take no argument and are left out.
+//! from `GHC.Driver.Session` in ghc-lib-parser 9.12, and the flags that 9.14
+//! adds. Flags generated from lists (warnings, `-f` and `-X` flags) take no
+//! argument and are left out.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptKind {
@@ -18,6 +19,16 @@ pub enum OptKind {
 
 use OptKind::*;
 
+/// The dynamic flags of the GHC version of the run.
+pub fn dynamic_flags() -> impl Iterator<Item = &'static (&'static str, OptKind)> {
+    let extra: &[(&str, OptKind)] = if crate::ghc::is_914() { DYNAMIC_FLAGS_914 } else { &[] };
+    DYNAMIC_FLAGS.iter().chain(extra)
+}
+
+/// The dynamic flags that GHC 9.14 adds.
+const DYNAMIC_FLAGS_914: &[(&str, OptKind)] = &[("ddump-stg-from-js-sinker", NoArg), ("mssse3", NoArg)];
+
+/// GHC 9.12's dynamic flags.
 pub const DYNAMIC_FLAGS: &[(&str, OptKind)] = &[
     ("n", NoArg),
     ("cpp", NoArg),

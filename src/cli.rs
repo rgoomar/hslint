@@ -54,6 +54,7 @@ pub struct Cmd {
     pub generate_md: Vec<String>,
     pub generate_json: Vec<String>,
     pub generate_config: Vec<String>,
+    pub ghc_version: Option<String>,
 }
 
 const HELP: &str = "hslint-rs: a fast, HLint-compatible Haskell linter (implements HLint v3.10)
@@ -91,6 +92,8 @@ Common flags:
      --cpp-file=FILE                       CPP pre-include file
      --cpp-simple                          Use a simple CPP (strip # lines)
      --cpp-ansi                            Use CPP in ANSI compatibility mode
+     --ghc-version=VERSION                 Parse as GHC 9.12 (the default, as
+                                           HLint 3.10 does) or GHC 9.14
      --json                                Display hint data as JSON
      --cc                                  Display hint data as Code Climate
                                            Issues
@@ -148,6 +151,7 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
     ("datadir", None),
     ("refactor-options", None),
     ("with-refactor", None),
+    ("ghc-version", None),
 ];
 
 /// Flags that take an optional value.
@@ -221,6 +225,12 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
         "generate-config" => cmd.generate_config.push(if v.is_empty() { "warning".to_string() } else { v }),
         "refactor-options" => cmd.refactor_options = v,
         "with-refactor" => cmd.with_refactor = v,
+        "ghc-version" => {
+            if crate::ghc::GhcVersion::read(&v).is_none() {
+                return Err(format!("Unsupported GHC version {:?}, expected one of: 9.12 9.14", v));
+            }
+            cmd.ghc_version = Some(v)
+        }
         _ => {}
     }
     Ok(())
@@ -412,7 +422,7 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
                 None => defines.push((d.clone(), String::new())),
             }
         }
-        defines.push(("__GLASGOW_HASKELL__".to_string(), "910".to_string()));
+        defines.push(("__GLASGOW_HASKELL__".to_string(), crate::ghc::version().glasgow_haskell().to_string()));
         CppMode::Cpphs(CppOptions { defines, includes: cmd.cpp_include.clone(), ansi: cmd.cpp_ansi })
     };
     let mut fixities: Vec<_> = settings
@@ -486,6 +496,15 @@ fn read_settings(files: &[(String, Option<String>)]) -> Result<Vec<Setting>, Str
     Ok(settings_from_config(items))
 }
 
+/// Select the GHC version that `--ghc-version` gives, if any. The last
+/// occurrence wins, and an argument in a settings file comes before the
+/// command line.
+fn select_ghc_version(cmd: &Cmd) {
+    if let Some(v) = cmd.ghc_version.as_deref().and_then(crate::ghc::GhcVersion::read) {
+        crate::ghc::set_version(v);
+    }
+}
+
 /// `readAllSettings`
 pub fn read_all_settings(args: &[String], cmd: Cmd) -> Result<(Cmd, Vec<Setting>), String> {
     let mut files = hint_files(&cmd)?;
@@ -507,7 +526,11 @@ pub fn read_all_settings(args: &[String], cmd: Cmd) -> Result<(Cmd, Vec<Setting>
         all.extend(args.iter().cloned());
         add_git_files(parse_args(&all)?)?
     };
-    let mut settings = settings1;
+    // a GHC version from the settings files: read them again, so that their
+    // rules are parsed as the files to lint are
+    let before = crate::ghc::version();
+    select_ghc_version(&cmd);
+    let mut settings = if crate::ghc::version() != before { read_settings(&files)? } else { settings1 };
     if !cmd.find.is_empty() {
         let flags = parse_flags(&cmd, &[])?;
         for f in &cmd.find {
@@ -732,6 +755,7 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    select_ghc_version(&cmd);
     if cmd.verbose {
         crate::timing::enable_loud();
     }
@@ -742,7 +766,7 @@ pub fn run(args: Vec<String>) -> i32 {
     if let Some(f) = args.iter().position(|a| a == "--dump-cpp").and_then(|k| args.get(k + 1)) {
         let src = std::fs::read_to_string(f).unwrap_or_default();
         let opts = CppOptions {
-            defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), "910".into())],
+            defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), crate::ghc::version().glasgow_haskell().into())],
             includes: vec![],
             ansi: false,
         };

@@ -67,6 +67,9 @@ pub enum Tok {
     Lcases,
     Proc,
     Rec,
+    /// `splice` and `quote`, the import levels of `ExplicitLevelImports`
+    Splice,
+    Quote,
 
     // pragmas (the source text of the opening, e.g. "{-# INLINE")
     InlinePrag(Str, InlineKind, bool), // bool: conlike
@@ -327,9 +330,10 @@ pub struct Lexer<'a> {
     /// Fatal errors of expressions that may still become patterns (GHC
     /// reports them only once it builds the expression as an expression).
     pub pending: Vec<LexError>,
-    /// Lex multiline strings as GHC 9.12.3 does, with only the string
-    /// rules. HLint 3.10's lexer (GHC 9.12.1) crashes on some multiline
-    /// strings; `parse_module` lexes such a file again with this set.
+    /// Lex strings as GHC 9.12.3 and 9.14 do, with only the string rules
+    /// in multiline strings and tabs in gaps. Set for GHC 9.14. HLint
+    /// 3.10's lexer (GHC 9.12.1) crashes on some multiline strings;
+    /// `parse_module` lexes such a file again with this set.
     pub strings_9_12_3: bool,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
@@ -477,25 +481,24 @@ fn is_smart_quote(c: char) -> bool {
 
 /// GHC's `$whitechar`, which does not include tabs (they are lexed by a
 /// separate rule).
-fn is_gap_white(c: char) -> bool {
-    c != '\t' && is_whitechar(c)
-}
-
 /// The code of the error that stands for a crash of GHC 9.12.1's lexer
 /// (`alex rule requiring context was invoked by alexScan`, GHC #25609).
 pub const LEXER_CRASH: u32 = u32::MAX;
 
-/// GHC's `$whitechar`, with tabs: Unicode spaces count.
+/// White space between tokens: GHC's `$whitechar` and tabs, which the
+/// lexer skips with a warning. Unicode spaces count.
 pub fn is_white(c: char) -> bool {
-    is_whitechar(c)
+    c == '\t' || is_whitechar(c)
 }
 
-fn is_whitechar(c: char) -> bool {
-    matches!(c, ' ' | '\n' | '\r' | '\x0c' | '\x0b' | '\t') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
+/// GHC's `$whitechar`. GHC 9.14 adds tabs (GHC #26415).
+pub fn is_whitechar(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\r' | '\x0c' | '\x0b') || (c == '\t' && crate::ghc::is_914()) || (!c.is_ascii() && uni_class(c) == UniClass::Space)
 }
 
+/// GHC's `$white_no_nl`: `$whitechar` without newlines.
 fn is_white_no_nl(c: char) -> bool {
-    matches!(c, ' ' | '\r' | '\x0c' | '\x0b') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
+    c != '\n' && is_whitechar(c)
 }
 
 fn is_graphic(c: char) -> bool {
@@ -562,6 +565,8 @@ fn reserved_word(s: &str, exts: &ExtSet) -> Option<Tok> {
         "javascript" if exts.has(Ext::ForeignFunctionInterface) => Tok::JavaScriptCallConv,
         "rec" if exts.has(Ext::Arrows) || exts.has(Ext::RecursiveDo) => Tok::Rec,
         "proc" if exts.has(Ext::Arrows) => Tok::Proc,
+        "splice" if exts.has(Ext::ExplicitLevelImports) => Tok::Splice,
+        "quote" if exts.has(Ext::ExplicitLevelImports) => Tok::Quote,
         _ => return None,
     };
     Some(t)
@@ -635,7 +640,7 @@ impl<'a> Lexer<'a> {
             comments: Vec::new(),
             nonfatal: Vec::new(),
             pending: Vec::new(),
-            strings_9_12_3: false,
+            strings_9_12_3: crate::ghc::is_914(),
             in_rule_prag: false,
             alr: if exts.has(Ext::AlternativeLayoutRule) {
                 let l = Loc::new(1, 1);
@@ -2542,10 +2547,10 @@ impl<'a> Lexer<'a> {
                 Some('\\') => {
                     // gap or escape
                     if let Some(n) = self.char_at(self.pos + 1) {
-                        if is_gap_white(n) {
+                        if self.is_gap_white(n) {
                             self.bump();
                             while let Some(c) = self.char_at(self.pos) {
-                                if is_gap_white(c) {
+                                if self.is_gap_white(c) {
                                     self.bump();
                                 } else {
                                     break;
@@ -2838,12 +2843,16 @@ impl<'a> Lexer<'a> {
     }
 
     /// `@gap` at `p` (a backslash): its end.
+    /// White space in a string gap. GHC 9.12.3 and 9.14 allow tabs (GHC
+    /// #26415).
+    fn is_gap_white(&self, c: char) -> bool {
+        is_whitechar(c) || (c == '\t' && self.strings_9_12_3)
+    }
+
     fn gap_end(&self, p: usize) -> Option<usize> {
         let mut q = p + 1;
         let mut any = false;
-        // GHC 9.12.3 also allows tabs in gaps (GHC #26415)
-        let tabs = self.strings_9_12_3;
-        while let Some(c) = self.char_at(q).filter(|c| is_gap_white(*c) || (tabs && *c == '\t')) {
+        while let Some(c) = self.char_at(q).filter(|c| self.is_gap_white(*c)) {
             q += c.len_utf8();
             any = true;
         }

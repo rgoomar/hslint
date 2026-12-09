@@ -81,9 +81,9 @@ pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>)
         if !b[i..].starts_with(b"{-#") {
             return (out, None);
         }
-        // pragma name
+        // pragma name, after `$whitechar*`
         let mut j = i + 3;
-        while let Some(c) = src[j..].chars().next().filter(|c| crate::lexer::is_white(*c)) {
+        while let Some(c) = src[j..].chars().next().filter(|c| crate::lexer::is_whitechar(*c)) {
             j += c.len_utf8();
         }
         let ns = j;
@@ -192,10 +192,17 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
         }
     };
     // where GHC puts the token at `p`: a pragma that reads its text starts
-    // after its name
-    let token_at = |p: usize| -> usize {
+    // after its name. Such a pragma without its `#-}` makes the lexer fail,
+    // and the stream ends at the last token.
+    let token_at = |p: usize, last_tok: usize| -> usize {
         match pragma_token(src, p) {
-            Some((name, end)) if matches!(name.as_str(), "options" | "options_ghc" | "options_haddock" | "include") => end,
+            Some((name, end)) if matches!(name.as_str(), "options" | "options_ghc" | "options_haddock" | "include") => {
+                if src[end..].contains("#-}") {
+                    end
+                } else {
+                    last_tok
+                }
+            }
             _ => p,
         }
     };
@@ -239,7 +246,7 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 // the end of the input is the EOF token; `}' fails as no
                 // layout context is open
                 let lexable = p >= b.len() || b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || b"()[],;`{".contains(&b[p]);
-                return Err(if lexable { token_at(p) } else { last_tok });
+                return Err(if lexable { token_at(p, last_tok) } else { last_tok });
             }
         }
         p = match skip(p) {
@@ -255,7 +262,7 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
             continue;
         }
         let lexable = p >= b.len() || ident_end(p).is_some() || b[p..].starts_with(b"{-#") || b"()[];`{".contains(&b[p]);
-        return Err(if lexable { token_at(p) } else { last_tok });
+        return Err(if lexable { token_at(p, last_tok) } else { last_tok });
     }
 }
 
@@ -272,7 +279,7 @@ fn pragma_token(src: &str, p: usize) -> Option<(String, usize)> {
         "complete", "column",
     ];
     let rest = &src[p + 3..];
-    let ns = p + 3 + (rest.len() - rest.trim_start().len());
+    let ns = p + 3 + rest.chars().take_while(|c| crate::lexer::is_whitechar(*c)).map(char::len_utf8).sum::<usize>();
     let mut e = ns;
     for c in src[ns..].chars() {
         if c.is_alphanumeric() || c == '_' {
@@ -468,7 +475,11 @@ fn read_hs_string(s: &str, p: usize) -> Option<(String, usize)> {
 }
 
 /// GHC's panic for a response file in a pragma.
-pub const PANIC_NO_ARG: &str = "panic! (the 'impossible' happened)\n  GHC version 9.12.1:\n\tprocessArgs: no arg yet\n\nPlease report this as a GHC bug:  https://www.haskell.org/ghc/reportabug\n";
+/// GHC's panic for a response file (`@file`) in `OPTIONS_GHC`.
+pub fn panic_no_arg() -> String {
+    let version = if crate::ghc::is_914() { "9.14.1" } else { "9.12.1" };
+    format!("panic! (the 'impossible' happened)\n  GHC version {}:\n\tprocessArgs: no arg yet\n\nPlease report this as a GHC bug:  https://www.haskell.org/ghc/reportabug\n", version)
+}
 
 /// The extension settings HLint parses with before reading the file.
 #[derive(Clone, Debug)]
@@ -523,7 +534,7 @@ fn set_ext(flags: &mut ExtFlags, e: Ext) {
 fn extension_implies_ordered(e: Ext) -> (Vec<Ext>, Vec<Ext>) {
     let mut on = Vec::new();
     let mut off = Vec::new();
-    for (a, b, c) in crate::exts::IMPLIED_X_FLAGS.iter() {
+    for (a, b, c) in crate::exts::implied_x_flags().iter() {
         if *a == e {
             if *b {
                 on.push(*c)
@@ -548,7 +559,7 @@ pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, Stri
     file_flags_at(base, &at).map_err(|e| match e {
         FlagError::Unsupported(m, _) => m,
         FlagError::Usage(xs) => xs.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("\n"),
-        FlagError::Panic => PANIC_NO_ARG.to_string(),
+        FlagError::Panic => panic_no_arg(),
     })
 }
 
@@ -565,7 +576,7 @@ pub enum FlagError {
 
 /// As `file_flags`, with the offset of a bad flag.
 pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlags, FlagError> {
-    use crate::ghcflags::{OptKind, DYNAMIC_FLAGS};
+    use crate::ghcflags::{dynamic_flags, OptKind};
     let mut flags = base.initial();
     // `combineSafeFlags`; `None` is `Sf_Ignore`
     let mut safe_mode: Option<Option<&str>> = None;
@@ -644,7 +655,7 @@ pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlag
         // anything unknown is left over
         let Some(a) = arg.strip_prefix('-') else { continue };
         let mut best: Option<(usize, OptKind, &str)> = None;
-        for (name, kind) in DYNAMIC_FLAGS {
+        for (name, kind) in dynamic_flags() {
             let Some(rest) = a.strip_prefix(name) else { continue };
             let ok = match kind {
                 OptKind::NoArg | OptKind::SepArg => rest.is_empty(),
