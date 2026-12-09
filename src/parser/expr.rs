@@ -686,6 +686,12 @@ impl<'a> Parser<'a> {
     }
 
     fn record_braces(&mut self, start: Span, e: LExpr) -> PResult<LExpr> {
+        let r = self.record_braces_inner(start, e)?;
+        self.check_record_syntax(r.span, || crate::pretty::ppr::show_expr(&r));
+        Ok(r)
+    }
+
+    fn record_braces_inner(&mut self, start: Span, e: LExpr) -> PResult<LExpr> {
         self.expect(Tok::OCurly)?;
         let mut fields: Vec<Located<RecField<LExpr>>> = Vec::new();
         let mut proj_fields: Vec<Located<RecProjField>> = Vec::new();

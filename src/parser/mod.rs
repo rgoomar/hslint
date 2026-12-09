@@ -181,6 +181,12 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_error_here<T>(&self) -> PResult<T> {
+        if let Tok::StringMulti(..) = self.tok.tok {
+            // GHC reports the opening quotes, the text its lexer matched
+            let s = self.tok.span;
+            let span = Span { el: s.sl, ec: s.sc + 3, ..s };
+            return Err(ParseError { span, msg: "parse error on input `\"\"\"'".to_string(), code: 58481 });
+        }
         let text = &self.lex.src[self.tok.start as usize..self.tok.end as usize];
         if text.is_empty() {
             return Err(ParseError {

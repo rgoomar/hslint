@@ -49,6 +49,10 @@ impl<'a> Parser<'a> {
             }
             Tok::RArrow => {
                 self.advance()?;
+                // `fromSpecTyVarBndrs`
+                if let Some(b) = bndrs.iter().find(|b| b.node.flag == BndrFlag::Inferred) {
+                    return Err(super::ParseError::new(b.span, 57342, "Inferred type variables are not allowed here"));
+                }
                 let bndrs = bndrs.into_iter().map(|mut b| {
                     b.node.flag = BndrFlag::Required;
                     b
@@ -245,6 +249,15 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `checkRecordSyntax`: record syntax needs `TraditionalRecordSyntax`
+    /// (a non-fatal error).
+    pub fn check_record_syntax(&mut self, span: Span, shown: impl FnOnce() -> String) {
+        if !self.lex.exts.has(crate::exts::Ext::TraditionalRecordSyntax) {
+            let msg = format!("Illegal record syntax: {}", shown());
+            self.lex.nonfatal.push(crate::lexer::LexError { loc: span.start(), end: span.end(), file: span.file, msg, code: 65719 });
+        }
+    }
+
     /// `ftype`: type application.
     pub fn ftype(&mut self) -> PResult<LType> {
         let start = self.start();
@@ -359,7 +372,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 self.expect(Tok::CCurly)?;
-                Ok(Located::new(self.span_from(start), Type::Record(fields)))
+                let t = Located::new(self.span_from(start), Type::Record(fields));
+                self.check_record_syntax(t.span, || crate::pretty::ppr::show_type(&t));
+                Ok(t)
             }
             Tok::OParen => self.paren_type(start, Promoted::NotPromoted),
             Tok::OUbxParen => {

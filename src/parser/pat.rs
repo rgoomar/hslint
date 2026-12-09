@@ -9,9 +9,55 @@ use crate::span::Span;
 
 /// GHC's `PsErrParseErrorInCmd`.
 fn cmd_err<T>(e: &LExpr) -> PResult<T> {
-    use crate::pretty::doc::{hang, text};
-    let d = hang(text("Parse error in command:"), 2, crate::pretty::ppr::ppr_lexpr(e));
-    Err(ParseError { span: e.span, msg: crate::pretty::ppr::show(&d), code: 3790 })
+    use crate::pretty::doc::{beside, hang, text, vcat};
+    use crate::pretty::ppr::{ppr_infix_occ, ppr_lexpr, show_expr};
+    let fail = |span: Span, d: crate::pretty::doc::Doc| -> PResult<T> {
+        let d = hang(text("Parse error in command:"), 2, d);
+        Err(ParseError { span, msg: crate::pretty::ppr::show(&d), code: 3790 })
+    };
+    // the `cmdFail` messages of GHC's `DisambECP HsCmd` instance
+    match &e.node {
+        Expr::SectionR(op, c) => {
+            let o = match &op.node {
+                Expr::Var(n) => ppr_infix_occ(&n.node),
+                _ => ppr_lexpr(op),
+            };
+            fail(e.span, beside(o, ppr_lexpr(c)))
+        }
+        Expr::ExplicitTuple(args, boxity) => {
+            let xs: Vec<String> = args
+                .iter()
+                .map(|a| match &a.node {
+                    TupArg::Present(x) => show_expr(x),
+                    TupArg::Missing => String::new(),
+                })
+                .collect();
+            let (o, c) = if *boxity == Boxity::Unboxed { ("(#", "#)") } else { ("(", ")") };
+            fail(e.span, text(&format!("{}{}{}", o, xs.join(","), c)))
+        }
+        Expr::FunArr(m, _, _) => {
+            // `mkHsMultPV` comes before the arrow
+            let (mspan, md) = match m {
+                Some(m) => (m.span, show_expr(m)),
+                None => return fail(e.span, ppr_lexpr(e)),
+            };
+            let span = Span { sc: mspan.sc - 1, ..mspan };
+            fail(span, text(&format!("%{}", md)))
+        }
+        Expr::Do(DoFlavour::DoExpr(Some(m)), ..) => {
+            // `PsErrQualifiedDoInCmd`
+            let d = hang(
+                text("Parse error in command:"),
+                2,
+                vcat(vec![
+                    text(&format!("Found a qualified {}.do block in a command, but", m)),
+                    text("qualified 'do' is not supported in commands."),
+                ]),
+            );
+            Err(ParseError { span: e.span, msg: crate::pretty::ppr::show(&d), code: 54089 })
+        }
+        _ => fail(e.span, ppr_lexpr(e)),
+    }
 }
 
 pub fn is_data_con(n: &RdrName) -> bool {
@@ -27,13 +73,19 @@ pub fn is_data_con(n: &RdrName) -> bool {
 }
 
 impl<'a> Parser<'a> {
-    pub fn expr_to_pat(&self, e: LExpr) -> PResult<LPat> {
-        expr_to_pat(e, self.lex.exts.has(Ext::NPlusKPatterns))
+    pub fn expr_to_pat(&mut self, e: LExpr) -> PResult<LPat> {
+        self.arg_to_pat(e, None)
     }
 
     /// `checkLArgPat` for the arguments of a function binding.
-    pub fn arg_to_pat(&self, e: LExpr, infix_fun: Option<&RdrName>) -> PResult<LPat> {
-        expr_to_pat_ctx(e, self.lex.exts.has(Ext::NPlusKPatterns), infix_fun)
+    pub fn arg_to_pat(&mut self, e: LExpr, infix_fun: Option<&RdrName>) -> PResult<LPat> {
+        let mut nonfatal = Vec::new();
+        let bang = self.lex.exts.has(Ext::BangPatterns);
+        let r = expr_to_pat_ctx(e, self.lex.exts.has(Ext::NPlusKPatterns), infix_fun, bang, &mut nonfatal);
+        for e in nonfatal {
+            self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg: e.msg, code: e.code });
+        }
+        r
     }
 
     pub fn expr_to_cmd(&mut self, e: LExpr) -> PResult<LCmd> {
@@ -70,16 +122,19 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
-    expr_to_pat_ctx(e, nplusk, None)
-}
-
 /// `checkPattern`, after the errors GHC raises while building the pattern.
 /// `fun` is the operator of an infix function binding whose arguments are
 /// being checked (GHC's `ParseContext`).
-pub fn expr_to_pat_ctx(e: LExpr, nplusk: bool, fun: Option<&RdrName>) -> PResult<LPat> {
-    pat_build(&e)?;
+pub fn expr_to_pat_ctx(e: LExpr, nplusk: bool, fun: Option<&RdrName>, bang: bool, nonfatal: &mut Vec<ParseError>) -> PResult<LPat> {
+    pat_build(&e, &mut B { bang, nonfatal })?;
     check_lpat(e, &Cx { nplusk, fun })
+}
+
+/// The state of `pat_build`: whether `BangPatterns` is on, and the
+/// non-fatal errors found.
+struct B<'a> {
+    bang: bool,
+    nonfatal: &'a mut Vec<ParseError>,
 }
 
 struct Cx<'a> {
@@ -93,35 +148,40 @@ fn err<T>(span: Span, code: u32, msg: impl Into<String>) -> PResult<T> {
 
 /// The errors of GHC's `DisambECP PatBuilder` instance, raised while the
 /// parser builds a pattern (children first).
-fn pat_build(e: &LExpr) -> PResult<()> {
+fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
     use crate::pretty::ppr::{show, show_expr};
     let span = e.span;
     match &e.node {
         Expr::Var(_) | Expr::UnboundVar(_) | Expr::OverLit(_) | Expr::UntypedSplice(_) | Expr::EmbTy(_) | Expr::PTypeAbs(_) => Ok(()),
-        Expr::Lit(l) => match l {
-            Lit::StringPrim(..) => {
-                err(span, 69925, format!("Illegal unboxed string literal in pattern:\n{}", show(&crate::pretty::ppr::ppr_lit(l))))
+        // `checkUnboxedLitPat` (a non-fatal error)
+        Expr::Lit(l) => {
+            let e = match l {
+                Lit::StringPrim(..) => Some((69925, format!("Illegal unboxed string literal in pattern:\n{}", show(&crate::pretty::ppr::ppr_lit(l))))),
+                Lit::FloatPrim(_) | Lit::DoublePrim(_) => {
+                    Some((76595, format!("Illegal unboxed floating point literal in pattern:\n{}", show(&crate::pretty::ppr::ppr_lit(l)))))
+                }
+                _ => None,
+            };
+            if let Some((code, msg)) = e {
+                b.nonfatal.push(ParseError { span, msg, code });
             }
-            Lit::FloatPrim(_) | Lit::DoublePrim(_) => {
-                err(span, 76595, format!("Illegal unboxed floating point literal in pattern:\n{}", show(&crate::pretty::ppr::ppr_lit(l))))
-            }
-            _ => Ok(()),
-        },
-        Expr::App(f, a) => {
-            pat_build(f)?;
-            pat_build(a)
+            Ok(())
         }
-        Expr::AppType(f, _) => pat_build(f),
+        Expr::App(f, a) => {
+            pat_build(f, b)?;
+            pat_build(a, b)
+        }
+        Expr::AppType(f, _) => pat_build(f, b),
         Expr::OpApp(l, op, r) => {
-            pat_build(l)?;
+            pat_build(l, b)?;
             if matches!(&op.node, Expr::UnboundVar(n) if n.occ == "_") {
                 return err(op.span, 45106, "Invalid infix hole, expected an infix operator");
             }
-            pat_build(r)
+            pat_build(r, b)
         }
-        Expr::Par(x) => pat_build(x),
+        Expr::Par(x) => pat_build(x, b),
         Expr::NegApp(x) => {
-            pat_build(x)?;
+            pat_build(x, b)?;
             if matches!(x.node, Expr::OverLit(_)) {
                 Ok(())
             } else {
@@ -129,7 +189,7 @@ fn pat_build(e: &LExpr) -> PResult<()> {
             }
         }
         Expr::SectionR(op, p) => {
-            pat_build(p)?;
+            pat_build(p, b)?;
             let opd = match &op.node {
                 Expr::Var(n) => show(&crate::pretty::ppr::ppr_infix_occ(&n.node)),
                 _ => show_expr(op),
@@ -139,7 +199,7 @@ fn pat_build(e: &LExpr) -> PResult<()> {
         Expr::ExplicitTuple(args, _) => {
             for a in args {
                 if let TupArg::Present(x) = &a.node {
-                    pat_build(x)?;
+                    pat_build(x, b)?;
                 }
             }
             if args.iter().any(|a| matches!(a.node, TupArg::Missing)) {
@@ -147,17 +207,25 @@ fn pat_build(e: &LExpr) -> PResult<()> {
             }
             Ok(())
         }
-        Expr::ExplicitSum(_, _, x) => pat_build(x),
-        Expr::ExplicitList(xs) => xs.iter().try_for_each(pat_build),
-        Expr::RecordCon(_, fs) => fs.fields.iter().try_for_each(|f| pat_build(&f.node.rhs)),
+        Expr::ExplicitSum(_, _, x) => pat_build(x, b),
+        Expr::ExplicitList(xs) => xs.iter().try_for_each(|x| pat_build(x, b)),
+        Expr::RecordCon(_, fs) => fs.fields.iter().try_for_each(|f| pat_build(&f.node.rhs, b)),
         Expr::RecordUpd(base, _) => {
-            pat_build(base)?;
+            pat_build(base, b)?;
             err(base.span, 8195, format!("Not a record constructor: {}", show_expr(base)))
         }
-        Expr::ExprWithTySig(x, _) => pat_build(x),
-        Expr::PAs(_, x) | Expr::PLazy(x) | Expr::PBang(x) => pat_build(x),
-        Expr::PView(_, p) => pat_build(p),
-        Expr::POr(ps) => ps.iter().try_for_each(pat_build),
+        Expr::ExprWithTySig(x, _) => pat_build(x, b),
+        Expr::PBang(x) => {
+            pat_build(x, b)?;
+            // `hintBangPat` (a non-fatal error)
+            if !b.bang {
+                b.nonfatal.push(ParseError { span, msg: format!("Illegal bang-pattern or strict binding\n!{}", show_expr(x)), code: 79767 });
+            }
+            Ok(())
+        }
+        Expr::PAs(_, x) | Expr::PLazy(x) => pat_build(x, b),
+        Expr::PView(_, p) => pat_build(p, b),
+        Expr::POr(ps) => ps.iter().try_for_each(|x| pat_build(x, b)),
         Expr::Lam(v, _) => {
             let kw = match v {
                 LamVariant::Single => "lambda",
@@ -171,6 +239,11 @@ fn pat_build(e: &LExpr) -> PResult<()> {
         Expr::If(..) => err(span, 45696, "(if ... then ... else ...)-syntax in pattern"),
         Expr::Do(..) => err(span, 6446, "do-notation in pattern"),
         Expr::PArrApp(..) | Expr::PArrForm(..) => err(span, 98980, format!("Command syntax in pattern: {}", show_expr(e))),
+        Expr::FunArr(Some(m), ..) => {
+            // `mkHsMultPV` comes before the arrow
+            let at = Span { sc: m.span.sc - 1, ..m.span };
+            err(at, 32181, format!("Illegal multiplicity annotation in pattern: `%{}'\nType syntax in patterns isn't supported at the time", show_expr(m)))
+        }
         Expr::FunArr(..) => err(span, 32181, format!("Illegal function arrow in pattern: `{}'\nType syntax in patterns isn't supported at the time", show_expr(e))),
         Expr::ForAll(..) => err(span, 32181, format!("Illegal forall telescope in pattern: `{}'\nType syntax in patterns isn't supported at the time", show_expr(e))),
         Expr::Qual(ctx, _) => {
@@ -412,6 +485,7 @@ pub fn expr_to_cmd(e: LExpr) -> PResult<LCmd> {
         Expr::Let(b, body) => Cmd::Let(b, bx(expr_to_cmd(*body)?)),
         Expr::Lam(v, mg) => Cmd::Lam(v, cmd_mg(mg)?),
         Expr::Case(scrut, mg) => Cmd::Case(scrut, cmd_mg(mg)?),
+        Expr::Do(DoFlavour::DoExpr(Some(m)), stmts, a) => return cmd_err(&Located::new(span, Expr::Do(DoFlavour::DoExpr(Some(m)), stmts, a))),
         Expr::Do(_, stmts, _) => Cmd::Do(Located::new(stmts.span, cmd_stmts(stmts.node)?)),
         other => return cmd_err(&Located::new(span, other)),
     };

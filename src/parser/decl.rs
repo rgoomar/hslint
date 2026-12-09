@@ -405,6 +405,18 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 true
             }
+            Tok::VarSym(_) => {
+                // `rule_activation_marker`: a non-fatal error
+                let t = self.advance()?;
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: t.span.start(),
+                    end: t.span.end(),
+                    file: t.span.file,
+                    msg: "Invalid rule activation marker".to_string(),
+                    code: 50396,
+                });
+                false
+            }
             _ => false,
         };
         let act = match self.t().clone() {
@@ -700,9 +712,17 @@ impl<'a> Parser<'a> {
         let provenance = match self.t() {
             Tok::Type => {
                 self.advance()?;
+                // `otycon`: unqualified
                 let n = if *self.t() == Tok::OParen {
+                    if matches!(self.peek2()?.tok, Tok::QConSym(..) | Tok::QVarSym(..)) {
+                        self.advance()?;
+                        return self.parse_error_here();
+                    }
                     self.oqtycon()?
                 } else {
+                    if let Tok::QConId(..) = self.t() {
+                        return self.parse_error_here();
+                    }
                     self.qtycon()?
                 };
                 AnnProvenance::Type(n)
@@ -774,6 +794,14 @@ impl<'a> Parser<'a> {
         };
         let entity = if let Tok::String(s, v) = self.t().clone() {
             let t = self.advance()?;
+            // `mkImport`: the entity string of a C import
+            if is_import && matches!(cconv, "ccall" | "capi" | "stdcall") {
+                match c_import_entity(&v, cconv == "capi") {
+                    None => return Err(ParseError::new(t.span, 26204, "Malformed entity string")),
+                    Some(true) if cconv == "capi" => return Err(ParseError::new(t.span, 72744, "Wrapper stubs can't be used with CApiFFI.")),
+                    _ => {}
+                }
+            }
             Some(Located::new(t.span, (s, v)))
         } else {
             None
@@ -1473,8 +1501,23 @@ impl<'a> Parser<'a> {
         }
         // `mkGadtDecl`: a record argument, or `splitHsFunType`, which looks
         // through parentheses
-        if let Type::Fun(_, a, _) = &body.node {
+        if let Type::Fun(arrow, a, _) = &body.node {
             if let Type::Record(_) = &a.node {
+                // `PsErrIllegalGadtRecordMultiplicity` (non-fatal)
+                let arr = match arrow {
+                    Arrow::Unrestricted => None,
+                    Arrow::Linear => Some("%1 ->".to_string()),
+                    Arrow::Explicit(m) => Some(format!("%{} ->", crate::pretty::ppr::show_type(m))),
+                };
+                if let Some(arr) = arr {
+                    self.lex.nonfatal.push(crate::lexer::LexError {
+                        loc: body.span.start(),
+                        end: body.span.end(),
+                        file: body.span.file,
+                        msg: format!("Parse error: `({})'\nRecord constructors in GADTs must use an ordinary, non-linear arrow.", arr),
+                        code: 37475,
+                    });
+                }
                 let Type::Fun(_, a, r) = body.node else { unreachable!() };
                 let Type::Record(fields) = a.node else { unreachable!() };
                 let gargs = GADTDetails::Rec(Located::new(a.span, fields));
@@ -1766,7 +1809,12 @@ impl<'a> Parser<'a> {
         let mut bndrs = None;
         if *self.t() == Tok::Forall {
             self.advance()?;
-            bndrs = Some(self.tv_bndrs()?);
+            let bs = self.tv_bndrs()?;
+            // `fromSpecTyVarBndrs`
+            if let Some(b) = bs.iter().find(|b| b.node.flag == BndrFlag::Inferred) {
+                return Err(ParseError::new(b.span, 57342, "Inferred type variables are not allowed here"));
+            }
+            bndrs = Some(bs);
             self.expect_dot()?;
         }
         let lhs = self.type_()?;
@@ -1781,7 +1829,12 @@ impl<'a> Parser<'a> {
         let mut bndrs = None;
         if *self.t() == Tok::Forall {
             self.advance()?;
-            bndrs = Some(self.tv_bndrs()?);
+            let bs = self.tv_bndrs()?;
+            // `fromSpecTyVarBndrs`
+            if let Some(b) = bs.iter().find(|b| b.node.flag == BndrFlag::Inferred) {
+                return Err(ParseError::new(b.span, 57342, "Inferred type variables are not allowed here"));
+            }
+            bndrs = Some(bs);
             self.expect_dot()?;
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
@@ -1930,6 +1983,72 @@ impl<'a> Parser<'a> {
 
 /// Split the head of a type family equation or data instance into the
 /// family name and its argument types.
+/// GHC's `parseCImport`: whether a C import entity string parses, and if
+/// so whether it is `wrapper`.
+fn c_import_entity(s: &str, capi: bool) -> Option<bool> {
+    let skip = |t: &str| t.trim_start_matches(|c: char| c.is_whitespace()).to_string();
+    let id_char = |c: char| c.is_alphanumeric() || c == '_';
+    let end = |t: &str| skip(t).is_empty();
+    // `cid`: the function's own name, or an identifier
+    let cid = |t: &str| -> bool {
+        if end(t) {
+            return true;
+        }
+        let mut it = t.chars();
+        match it.next() {
+            Some(c) if c.is_alphabetic() || c == '_' => {}
+            _ => return false,
+        }
+        let rest = t.trim_start_matches(|c: char| id_char(c));
+        // `many` is not maximal in ReadP: any split must leave only spaces
+        end(rest)
+    };
+    let token = |t: &str, w: &str| -> Option<String> {
+        let r = t.strip_prefix(w)?;
+        if r.chars().next().is_some_and(id_char) {
+            None
+        } else {
+            Some(r.to_string())
+        }
+    };
+    let cimp = |t: &str| -> bool {
+        if let Some(r) = t.strip_prefix('&') {
+            return cid(&skip(r));
+        }
+        if cid(t) {
+            return true;
+        }
+        if capi {
+            if let Some(r) = token(t, "value") {
+                return cid(&skip(&r));
+            }
+        }
+        false
+    };
+    let s1 = skip(s);
+    if s1.starts_with("dynamic") && end(&s1["dynamic".len()..]) {
+        return Some(false);
+    }
+    if s1.starts_with("wrapper") && end(&s1["wrapper".len()..]) {
+        return Some(true);
+    }
+    let mut starts = vec![s1.clone()];
+    if let Some(r) = token(&s1, "static") {
+        starts.push(skip(&r));
+    }
+    for st in starts {
+        if cimp(&st) {
+            return Some(false);
+        }
+        // a header file name
+        let h = st.trim_start_matches(|c: char| !c.is_whitespace());
+        if h.len() < st.len() && cimp(&skip(h)) {
+            return Some(false);
+        }
+    }
+    None
+}
+
 /// GHC's `allNameStringList`: a, b, ..., z, a1, b1, ...
 fn all_name_string(i: usize) -> String {
     let c = (b'a' + (i % 26) as u8) as char;
