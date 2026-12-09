@@ -1267,6 +1267,12 @@ impl<'a> Lexer<'a> {
             match self.top_state() {
                 LexState::Bol => {
                     self.skip_white_and_comments()?;
+                    // the smart quote rule matches a character, which beats
+                    // the empty match of `do_bol`
+                    if let Some(c) = self.char_at(self.pos).filter(|c| is_smart_quote(*c)) {
+                        let here = self.loc();
+                        return self.smart_quote_error(c, here);
+                    }
                     if self.pos >= self.bytes.len() {
                         // EOF in bol: do_bol at eof compares column; GHC
                         // treats EOF via alexEOF before do_bol? The `()`
@@ -1297,6 +1303,10 @@ impl<'a> Lexer<'a> {
                 }
                 LexState::Layout | LexState::LayoutDo | LexState::LayoutIf => {
                     self.skip_white_and_comments()?;
+                    if let Some(c) = self.char_at(self.pos).filter(|c| is_smart_quote(*c)) {
+                        let here = self.loc();
+                        return self.smart_quote_error(c, here);
+                    }
                     let st = self.top_state();
                     if self.byte_at(self.pos) == b'{' && self.byte_at(self.pos + 1) != b'-' {
                         // hopefully_open_brace

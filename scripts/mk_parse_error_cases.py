@@ -81,6 +81,8 @@ add("{-# LANGUAGE CPP, TypeFamilies, MagicHash #-}\n", ['add :: Int\n    -> Int 
   'type family L a b where\n  +L Int Int = Bool', 'x = (+ 1 +)', 'f = case x of\n    (# r #) -> 1', 'x = (+ 1 `f`)', '#ifdef X\n#elif ||\n#endif', '#if 0\nx\n#elif ||\n#endif'])
 for h in ['{-# OPTIONS_GHC @nonexistent #-}', '{-# OPTIONS_GHC -o #-}\n{-# OPTIONS_GHC @ #-}']:
     cases.append(h + "\nmodule M where\nx = 1\n")
+add("{-# LANGUAGE TemplateHaskell, TypeFamilies #-}\n", ['x = [d|\n ;  y = 1 |]', 'x = [d| ; |]', 'class Cls a where\n    type Typ a\n    type qualified Typ a = Maybe',
+  'f = do\n  let x = 1 in\n \u201c y', 'f = do\n\u201cx', 'x = 1\n\u201c'])
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

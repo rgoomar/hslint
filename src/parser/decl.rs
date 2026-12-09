@@ -336,6 +336,11 @@ impl<'a> Parser<'a> {
 
     /// `[d| ... |]` contents.
     pub fn cvtopbody(&mut self) -> PResult<Vec<LDecl>> {
+        // `cvtopdecls0`: no semicolon before the first declaration
+        if matches!(self.t(), Tok::OCurly | Tok::VOCurly) && self.peek2()?.tok == Tok::Semi {
+            self.advance()?;
+            return self.parse_error_here();
+        }
         let (decls, _) = self.block(|p| p.decl_in(DeclCtx::Top))?;
         Ok(getmonobind_decls(decls))
     }
@@ -1826,6 +1831,19 @@ impl<'a> Parser<'a> {
 
     /// `ty_fam_inst_eqn`
     fn ty_fam_inst_eqn(&mut self) -> PResult<Located<TyFamInstEqn>> {
+        let parts = self.ty_fam_inst_eqn_parts()?;
+        self.finish_ty_fam_inst_eqn(parts)
+    }
+
+    /// `mkTyFamInstEqn`, once the equation is parsed.
+    fn finish_ty_fam_inst_eqn(&mut self, parts: (Span, Option<Vec<LTyVarBndr>>, LType, LType)) -> PResult<Located<TyFamInstEqn>> {
+        let (start, bndrs, lhs, rhs) = parts;
+        let (tycon, pats, infix) = split_fam_head(&lhs)?;
+        Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
+    }
+
+    /// The parts of `ty_fam_inst_eqn`: its start, binders and sides.
+    fn ty_fam_inst_eqn_parts(&mut self) -> PResult<(Span, Option<Vec<LTyVarBndr>>, LType, LType)> {
         let start = self.start();
         let mut bndrs = None;
         if *self.t() == Tok::Forall {
@@ -1841,8 +1859,7 @@ impl<'a> Parser<'a> {
         let lhs = self.type_()?;
         self.expect(Tok::Equal)?;
         let rhs = self.ktype()?;
-        let (tycon, pats, infix) = split_fam_head(&lhs)?;
-        Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
+        Ok((start, bndrs, lhs, rhs))
     }
 
     fn data_fam_inst(&mut self, is_newtype: bool, start: Span) -> PResult<DataFamInstDecl> {
@@ -1902,8 +1919,10 @@ impl<'a> Parser<'a> {
             // sig `type F a = (r :: K) | r -> a`. Try the equation.
             self.restore(s);
             let s2 = self.snapshot();
-            let eqn_err = match self.ty_fam_inst_eqn() {
-                Ok(eqn) if !matches!(self.t(), Tok::Vbar) => {
+            let eqn_err = match self.ty_fam_inst_eqn_parts() {
+                Ok(parts) if !matches!(self.t(), Tok::Vbar) => {
+                    // parsed, so its checks are the errors to report
+                    let eqn = self.finish_ty_fam_inst_eqn(parts)?;
                     return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
                 }
                 Ok(_) => None,
