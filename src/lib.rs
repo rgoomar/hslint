@@ -23,6 +23,7 @@ pub mod report;
 pub mod scope;
 pub mod span;
 pub mod summary;
+pub mod timing;
 pub mod unify;
 pub mod unlit;
 pub mod visit;

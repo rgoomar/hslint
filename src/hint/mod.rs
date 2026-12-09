@@ -714,13 +714,24 @@ pub fn hint_timing() -> bool {
 }
 
 fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
-    if !hint_timing() {
+    if !hint_timing() && !crate::timing::on() {
         return f();
     }
     let t = std::time::Instant::now();
     let r = f();
     HINT_TIMES[slot].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     r
+}
+
+/// Add the time spent in each hint to `--timing`'s report.
+pub fn record_hint_times() {
+    let names: Vec<&str> = std::iter::once("Match apply").chain(ALL_BUILTINS.iter().map(|b| b.name())).collect();
+    for (i, n) in names.iter().enumerate() {
+        let v = HINT_TIMES[i].load(std::sync::atomic::Ordering::Relaxed);
+        if v > 0 {
+            crate::timing::record("Hint", n, v as f64 / 1e9);
+        }
+    }
 }
 
 pub fn print_hint_times() {

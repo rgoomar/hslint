@@ -479,7 +479,7 @@ fn read_settings(files: &[(String, Option<String>)]) -> Result<Vec<Setting>, Str
             Some(s) => s.clone(),
             None => std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f, e))?,
         };
-        items.extend(read_config(f, &text).map_err(|e| user_error(&e))?);
+        items.extend(crate::timing::timed("Config", f, || read_config(f, &text)).map_err(|e| user_error(&e))?);
     }
     Ok(settings_from_config(items))
 }
@@ -711,8 +711,8 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
         Ok(s) => s,
         Err(e) => return (vec![parse_failure_idea(e, &hints.classifiers)], true),
     };
-    match parse_module_ex(flags, file, &src) {
-        Ok(m) => (apply_hints(hints, settings, &m), false),
+    match crate::timing::timed("Parse", file, || parse_module_ex(flags, file, &src)) {
+        Ok(m) => (crate::timing::timed("Execute hints", file, || apply_hints(hints, settings, &m)), false),
         Err(e) if e.fatal => {
             eprintln!("hslint-rs: {}", e.msg);
             std::process::exit(1)
@@ -730,6 +730,10 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if cmd.timing {
+        crate::timing::enable();
+        crate::timing::record("Initialise", "global flags", 0.0);
+    }
     if let Some(f) = args.iter().position(|a| a == "--dump-cpp").and_then(|k| args.get(k + 1)) {
         let src = std::fs::read_to_string(f).unwrap_or_default();
         let opts = CppOptions {
@@ -827,7 +831,9 @@ pub fn run(args: Vec<String>) -> i32 {
         crate::hint::print_hint_times();
     }
     if cmd.timing {
-        println!("Took {:.2}s", start.elapsed().as_secs_f64());
+        crate::hint::record_hint_times();
+        print!("{}", crate::timing::report());
+        println!("Took {}", crate::timing::show_duration(start.elapsed().as_secs_f64()));
     }
     if !cmd.no_exit_code && !ideas.is_empty() {
         1
