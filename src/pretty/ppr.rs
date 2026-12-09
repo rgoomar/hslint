@@ -538,7 +538,7 @@ pub enum Ctx {
     StmtCtxt,
 }
 
-fn ctx_of(m: &MatchContext) -> Ctx {
+pub fn ctx_of(m: &MatchContext) -> Ctx {
     match m {
         MatchContext::FunRhs { .. } => Ctx::FunRhs,
         MatchContext::CaseAlt => Ctx::CaseAlt,

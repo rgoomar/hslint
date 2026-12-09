@@ -2,7 +2,9 @@
 
 pub mod bracket;
 pub mod comment;
+pub mod export;
 pub mod extensions;
+pub mod fixities;
 pub mod import;
 pub mod lambda;
 pub mod list;
@@ -16,6 +18,7 @@ pub mod numliteral;
 pub mod pattern;
 pub mod pragma;
 pub mod restrict;
+pub mod smell;
 pub mod stutter;
 pub mod unsafe_;
 
@@ -106,6 +109,8 @@ pub struct Hints {
     pub builtin: Vec<Builtin>,
     pub restrictions: restrict::Restrictions,
     pub filter: Filter,
+    pub fixities: HashMap<String, crate::fixity::Fixity>,
+    pub smells: HashMap<crate::config::SmellType, i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +232,8 @@ impl Hints {
             builtin,
             restrictions: restrict::Restrictions::new(settings),
             filter: Filter::default(),
+            fixities: fixities::fixity_map(settings),
+            smells: smell::smells(settings),
         }
     }
 }
@@ -653,6 +660,8 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
             Builtin::Pragma => out.extend(pragma::pragma_hint(ctx)),
             Builtin::Comment => out.extend(comment::comment_hint(ctx)),
             Builtin::Restrict => out.extend(restrict::restrict_hint(ctx, &hints.restrictions)),
+            Builtin::Export => out.extend(export::export_hint(ctx)),
+            Builtin::Smell if !hints.smells.is_empty() => out.extend(smell::smell_module_hint(ctx, &hints.smells)),
             _ => {}
         });
     }
@@ -738,6 +747,8 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::NewType => out.extend(newtype::newtype_hint(ctx, env.strict_data, d)),
             Builtin::Negation => out.extend(negation::negation_hint(ctx, d)),
             Builtin::Unsafe => out.extend(unsafe_::unsafe_hint(ctx, &env.noinline, d)),
+            Builtin::Fixities => out.extend(fixities::fixities_hint(ctx, &hints.fixities, d)),
+            Builtin::Smell if !hints.smells.is_empty() => out.extend(smell::smell_hint(ctx, &hints.smells, d)),
             Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
         });
