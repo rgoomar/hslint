@@ -263,6 +263,10 @@ pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, Stri
     Ok(FileFlags { exts: flags.flatten(), flags })
 }
 
+pub fn glasgow_exts() -> &'static [Ext] {
+    GLASGOW_EXTS
+}
+
 const GLASGOW_EXTS: &[Ext] = &[
     Ext::ConstrainedClassMethods,
     Ext::DeriveDataTypeable,

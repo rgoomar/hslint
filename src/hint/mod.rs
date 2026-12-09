@@ -1,7 +1,9 @@
 //! Running hints over a module: a port of HLint's `Apply` and `Hint.All`.
 
 pub mod bracket;
+pub mod comment;
 pub mod extensions;
+pub mod import;
 pub mod lambda;
 pub mod list;
 pub mod listrec;
@@ -12,7 +14,9 @@ pub mod negation;
 pub mod newtype;
 pub mod numliteral;
 pub mod pattern;
+pub mod pragma;
 pub mod stutter;
+pub mod unsafe_;
 
 use crate::ast::*;
 use crate::config::{get_severity, word1, Classify, HintRule, Note, Setting, Severity};
@@ -564,6 +568,9 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
     for b in &hints.builtin {
         match b {
             Builtin::Extensions => out.extend(extensions::extensions_hint(ctx)),
+            Builtin::Import => out.extend(import::import_hint(ctx)),
+            Builtin::Pragma => out.extend(pragma::pragma_hint(ctx)),
+            Builtin::Comment => out.extend(comment::comment_hint(ctx)),
             _ => {}
         }
     }
@@ -577,6 +584,7 @@ pub struct ModEnv {
     pub numeric_underscores: bool,
     pub overloaded_lists: bool,
     pub strict_data: bool,
+    pub noinline: Vec<String>,
 }
 
 impl ModEnv {
@@ -589,6 +597,7 @@ impl ModEnv {
             rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
             numeric_underscores: has(crate::exts::Ext::NumericUnderscores),
             overloaded_lists: crate::pragmas::language_pragma_names(ctx.m).iter().any(|x| x == "OverloadedLists"),
+            noinline: unsafe_::no_inline_names(&ctx.m.module),
             strict_data: crate::pragmas::language_pragma_names(ctx.m)
                 .iter()
                 .filter(|x| ["StrictData", "NoStrictData", "Strict"].contains(&x.as_str()))
@@ -615,6 +624,7 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::ListRec => out.extend(listrec::list_rec_hint(ctx, d)),
             Builtin::NewType => out.extend(newtype::newtype_hint(ctx, env.strict_data, d)),
             Builtin::Negation => out.extend(negation::negation_hint(ctx, d)),
+            Builtin::Unsafe => out.extend(unsafe_::unsafe_hint(ctx, &env.noinline, d)),
             Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
         }
