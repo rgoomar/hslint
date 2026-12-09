@@ -751,12 +751,10 @@ impl<'a> Pass1<'a> {
                     KeepState::Drop(n, b, ps) => {
                         let (n, b) = (*n, *b);
                         let nl = 1 + x.matches('\n').count();
-                        for _ in 0..nl {
-                            self.out.push((p.clone(), String::new()));
-                        }
-                        p.line += nl as u32;
                         let ps2 = ps.clone();
-                        state = match cmd {
+                        // the directive is read at its own position, then
+                        // `skipn` moves past its lines
+                        let next = match cmd {
                             "ifndef" | "if" | "ifdef" => {
                                 let mut ps3 = ps2;
                                 ps3.insert(0, p.clone());
@@ -784,6 +782,11 @@ impl<'a> Pass1<'a> {
                             }
                             _ => KeepState::Drop(n, b, ps2),
                         };
+                        for _ in 0..nl {
+                            self.out.push((p.clone(), String::new()));
+                        }
+                        p.line += nl as u32;
+                        state = next;
                     }
                 }
             } else {

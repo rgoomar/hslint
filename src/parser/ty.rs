@@ -129,6 +129,27 @@ impl<'a> Parser<'a> {
     }
 
     /// Can the current token start an `atype`?
+    /// Whether a type (`ktype`) can start here: an `atype`, `forall`, an
+    /// unpackedness pragma or an operator (which `failOpFewArgs` rejects
+    /// later).
+    pub fn starts_type(&self) -> bool {
+        self.starts_atype()
+            || matches!(
+                self.t(),
+                Tok::Forall
+                    | Tok::VarSym(_)
+                    | Tok::ConSym(_)
+                    | Tok::QVarSym(..)
+                    | Tok::QConSym(..)
+                    | Tok::Colon
+                    | Tok::Minus
+                    | Tok::Dot
+                    | Tok::Backquote
+                    | Tok::UnpackPrag(_)
+                    | Tok::NounpackPrag(_)
+            )
+    }
+
     pub fn starts_atype(&self) -> bool {
         let t = self.t();
         Self::tyvarid_text(t).is_some()
@@ -569,13 +590,11 @@ impl<'a> Parser<'a> {
                 return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
             }
             Tok::RArrow => {
-                let nx = self.peek2()?;
-                if nx.tok == Tok::CParen {
-                    self.advance()?;
-                    self.advance()?;
-                    let span = self.span_from(start);
-                    return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, RdrName::exact("->", NameSpace::TcClsName)))));
-                }
+                // `(->)`: no type starts with an arrow
+                self.advance()?;
+                self.expect(Tok::CParen)?;
+                let span = self.span_from(start);
+                return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, RdrName::exact("->", NameSpace::TcClsName)))));
             }
             _ => {}
         }

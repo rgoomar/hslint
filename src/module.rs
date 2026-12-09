@@ -176,6 +176,7 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
     let r = file_flags_at(base, &h);
     r.map_err(|e| {
         let msg = match e {
+            crate::header::FlagError::Panic => crate::header::PANIC_NO_ARG.to_string(),
             crate::header::FlagError::Unsupported(msg, off) => {
                 let (line, col) = offset_loc(src, off);
                 ghc_error(file, line, col, 46537, &msg)

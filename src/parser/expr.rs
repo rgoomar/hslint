@@ -1188,8 +1188,9 @@ impl<'a> Parser<'a> {
                 }
             }
             if !is_minus {
-                // qopm infixexp: right section
-                let e = self.infixexp(true)?;
+                // qopm infixexp: right section, which cannot end in an
+                // operator
+                let e = self.infixexp(false)?;
                 let sspan = Span { sl: op.span.sl, sc: op.span.sc, el: self.prev_end.line, ec: self.prev_end.col, file: op.span.file };
                 let sec = Located::new(sspan, Expr::SectionR(bx(op), bx(e)));
                 return self.paren_after_texp(start, sec);
@@ -1334,7 +1335,7 @@ impl<'a> Parser<'a> {
             if !self.starts_exp10() {
                 return self.parse_error_here();
             }
-            let e = self.infixexp(true)?;
+            let e = self.infixexp(false)?;
             return Ok(Located::new(self.span_from(start), Expr::SectionR(bx(op), bx(e))));
         }
         let e = self.exp2()?;

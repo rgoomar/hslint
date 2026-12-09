@@ -544,11 +544,11 @@ impl<'a> Parser<'a> {
             return self.qcon();
         }
         if *self.t() == Tok::OParen {
-            let s = self.snapshot();
-            if let Ok(n) = self.qvar() {
-                return Ok(n);
+            // a variable operator commits to `qvar`
+            let nx = self.peek2()?;
+            if Self::varsym_text(&nx.tok, true).is_some() || matches!(nx.tok, Tok::QVarSym(..)) {
+                return self.qvar();
             }
-            self.restore(s);
             return self.qcon();
         }
         self.qvar()
@@ -1657,7 +1657,7 @@ impl<'a> Parser<'a> {
                             FamilyInfo::Closed(None)
                         } else {
                             self.restore(s);
-                            let (eqns, _) = self.block(|p| if p.starts_atype() || *p.t() == Tok::Forall { p.ty_fam_inst_eqn().map(Some) } else { Ok(None) })?;
+                            let (eqns, _) = self.block(|p| if p.starts_type() { p.ty_fam_inst_eqn().map(Some) } else { Ok(None) })?;
                             FamilyInfo::Closed(Some(eqns))
                         }
                     } else {

@@ -77,6 +77,10 @@ for h in ['{-# OPTIONS_GHC -fforce-recomp -O2\u2200 -fmax-worker-args=1 #-}', '{
     cases.append(h + "\nmodule M where\nx = 1\n")
 add("{-# LANGUAGE LambdaCase, ExplicitNamespaces, TemplateHaskell #-}\n", ['f = \\cases -\nx = 1', 'f = \\cases - 1 -> 2', 'f = \\cases\n  -\nx = 1', "x = ''(*)", 'type (*) :: Type'])
 cases.append('{-# LANGUAGE ExplicitNamespaces #-}\nmodule M (type (*)) where\n')
+add("{-# LANGUAGE CPP, TypeFamilies, MagicHash #-}\n", ['add :: Int\n    -> Int (\n    -> Int', 'x :: [Char] (-> [Char] -> [Char])', '{-# INLINE (- do ) #-}',
+  'type family L a b where\n  +L Int Int = Bool', 'x = (+ 1 +)', 'f = case x of\n    (# r #) -> 1', 'x = (+ 1 `f`)', '#ifdef X\n#elif ||\n#endif', '#if 0\nx\n#elif ||\n#endif'])
+for h in ['{-# OPTIONS_GHC @nonexistent #-}', '{-# OPTIONS_GHC -o #-}\n{-# OPTIONS_GHC @ #-}']:
+    cases.append(h + "\nmodule M where\nx = 1\n")
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):
