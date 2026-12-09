@@ -1,0 +1,2 @@
+{-# LANGUAGE TemplateHaskellQuotes #-} 
+foo = [|| x ||]

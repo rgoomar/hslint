@@ -1,0 +1,1 @@
+yes = pure x <* y

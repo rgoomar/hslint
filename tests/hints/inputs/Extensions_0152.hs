@@ -1,0 +1,2 @@
+{-# LANGUAGE LambdaCase #-} 
+foo = \case () -> ()

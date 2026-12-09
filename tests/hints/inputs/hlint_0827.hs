@@ -1,0 +1,1 @@
+foo = typeOf (undefined :: a)

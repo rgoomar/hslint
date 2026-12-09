@@ -197,6 +197,114 @@ impl Value {
     }
 }
 
+/// `Data.Yaml.encode`: a value as libyaml writes it in block style.
+pub fn encode_yaml(v: &Value) -> String {
+    let mut out = String::new();
+    match v {
+        Value::Array(xs) if !xs.is_empty() => yaml_seq(xs, 0, &mut out),
+        Value::Object(kvs) if !kvs.is_empty() => yaml_map(kvs, 0, &mut out),
+        _ => {
+            out.push_str(&yaml_scalar(v));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn yaml_indent(n: usize, out: &mut String) {
+    for _ in 0..n {
+        out.push(' ');
+    }
+}
+
+/// A block sequence whose dashes are at column `indent`; the first dash
+/// is written at the current position.
+fn yaml_seq(xs: &[Value], indent: usize, out: &mut String) {
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            yaml_indent(indent, out);
+        }
+        out.push_str("- ");
+        match x {
+            Value::Array(ys) if !ys.is_empty() => yaml_seq(ys, indent + 2, out),
+            Value::Object(kvs) if !kvs.is_empty() => yaml_map(kvs, indent + 2, out),
+            _ => {
+                out.push_str(&yaml_scalar(x));
+                out.push('\n');
+            }
+        }
+    }
+}
+
+/// A block mapping whose keys are at column `indent`, sorted as aeson
+/// orders them; the first key is written at the current position.
+fn yaml_map(kvs: &[(String, Value)], indent: usize, out: &mut String) {
+    let mut kvs: Vec<&(String, Value)> = kvs.iter().collect();
+    kvs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (i, (k, v)) in kvs.into_iter().enumerate() {
+        if i > 0 {
+            yaml_indent(indent, out);
+        }
+        out.push_str(&yaml_string(k));
+        out.push(':');
+        match v {
+            // libyaml writes a sequence in a mapping without indenting it
+            Value::Array(ys) if !ys.is_empty() => {
+                out.push('\n');
+                yaml_indent(indent, out);
+                yaml_seq(ys, indent, out);
+            }
+            Value::Object(m) if !m.is_empty() => {
+                out.push('\n');
+                yaml_indent(indent + 2, out);
+                yaml_map(m, indent + 2, out);
+            }
+            _ => {
+                out.push(' ');
+                out.push_str(&yaml_scalar(v));
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn yaml_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.clone(),
+        Value::String(s) => yaml_string(s),
+        Value::Array(_) => "[]".to_string(),
+        Value::Object(_) => "{}".to_string(),
+    }
+}
+
+/// A string scalar: plain when Data.Yaml asks for it and libyaml allows
+/// it, otherwise single quoted.
+fn yaml_string(s: &str) -> String {
+    const SPECIAL: &[&str] = &[
+        "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "true", "True", "TRUE", "false", "False", "FALSE", "on", "On", "ON",
+        "off", "Off", "OFF", "null", "Null", "NULL", "~", "*",
+    ];
+    let b = s.as_bytes();
+    let plain = !s.is_empty()
+        && !SPECIAL.contains(&s)
+        && !is_number(s)
+        && !s.starts_with(|c: char| "#,[]{}&*!|>'\"%@`".contains(c))
+        && !((s.starts_with('-') || s.starts_with('?') || s.starts_with(':')) && (b.len() == 1 || b[1] == b' '))
+        && !s.contains(": ")
+        && !s.ends_with(':')
+        && !s.contains(" #")
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+        && !s.chars().any(|c| c.is_control());
+    if plain {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+}
+
 fn is_number(t: &str) -> bool {
     let s = t.strip_prefix(['-', '+']).unwrap_or(t);
     if s.is_empty() {
@@ -423,21 +531,36 @@ type CResult<T> = Result<T, ConfigError>;
 
 struct Val<'a> {
     v: &'a Value,
-    path: Vec<String>,
+    /// The keys followed from the root, each with the value it led to.
+    path: Vec<(String, &'a Value)>,
 }
 
 impl<'a> Val<'a> {
     fn sub(&self, key: &str, v: &'a Value) -> Val<'a> {
         let mut path = self.path.clone();
-        path.push(key.to_string());
+        path.push((key.to_string(), v));
         Val { v, path }
     }
+    /// `parseFail`: the message, where it happened, and a smallish but
+    /// relevant context, as aeson reports a failed parse.
     fn fail<T>(&self, msg: &str) -> CResult<T> {
+        let steps: Vec<&str> = self.path.iter().map(|(k, _)| k.as_str()).collect();
+        let context = self.path.iter().map(|(_, v)| encode_yaml(v)).find(|x| x.len() <= 250).unwrap_or_else(|| encode_yaml(self.v));
+        let context = if context.len() > 250 {
+            let mut k = 250;
+            while !context.is_char_boundary(k) {
+                k -= 1;
+            }
+            format!("{}...", &context[..k])
+        } else {
+            context
+        };
         Err(ConfigError(format!(
-            "Error when decoding YAML, {}\nAlong path: {}\nWhen at: {}",
+            "Aeson exception:\nError in $: Error when decoding YAML, {}\nAlong path: {}\nWhen at: {}\n{}",
             msg,
-            self.path.join(" "),
-            self.v.short().split_whitespace().next().unwrap_or("")
+            steps.join(" "),
+            self.v.short().split_whitespace().next().unwrap_or(""),
+            context
         )))
     }
     fn array(&self) -> Vec<Val<'a>> {
@@ -603,7 +726,7 @@ pub fn parse_config_yaml(is_builtin: bool, v: &Value) -> CResult<Vec<ConfigItem>
     if *v == Value::Null {
         return Ok(Vec::new());
     }
-    let root = Val { v, path: vec!["root".to_string()] };
+    let root = Val { v, path: vec![("root".to_string(), v)] };
     let mut out = Vec::new();
     for o in root.array() {
         let (s, v) = o.object1()?;

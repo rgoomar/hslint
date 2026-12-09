@@ -1,0 +1,1 @@
+no = sequenceA (pure a)

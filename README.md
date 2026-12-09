@@ -124,6 +124,17 @@ linting files in parallel.
 
 ## Testing
 
+```sh
+mise exec -- cargo test --release
+```
+
+runs two test suites that need nothing but this repository:
+
+- `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
+  copied from HLint) and checks the output against HLint's expectations.
+- `tests/hints.rs` lints the test cases from HLint's hint sources
+  (`tests/hints/inputs/`) and compares the JSON output with HLint's.
+
 The `scripts/` directory has the comparison tools used during
 development. They expect a reference HLint 3.10 binary (the path is set
 at the top of each script):

@@ -1,0 +1,2 @@
+{-# LANGUAGE NumDecimals #-} 
+foo = id

@@ -1,0 +1,2 @@
+{-# LANGUAGE OverloadedRecordDot #-} 
+f = (. foo)

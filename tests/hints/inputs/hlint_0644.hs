@@ -1,0 +1,1 @@
+yes = const x <$> y

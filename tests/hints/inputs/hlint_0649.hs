@@ -1,0 +1,1 @@
+yes = Hi <&> return bye

@@ -1,0 +1,2 @@
+{-# LANGUAGE DeriveAnyClass #-} 
+main = id

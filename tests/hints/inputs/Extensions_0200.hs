@@ -1,0 +1,1 @@
+{-# LANGUAGE Haskell2010 #-}

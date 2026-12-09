@@ -1,0 +1,1 @@
+foo :: Map.Key k

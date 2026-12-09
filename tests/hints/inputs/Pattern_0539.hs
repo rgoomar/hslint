@@ -1,0 +1,1 @@
+foo x@Foo = x

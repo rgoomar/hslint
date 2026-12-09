@@ -429,11 +429,11 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
 fn hint_files(cmd: &Cmd) -> Result<Vec<(String, Option<String>)>, String> {
     let bad: Vec<&String> = cmd.hints.iter().filter(|h| !Path::new(h).is_file()).collect();
     if !bad.is_empty() {
-        let mut msg = "Failed to find requested hint files:".to_string();
+        let mut msg = "Failed to find requested hint files:\n".to_string();
         for b in bad {
-            msg.push_str(&format!("\n  {}", b));
+            msg.push_str(&format!("  {}\n", b));
         }
-        return Err(msg);
+        return Err(user_error(&msg));
     }
     let mut out = vec![("data/hlint.yaml".to_string(), Some(HLINT_YAML.to_string()))];
     // explicit hint files, or generating a summary, ignore the local ones
@@ -455,17 +455,31 @@ fn hint_files(cmd: &Cmd) -> Result<Vec<(String, Option<String>)>, String> {
 }
 
 fn read_settings(files: &[(String, Option<String>)]) -> Result<Vec<Setting>, String> {
+    let is_yaml = |f: &str| {
+        let lower = f.to_lowercase();
+        lower.ends_with(".yml") || lower.ends_with(".yaml")
+    };
+    let haskell: Vec<String> = files
+        .iter()
+        .filter(|(f, _)| !is_yaml(f))
+        .map(|(f, src)| match src {
+            Some(s) => format!("({},Just {})", crate::pretty::ppr::show_string(f), crate::pretty::ppr::show_string(s)),
+            None => format!("({},Nothing)", crate::pretty::ppr::show_string(f)),
+        })
+        .collect();
+    if !haskell.is_empty() {
+        return Err(format!(
+            "hslint-rs: HLint 2.3 and beyond cannot use Haskell configuration files.\nTried to use: [{}]\nConvert it to .yaml file format, following the example at\n  <https://github.com/ndmitchell/hlint/blob/master/data/hlint.yaml>",
+            haskell.join(",")
+        ));
+    }
     let mut items: Vec<ConfigItem> = Vec::new();
     for (f, src) in files {
-        let lower = f.to_lowercase();
-        if !(lower.ends_with(".yml") || lower.ends_with(".yaml")) {
-            return Err(format!("HLint 2.3 and beyond cannot use Haskell configuration files.\nTried to use: {:?}", f));
-        }
         let text = match src {
             Some(s) => s.clone(),
             None => std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f, e))?,
         };
-        items.extend(read_config(f, &text)?);
+        items.extend(read_config(f, &text).map_err(|e| user_error(&e))?);
     }
     Ok(settings_from_config(items))
 }
@@ -623,6 +637,11 @@ fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
 // Running
 
 /// `adjustMessage`
+/// An error raised with `fail` in HLint's IO code, as GHC prints it.
+fn user_error(msg: &str) -> String {
+    format!("hslint-rs: user error ({})", msg)
+}
+
 /// `cmdUseColour`: `auto` (the default) colours when stdout is a terminal
 /// that is not `dumb` and `NO_COLOR` is unset.
 fn use_colour(mode: Option<&str>) -> bool {

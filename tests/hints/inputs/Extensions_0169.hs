@@ -1,0 +1,2 @@
+{-# LANGUAGE MagicHash #-} 
+foo# = id

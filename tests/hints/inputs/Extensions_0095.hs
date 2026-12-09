@@ -1,0 +1,2 @@
+{-# LANGUAGE RebindableSyntax #-} 
+f = id

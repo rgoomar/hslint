@@ -1,0 +1,2 @@
+{-# LANGUAGE OverloadedStrings #-} 
+main = id

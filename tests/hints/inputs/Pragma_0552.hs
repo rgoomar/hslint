@@ -1,0 +1,2 @@
+{-# LANGUAGE RebindableSyntax #-} 
+{-# LANGUAGE DuplicateRecordFields #-}
