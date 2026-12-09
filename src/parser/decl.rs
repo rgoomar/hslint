@@ -833,23 +833,8 @@ impl<'a> Parser<'a> {
         self.expect(Tok::Pattern)?;
         // pattern synonym signature: pattern P, Q :: ty
         let s = self.snapshot();
-        let is_sig = {
-            let mut ok = false;
-            if self.qcon().is_ok() {
-                loop {
-                    if *self.t() == Tok::Comma {
-                        self.advance()?;
-                        if self.qcon().is_err() {
-                            break;
-                        }
-                        continue;
-                    }
-                    ok = *self.t() == Tok::DColon;
-                    break;
-                }
-            }
-            ok
-        };
+        // only a signature has `,' or `::' after the first name
+        let is_sig = self.qcon().is_ok() && matches!(self.t(), Tok::Comma | Tok::DColon);
         self.restore(s);
         if is_sig {
             let mut names = vec![self.qcon()?];
@@ -1002,8 +987,9 @@ impl<'a> Parser<'a> {
         let mut cur = t;
         let (name, infix) = loop {
             match &cur.node {
-                Type::TyVar(_, n) if is_tc_name(&n.node) => break (n.clone(), false),
-                Type::Op(_, l, op, r) if is_tc_name(&op.node) => {
+                // a promoted name is a data constructor
+                Type::TyVar(Promoted::NotPromoted, n) if is_tc_name(&n.node) => break (n.clone(), false),
+                Type::Op(Promoted::NotPromoted, l, op, r) if is_tc_name(&op.node) => {
                     args.insert(0, TypeArg::Val((**r).clone()));
                     args.insert(0, TypeArg::Val((**l).clone()));
                     break (op.clone(), true);
@@ -1403,9 +1389,9 @@ impl<'a> Parser<'a> {
                 let d = hang(
                     text("Unexpected kind application in a data/newtype declaration:"),
                     2,
-                    crate::pretty::doc::beside_sp(ppr_ltype(f), crate::pretty::doc::beside(text("@"), ppr_ltype(k))),
+                    crate::pretty::doc::beside_sp(data_con_builder_doc(f), crate::pretty::doc::beside(text("@"), ppr_ltype(k))),
                 );
-                return Err(ParseError::new(at, 83653, show(&d)));
+                return Err(ParseError::new(at, 83653, crate::pretty::ppr::show_msg(d)));
             }
         }
         if let Type::Bang(b, inner) = &t.node {
@@ -1725,26 +1711,20 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 // standalone kind signature: type T :: K
+                // only `sks_vars` has `,' or `::' after the first name
                 let s = self.snapshot();
                 let mut names = Vec::new();
                 let mut is_sks = false;
                 if let Ok(n) = self.oqtycon() {
                     names.push(n);
-                    loop {
-                        if *self.t() == Tok::Comma {
-                            self.advance()?;
-                            match self.oqtycon() {
-                                Ok(n) => names.push(n),
-                                Err(_) => break,
-                            }
-                            continue;
-                        }
-                        is_sks = *self.t() == Tok::DColon;
-                        break;
-                    }
+                    is_sks = matches!(self.t(), Tok::Comma | Tok::DColon);
                 }
                 if is_sks {
-                    self.advance()?;
+                    while *self.t() == Tok::Comma {
+                        self.advance()?;
+                        names.push(self.oqtycon()?);
+                    }
+                    self.expect(Tok::DColon)?;
                     let kind = self.sigktype()?;
                     // `mkStandaloneKindSig`
                     let show_n = |n: &LName| crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
@@ -2092,6 +2072,20 @@ fn all_name_string(i: usize) -> String {
     }
 }
 
+/// The `Outputable` instance of GHC's `PrefixDataConBuilder`: the
+/// constructor, then its fields.
+fn data_con_builder_doc(t: &LType) -> crate::pretty::doc::Doc {
+    use crate::pretty::ppr::ppr_ltype;
+    let mut args = Vec::new();
+    let mut cur = t;
+    while let Type::App(f, a) = &cur.node {
+        args.push(ppr_ltype(a));
+        cur = f;
+    }
+    args.reverse();
+    crate::pretty::doc::hang(ppr_ltype(cur), 2, crate::pretty::doc::sep(args))
+}
+
 fn split_fam_head(t: &LType) -> Result<(LName, Vec<TypeArg>, bool), ParseError> {
     // GHC's `checkTyClHdr`
     // `(:)` is a data constructor
@@ -2110,14 +2104,14 @@ fn split_fam_head(t: &LType) -> Result<(LName, Vec<TypeArg>, bool), ParseError> 
                 cur = f;
             }
             Type::Par(inner) => cur = inner,
-            Type::Op(_, l, op, r) if is_tc(&op.node) => {
+            Type::Op(Promoted::NotPromoted, l, op, r) if is_tc(&op.node) => {
                 args.push(TypeArg::Val((**r).clone()));
                 args.push(TypeArg::Val((**l).clone()));
                 infix = true;
                 args.reverse();
                 return Ok((op.clone(), args, infix));
             }
-            Type::TyVar(_, n) if is_tc(&n.node) => {
+            Type::TyVar(Promoted::NotPromoted, n) if is_tc(&n.node) => {
                 args.reverse();
                 return Ok((n.clone(), args, infix));
             }

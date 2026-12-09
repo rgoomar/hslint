@@ -97,7 +97,8 @@ impl<'a> Parser<'a> {
         let mut nonfatal = Vec::new();
         let bang = self.lex.exts.has(Ext::BangPatterns);
         let nplusk = self.lex.exts.has(Ext::NPlusKPatterns);
-        let r = pat_build(e, &mut B { bang, nplusk, nonfatal: &mut nonfatal });
+        let fun_arrow = !self.lex.exts.has(Ext::ViewPatterns) && self.lex.exts.has(Ext::RequiredTypeArguments);
+        let r = pat_build(e, &mut B { bang, nplusk, fun_arrow, nonfatal: &mut nonfatal });
         for e in nonfatal {
             self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg: e.msg, code: e.code });
         }
@@ -147,7 +148,7 @@ impl<'a> Parser<'a> {
 /// `fun` is the operator of an infix function binding whose arguments are
 /// being checked (GHC's `ParseContext`).
 pub fn expr_to_pat_ctx(e: LExpr, nplusk: bool, fun: Option<&RdrName>, bang: bool, nonfatal: &mut Vec<ParseError>) -> PResult<LPat> {
-    pat_build(&e, &mut B { bang, nplusk, nonfatal })?;
+    pat_build(&e, &mut B { bang, nplusk, fun_arrow: false, nonfatal })?;
     check_lpat(e, &Cx { nplusk, fun })
 }
 
@@ -156,6 +157,9 @@ pub fn expr_to_pat_ctx(e: LExpr, nplusk: bool, fun: Option<&RdrName>, bang: bool
 struct B<'a> {
     bang: bool,
     nplusk: bool,
+    /// `withArrowParsingMode`: `a -> b` is a function type, not a view
+    /// pattern
+    fun_arrow: bool,
     nonfatal: &'a mut Vec<ParseError>,
 }
 
@@ -287,6 +291,12 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             pat_build(x, b)?;
             build_check(x, b)
         }
+        Expr::PView(a, p) if b.fun_arrow => {
+            pat_build(a, b)?;
+            pat_build(p, b)?;
+            let d = crate::pretty::doc::beside_sp(crate::pretty::doc::beside_sp(ppr_pat_builder(a), crate::pretty::doc::text("->")), ppr_pat_builder(p));
+            err(span, 32181, type_syntax_in_pat("function arrow", d))
+        }
         Expr::PView(_, p) => {
             pat_build(p, b)?;
             build_check(p, b)
@@ -324,19 +334,38 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
         Expr::FunArr(Some(m), ..) => {
             // `mkHsMultPV` comes before the arrow
             let at = Span { sc: m.span.sc - 1, ..m.span };
-            err(at, 32181, format!("Illegal multiplicity annotation in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&format!("%{}", show_expr(m)))))
+            err(at, 32181, type_syntax_in_pat("multiplicity annotation", crate::pretty::doc::beside(crate::pretty::doc::text("%"), crate::pretty::ppr::ppr_lexpr(m))))
         }
-        Expr::FunArr(..) => err(span, 32181, format!("Illegal function arrow in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&show_expr(e)))),
-        Expr::ForAll(..) => err(span, 32181, format!("Illegal forall telescope in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&show_expr(e)))),
+        Expr::FunArr(m, a, b) => {
+            // `ppr arg <+> pprHsArrow arr <+> ppr res`
+            use crate::pretty::doc::{beside, beside_sp, text};
+            use crate::pretty::ppr::ppr_lexpr;
+            let arr = match m {
+                None => text("%1 ->"),
+                Some(m) => beside_sp(beside(text("%"), ppr_lexpr(m)), text("->")),
+            };
+            err(span, 32181, type_syntax_in_pat("function arrow", beside_sp(beside_sp(ppr_lexpr(a), arr), ppr_lexpr(b))))
+        }
+        Expr::ForAll(tele, body) => {
+            let d = crate::pretty::doc::beside_sp(crate::pretty::ppr::ppr_forall_tele(tele), crate::pretty::ppr::ppr_lexpr(body));
+            err(span, 32181, type_syntax_in_pat("forall telescope", d))
+        }
         Expr::Qual(ctx, _) => {
             let c = match ctx.node.as_slice() {
                 [x] => show_expr(x),
                 xs => format!("({})", xs.iter().map(show_expr).collect::<Vec<_>>().join(", ")),
             };
-            err(ctx.span, 32181, format!("Illegal constraint context in pattern: {}\nType syntax in patterns isn't supported at the time", crate::parser::ascii_quotes(&c)))
+            err(ctx.span, 32181, type_syntax_in_pat("constraint context", crate::pretty::doc::text(&c)))
         }
         _ => err(span, 4584, crate::pretty::ppr::msg_with("Expression syntax in pattern:", crate::pretty::ppr::ppr_lexpr(e))),
     }
+}
+
+/// GHC's `PsErrTypeSyntaxInPat`.
+fn type_syntax_in_pat(what: &str, d: crate::pretty::doc::Doc) -> String {
+    use crate::pretty::doc::{text, vcat};
+    let first = crate::pretty::doc::beside_sp(text(&format!("Illegal {} in pattern:", what)), crate::pretty::ppr::ghc_quotes(d));
+    crate::pretty::ppr::show_msg(vcat(vec![first, text("Type syntax in patterns isn't supported at the time")]))
 }
 
 /// The right-hand sides of alternatives, built as patterns in order.
@@ -639,6 +668,25 @@ pub fn expr_to_cmd(e: LExpr) -> PResult<LCmd> {
         Expr::PAs(n, x) => {
             let c = expr_to_cmd(*x)?;
             return cmd_fail(span, beside(beside(crate::pretty::ppr::ppr_prefix_occ(&n.node), text("@")), ppr_cmd(&c)));
+        }
+        // the elements are built as commands first
+        Expr::ExplicitTuple(ref args, _) => {
+            for a in args {
+                if let TupArg::Present(x) = &a.node {
+                    expr_to_cmd(x.clone())?;
+                }
+            }
+            return cmd_err(&Located::new(span, e.node));
+        }
+        Expr::ExplicitList(ref xs) => {
+            for x in xs {
+                expr_to_cmd(x.clone())?;
+            }
+            return cmd_err(&Located::new(span, e.node));
+        }
+        Expr::ExplicitSum(_, _, ref x) => {
+            expr_to_cmd((**x).clone())?;
+            return cmd_err(&Located::new(span, e.node));
         }
         other => return cmd_err(&Located::new(span, other)),
     };

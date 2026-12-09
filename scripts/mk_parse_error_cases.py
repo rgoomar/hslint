@@ -45,6 +45,11 @@ for h in ['{-# LANGUAGE ExplicitLevelImports #-}\n{-# LANGUAGE Te module #-}\n',
           '{-# LANGUAGE ExplicitLevelImports #-}\n{-# OPTIONS_GHC "a #-}\n', '{-# LANGUAGE CPP #-}\n#if ;__GLASGOW_HASKELL__ >= 1001\n#endif\n']:
     cases.append(h + "module M where\nx = 1\n")
 cases.append('{-# LANGUAGE TemplateHaskell #-}\nmodule M where\n$([d| f = 1\n       where\n       g :: Int\n    |])\n')
+add("{-# LANGUAGE NoViewPatterns #-}\n", ['f (a -> b) = 1', 'f (a -> g x) = 1', 'f (Just (a -> b)) = 1'])
+add("{-# LANGUAGE PatternSynonyms #-}\n", ['pattern Head,', 'pattern Head, Tail\nx = 1', 'pattern Head, x :: Int'])
+add("", ['type A,\nx = 1', 'type A, b :: Type', 'f (forall rep (mb :: TYPE rep) (mc :: TYPE rep) (md :: TYPE rep). () -> mb -> mc) = 1'])
+add("{-# LANGUAGE Arrows, UnboxedSums #-}\n", ['f = proc x -> (_ -< _,\n               _ -< _,\n            _)', 'f = proc x -> [g -< x, y]', 'f = proc x -> (# g -< x | #)'])
+add("{-# LANGUAGE DataKinds, TypeFamilies, UnboxedTuples #-}\n", ["class Eq a => 'TC a where", "data a ':+ b = X", "x :: (# Int, Int | Int #)"])
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

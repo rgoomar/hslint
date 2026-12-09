@@ -1685,6 +1685,17 @@ pub fn show_msg(d: Doc) -> String {
     s.split('\n').map(|l| l.strip_prefix("    ").unwrap_or(l)).collect::<Vec<_>>().join("\n")
 }
 
+/// GHC's `quotes`: a document in `...' quotes, unless its text starts or
+/// ends with a quote.
+pub fn ghc_quotes(d: Doc) -> Doc {
+    let s = render(&d);
+    if !s.is_empty() && (s.starts_with('\'') || s.ends_with('\'')) {
+        d
+    } else {
+        beside(beside(char('`'), d), char('\''))
+    }
+}
+
 /// `text prefix <+> doc` as an error message.
 pub fn msg_with(prefix: &str, d: Doc) -> String {
     show_msg(sp(t(prefix), d))

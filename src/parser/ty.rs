@@ -406,11 +406,13 @@ impl<'a> Parser<'a> {
                     }
                     self.restore(s);
                 }
+                // `comma_types1` or `bar_types2`: the first separator
+                // decides
                 let t1 = self.ktype()?;
                 let mut ts = vec![t1];
-                let mut sum = false;
-                while *self.t() == Tok::Comma || *self.t() == Tok::Vbar {
-                    sum = *self.t() == Tok::Vbar;
+                let sum = *self.t() == Tok::Vbar;
+                let sepr = if sum { Tok::Vbar } else { Tok::Comma };
+                while *self.t() == sepr {
                     self.advance()?;
                     ts.push(self.ktype()?);
                 }
