@@ -758,13 +758,24 @@ impl<'a> Parser<'a> {
                 return Ok(Located::new(span, Expr::RecordCon(n.clone(), RecFields { fields, dotdot })));
             }
         }
+        // The errors of an update are GHC's `DisambECP HsExpr` errors: a
+        // pattern reports others, so they wait until the expression is used.
+        let pend = |p: &mut Self, at: Span, code: u32, msg: &str| {
+            p.lex.pending.push(crate::lexer::LexError { loc: at.start(), end: at.end(), file: at.file, msg: msg.to_string(), code });
+        };
+        let mut failed = false;
         if let Some(dd) = &dotdot {
-            return Err(super::ParseError::new(dd.span, 70712, "You cannot use `..' in a record update"));
+            pend(self, dd.span, 70712, "You cannot use `..' in a record update");
+            failed = true;
         }
         // mkRdrRecordUpd
-        if self.lex.exts.has(Ext::OverloadedRecordUpdate) {
-            if let Some(q) = fields.iter().find(|f| f.node.lhs.node.qual.is_some()) {
-                return Err(super::ParseError::new(q.node.lhs.span, 94863, "Fields cannot be qualified when OverloadedRecordUpdate is enabled"));
+        if self.lex.exts.has(Ext::OverloadedRecordUpdate) || !proj_fields.is_empty() {
+            if !failed && self.lex.exts.has(Ext::OverloadedRecordUpdate) {
+                if let Some(q) = fields.iter().find(|f| f.node.lhs.node.qual.is_some()) {
+                    pend(self, q.node.lhs.span, 94863, "Fields cannot be qualified when OverloadedRecordUpdate is enabled");
+                }
+            } else if !failed {
+                pend(self, e.span, 82135, "Illegal overloaded record update");
             }
             // `toProjUpdates`, keeping the order the fields were written in
             let mut all: Vec<Located<RecProjField>> = fields
@@ -779,9 +790,6 @@ impl<'a> Parser<'a> {
             all.extend(proj_fields);
             all.sort_by_key(|f| (f.span.sl, f.span.sc));
             return Ok(Located::new(span, Expr::RecordUpd(bx(e), RecUpdFields::Overloaded(all))));
-        }
-        if !proj_fields.is_empty() {
-            return Err(super::ParseError::new(e.span, 82135, "Illegal overloaded record update"));
         }
         Ok(Located::new(span, Expr::RecordUpd(bx(e), RecUpdFields::Regular(fields))))
     }

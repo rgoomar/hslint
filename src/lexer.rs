@@ -264,6 +264,7 @@ pub struct LexerSnapshot {
     last_tok_span: Span,
     ncomments: usize,
     nnonfatal: usize,
+    pending: Vec<LexError>,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
 }
@@ -323,6 +324,9 @@ pub struct Lexer<'a> {
     /// Errors GHC reports with `addError`: parsing goes on, and the last
     /// error is reported if parsing does not fail later.
     pub nonfatal: Vec<LexError>,
+    /// Fatal errors of expressions that may still become patterns (GHC
+    /// reports them only once it builds the expression as an expression).
+    pub pending: Vec<LexError>,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
 }
@@ -595,6 +599,7 @@ impl<'a> Lexer<'a> {
             last_tok_span: Span::point(0, Loc::new(1, 1)),
             comments: Vec::new(),
             nonfatal: Vec::new(),
+            pending: Vec::new(),
             in_rule_prag: false,
             alr: if exts.has(Ext::AlternativeLayoutRule) {
                 let l = Loc::new(1, 1);
@@ -624,6 +629,7 @@ impl<'a> Lexer<'a> {
             last_tok_span: self.last_tok_span,
             ncomments: self.comments.len(),
             nnonfatal: self.nonfatal.len(),
+            pending: self.pending.clone(),
             in_rule_prag: self.in_rule_prag,
             alr: self.alr.clone(),
         }
@@ -640,6 +646,7 @@ impl<'a> Lexer<'a> {
         self.last_tok_span = s.last_tok_span;
         self.comments.truncate(s.ncomments);
         self.nonfatal.truncate(s.nnonfatal);
+        self.pending = s.pending;
         self.in_rule_prag = s.in_rule_prag;
         self.alr = s.alr;
     }
@@ -2424,9 +2431,18 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     self.bump();
+                    let ep = self.pos;
                     match self.lex_escape()? {
                         Some(c) => out.push(c),
-                        None => return Ok(None),
+                        None => {
+                            // the lexer is stuck after the longest prefix of
+                            // an escape
+                            let stuck = self.escape_prefix_end(ep);
+                            while self.pos < stuck {
+                                self.bump();
+                            }
+                            return Ok(None);
+                        }
                     }
                 }
                 // not a `@stringchar`: the lexer is stuck here

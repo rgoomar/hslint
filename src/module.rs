@@ -256,7 +256,28 @@ pub fn offset_loc(src: &str, off: usize) -> (u32, u32) {
 }
 
 /// A GHC error message as `show` of a `SourceError` prints it.
+/// `System.FilePath.Posix.normalise`, which GHC applies to the file names it
+/// prints: repeated and `.` components go.
+pub fn normalise_path(path: &str) -> String {
+    let rest = path.trim_start_matches('/');
+    let drive = if rest.len() < path.len() { "/" } else { "" };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let body = parts.join("/");
+    let mut out = if drive.is_empty() && body.is_empty() { ".".to_string() } else { format!("{}{}", drive, body) };
+    let is_dir = rest.ends_with('/') || rest == "." || rest.ends_with("/.");
+    if is_dir && !rest.is_empty() && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
 pub fn ghc_error(file: &str, line: u32, col: u32, code: u32, msg: &str) -> String {
+    let header = format!("{}:{}:{}: error: [GHC-{:05}]", normalise_path(file), line, col, code);
+    // `hang header 4 msg`: one line if the message is one line and both fit
+    // in the ribbon (67 characters at GHC's line length of 100)
+    if !msg.contains('\n') && header.chars().count() + 1 + msg.chars().count() <= 67 {
+        return format!("{} {}", header, msg);
+    }
     let body: Vec<String> = msg.split('\n').map(|l| format!("    {}", l)).collect();
-    format!("{}:{}:{}: error: [GHC-{:05}]\n{}", file, line, col, code, body.join("\n"))
+    format!("{}\n{}", header, body.join("\n"))
 }

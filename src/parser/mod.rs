@@ -188,6 +188,18 @@ impl<'a> Parser<'a> {
             let span = Span { el: s.sl, ec: s.sc + 3, ..s };
             return Err(ParseError { span, msg: "parse error on input `\"\"\"'".to_string(), code: 58481 });
         }
+        if let Tok::QuasiQuote(_, _, body) | Tok::QQuasiQuote(_, _, _, body) = &self.tok.tok {
+            // GHC's last token is the opening `[quoter|', and the text it
+            // reports is that many bytes before the end of the quote
+            let s = self.tok.span;
+            let open = &self.lex.src[self.tok.start as usize..];
+            let open_len = open.find('|').map_or(0, |i| i + 1);
+            let span = Span { el: s.sl, ec: body.sc, ..s };
+            let end = self.tok.end as usize;
+            let bytes = &self.lex.src.as_bytes()[end.saturating_sub(open_len)..end];
+            let text = String::from_utf8_lossy(bytes);
+            return Err(ParseError { span, msg: format!("parse error on input {}", ascii_quotes(&text)), code: 58481 });
+        }
         let text = &self.lex.src[self.tok.start as usize..self.tok.end as usize];
         if text.is_empty() {
             return Err(ParseError {
@@ -197,6 +209,15 @@ impl<'a> Parser<'a> {
             });
         }
         Err(ParseError { span: self.tok.span, msg: format!("parse error on input {}", ascii_quotes(&text)), code: 58481 })
+    }
+
+    /// Report the first pending expression error within `s`.
+    pub fn flush_pending(&mut self, s: Span) -> PResult<()> {
+        let inside = |p: &LexError| p.file == s.file && p.loc >= s.start() && p.end <= s.end();
+        match self.lex.pending.iter().filter(|p| inside(p)).min_by_key(|p| p.loc).cloned() {
+            Some(e) => Err(ParseError::from(e)),
+            None => Ok(()),
+        }
     }
 
     pub fn expect(&mut self, t: Tok) -> PResult<Token> {
@@ -520,6 +541,9 @@ impl<'a> Parser<'a> {
         let end = self.tok.span;
         let span = Span { sl: 1, sc: 1, el: end.el, ec: end.ec, file: file_span_start.file };
         let decls = getmonobind_decls(decls);
+        if let Some(e) = self.lex.pending.iter().min_by_key(|p| (p.loc, p.end)).cloned() {
+            return Err(ParseError::from(e));
+        }
         // The non-fatal errors: GHC reports the last one added, which is
         // roughly the one that ends last.
         let mut errs: Vec<ParseError> = self.lex.nonfatal.iter().cloned().map(ParseError::from).collect();

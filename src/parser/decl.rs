@@ -214,11 +214,17 @@ impl<'a> Parser<'a> {
 
     /// GHC's `checkValDef`: a function binding or a pattern binding.
     fn check_val_def(&mut self, span: Span, lhs: LExpr, rhs: GRHSs) -> PResult<LDecl> {
+        // the right-hand side was built as an expression first
+        let l = lhs.span;
+        self.lex.pending.retain(|p| !(p.file == l.file && p.loc >= l.start() && p.end <= l.end()));
+        self.flush_pending(span)?;
+        // the whole left-hand side is built as a pattern before it is split
+        self.build_pat(&lhs)?;
         if let Some(f) = is_fun_lhs(&lhs) {
             let mut pats = Vec::new();
             let infix_fun = if f.infix { Some(&f.fun.node) } else { None };
             for a in f.args {
-                pats.push(self.arg_to_pat(a, infix_fun)?);
+                pats.push(self.check_built_pat(a, infix_fun)?);
             }
             let pats_span = list_span(&pats);
             let m = Match {
@@ -229,7 +235,7 @@ impl<'a> Parser<'a> {
             let mg = MatchGroup { origin: Origin::FromSource, alts: Located::new(span, vec![Located::new(span, m)]), ann: ListAnn::default() };
             return Ok(Located::new(span, Decl::Val(Bind::Fun { id: f.fun, matches: mg })));
         }
-        let p = self.expr_to_pat(lhs)?;
+        let p = self.check_built_pat(lhs, None)?;
         // `checkPatBind`: a banged variable is a strict function binding
         if let Pat::Bang(inner) = &p.node {
             if let Pat::Var(v) = &inner.node {

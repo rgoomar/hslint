@@ -79,13 +79,28 @@ impl<'a> Parser<'a> {
 
     /// `checkLArgPat` for the arguments of a function binding.
     pub fn arg_to_pat(&mut self, e: LExpr, infix_fun: Option<&RdrName>) -> PResult<LPat> {
+        self.build_pat(&e)?;
+        self.check_built_pat(e, infix_fun)
+    }
+
+    /// Build an expression as a pattern (GHC's `DisambECP PatBuilder`),
+    /// reporting the errors found while building it.
+    pub fn build_pat(&mut self, e: &LExpr) -> PResult<()> {
+        let s = e.span;
+        self.lex.pending.retain(|p| !(p.file == s.file && p.loc >= s.start() && p.end <= s.end()));
         let mut nonfatal = Vec::new();
         let bang = self.lex.exts.has(Ext::BangPatterns);
-        let r = expr_to_pat_ctx(e, self.lex.exts.has(Ext::NPlusKPatterns), infix_fun, bang, &mut nonfatal);
+        let nplusk = self.lex.exts.has(Ext::NPlusKPatterns);
+        let r = pat_build(e, &mut B { bang, nplusk, nonfatal: &mut nonfatal });
         for e in nonfatal {
             self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg: e.msg, code: e.code });
         }
         r
+    }
+
+    /// `checkLArgPat` on an expression already built with `build_pat`.
+    pub fn check_built_pat(&mut self, e: LExpr, infix_fun: Option<&RdrName>) -> PResult<LPat> {
+        check_lpat(e, &Cx { nplusk: self.lex.exts.has(Ext::NPlusKPatterns), fun: infix_fun })
     }
 
     pub fn expr_to_cmd(&mut self, e: LExpr) -> PResult<LCmd> {
@@ -126,15 +141,21 @@ impl<'a> Parser<'a> {
 /// `fun` is the operator of an infix function binding whose arguments are
 /// being checked (GHC's `ParseContext`).
 pub fn expr_to_pat_ctx(e: LExpr, nplusk: bool, fun: Option<&RdrName>, bang: bool, nonfatal: &mut Vec<ParseError>) -> PResult<LPat> {
-    pat_build(&e, &mut B { bang, nonfatal })?;
+    pat_build(&e, &mut B { bang, nplusk, nonfatal })?;
     check_lpat(e, &Cx { nplusk, fun })
 }
 
-/// The state of `pat_build`: whether `BangPatterns` is on, and the
-/// non-fatal errors found.
+/// The state of `pat_build`: whether `BangPatterns` and `NPlusKPatterns`
+/// are on, and the non-fatal errors found.
 struct B<'a> {
     bang: bool,
+    nplusk: bool,
     nonfatal: &'a mut Vec<ParseError>,
+}
+
+/// `checkLPat` while building: the parse context has no function name.
+fn build_check(e: &LExpr, b: &B) -> PResult<()> {
+    check_lpat(e.clone(), &Cx { nplusk: b.nplusk, fun: None }).map(|_| ())
 }
 
 struct Cx<'a> {
@@ -202,32 +223,73 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
                     pat_build(x, b)?;
                 }
             }
-            if args.iter().any(|a| matches!(a.node, TupArg::Missing)) {
-                return err(span, 9646, "Tuple section in pattern context");
+            // `mkSumOrTuplePat` checks the elements in order
+            for a in args {
+                match &a.node {
+                    TupArg::Present(x) => build_check(x, b)?,
+                    TupArg::Missing => return err(span, 9646, "Tuple section in pattern context"),
+                }
             }
             Ok(())
         }
-        Expr::ExplicitSum(_, _, x) => pat_build(x, b),
-        Expr::ExplicitList(xs) => xs.iter().try_for_each(|x| pat_build(x, b)),
-        Expr::RecordCon(_, fs) => fs.fields.iter().try_for_each(|f| pat_build(&f.node.rhs, b)),
-        Expr::RecordUpd(base, _) => {
+        Expr::ExplicitSum(_, _, x) => {
+            pat_build(x, b)?;
+            build_check(x, b)
+        }
+        Expr::ExplicitList(xs) => {
+            xs.iter().try_for_each(|x| pat_build(x, b))?;
+            xs.iter().try_for_each(|x| build_check(x, b))
+        }
+        Expr::RecordCon(_, fs) => {
+            fs.fields.iter().filter(|f| !f.node.pun).try_for_each(|f| pat_build(&f.node.rhs, b))?;
+            fs.fields.iter().filter(|f| !f.node.pun).try_for_each(|f| build_check(&f.node.rhs, b))
+        }
+        Expr::RecordUpd(base, fs) => {
             pat_build(base, b)?;
+            match fs {
+                RecUpdFields::Regular(fs) => fs.iter().filter(|f| !f.node.pun).try_for_each(|f| pat_build(&f.node.rhs, b))?,
+                RecUpdFields::Overloaded(fs) => {
+                    for f in fs {
+                        pat_build(&f.node.rhs, b)?;
+                        // `mkHsProjUpdatePV`
+                        if f.node.lhs.node.len() > 1 {
+                            return err(
+                                f.span,
+                                26832,
+                                "Use of OverloadedRecordDot '.' not valid ('.' isn't allowed when constructing records or in record patterns)",
+                            );
+                        }
+                    }
+                }
+            }
             err(base.span, 8195, crate::pretty::ppr::msg_with("Not a record constructor:", crate::pretty::ppr::ppr_lexpr(base)))
         }
-        Expr::ExprWithTySig(x, _) => pat_build(x, b),
+        Expr::ExprWithTySig(x, _) => {
+            pat_build(x, b)?;
+            build_check(x, b)
+        }
         Expr::PBang(x) => {
             pat_build(x, b)?;
+            build_check(x, b)?;
             // `hintBangPat` (a non-fatal error)
             if !b.bang {
                 b.nonfatal.push(ParseError { span, msg: format!("Illegal bang-pattern or strict binding\n!{}", show_expr(x)), code: 79767 });
             }
             Ok(())
         }
-        Expr::PAs(_, x) | Expr::PLazy(x) => pat_build(x, b),
-        Expr::PView(_, p) => pat_build(p, b),
+        Expr::PAs(_, x) | Expr::PLazy(x) => {
+            pat_build(x, b)?;
+            build_check(x, b)
+        }
+        Expr::PView(_, p) => {
+            pat_build(p, b)?;
+            build_check(p, b)
+        }
         Expr::POr(ps) => ps.iter().try_for_each(|x| pat_build(x, b)),
         Expr::PBoxedSum(..) => err(span, 16863, format!("Boxed sums not supported: {}", show_expr(e))),
-        Expr::Lam(v, _) => {
+        // the bodies are built as patterns before the construct is rejected
+        Expr::Lam(v, mg) => {
+            pat_build_mg(mg, b)?;
             let kw = match v {
                 LamVariant::Single => "lambda",
                 LamVariant::Case => "\\case",
@@ -235,10 +297,23 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             };
             err(span, 482, format!("Illegal {}-syntax in pattern", kw))
         }
-        Expr::Let(..) => err(span, 78892, "(let ... in ...)-syntax in pattern"),
-        Expr::Case(..) => err(span, 53786, "(case ... of ...)-syntax in pattern"),
-        Expr::If(..) => err(span, 45696, "(if ... then ... else ...)-syntax in pattern"),
-        Expr::Do(..) => err(span, 6446, "do-notation in pattern"),
+        Expr::Let(_, body) => {
+            pat_build(body, b)?;
+            err(span, 78892, "(let ... in ...)-syntax in pattern")
+        }
+        Expr::Case(_, mg) => {
+            pat_build_mg(mg, b)?;
+            err(span, 53786, "(case ... of ...)-syntax in pattern")
+        }
+        Expr::If(_, t, f) => {
+            pat_build(t, b)?;
+            pat_build(f, b)?;
+            err(span, 45696, "(if ... then ... else ...)-syntax in pattern")
+        }
+        Expr::Do(DoFlavour::DoExpr(_), stmts, _) => {
+            pat_build_stmts(&stmts.node, b)?;
+            err(span, 6446, "do-notation in pattern")
+        }
         Expr::PArrApp(..) | Expr::PArrForm(..) => err(span, 98980, crate::pretty::ppr::msg_with("Command syntax in pattern:", crate::pretty::ppr::ppr_lexpr(e))),
         Expr::FunArr(Some(m), ..) => {
             // `mkHsMultPV` comes before the arrow
@@ -258,6 +333,28 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
     }
 }
 
+/// The right-hand sides of alternatives, built as patterns in order.
+fn pat_build_mg(mg: &MatchGroup, b: &mut B) -> PResult<()> {
+    for m in mg.alts.node.iter() {
+        for g in m.node.grhss.grhss.iter() {
+            pat_build(&g.node.body, b)?;
+        }
+    }
+    Ok(())
+}
+
+/// The expressions of `do` statements, built as patterns in order.
+fn pat_build_stmts(stmts: &[LStmt], b: &mut B) -> PResult<()> {
+    for s in stmts {
+        match &s.node {
+            Stmt::Last(e) | Stmt::Bind(_, e) | Stmt::Body(e) => pat_build(e, b)?,
+            Stmt::Rec(ss) => pat_build_stmts(&ss.node, b)?,
+            Stmt::Let(_) | Stmt::Par(_) | Stmt::Trans { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 /// The `Outputable` instance of GHC's `PatBuilder`: applications and
 /// operators are joined with spaces, without line breaks.
 fn ppr_pat_builder(e: &LExpr) -> crate::pretty::doc::Doc {
@@ -274,7 +371,12 @@ fn ppr_pat_builder(e: &LExpr) -> crate::pretty::doc::Doc {
             beside_sp(beside_sp(ppr_pat_builder(l), o), ppr_pat_builder(r))
         }
         Expr::Par(x) => beside(beside(text("("), ppr_pat_builder(x)), text(")")),
-        _ => ppr_lexpr(e),
+        Expr::Var(n) => ppr_rdr(&n.node),
+        // anything else was built as a pattern already
+        _ => match expr_to_pat_ctx(e.clone(), false, None, true, &mut Vec::new()) {
+            Ok(p) => crate::pretty::ppr::ppr_lpat(&p),
+            Err(_) => ppr_lexpr(e),
+        },
     }
 }
 
