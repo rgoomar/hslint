@@ -14,6 +14,7 @@ pub mod hschar;
 pub mod idea;
 pub mod lexer;
 pub mod module;
+pub mod output;
 pub mod parser;
 pub mod pragmas;
 pub mod pretty;

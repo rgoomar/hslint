@@ -28,6 +28,8 @@ pub struct Cmd {
     pub cpp_simple: bool,
     pub cpp_ansi: bool,
     pub json: bool,
+    pub cc: bool,
+    pub sarif: bool,
     pub serialise: bool,
     pub no_summary: bool,
     pub only: Vec<String>,
@@ -58,6 +60,8 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
      --cpp-simple           Use a simple CPP (strip # lines)
      --cpp-ansi             Use CPP in ANSI compatibility mode
      --json                 Display hint data as JSON
+     --cc                   Display hint data as Code Climate Issues
+     --sarif                Display hint data as SARIF
      --serialise            Serialise hint data for consumption by apply-refact
      --no-summary           Do not show summary information
   -o --only=HINT            Specify which hints explicitly
@@ -145,6 +149,8 @@ fn set_bool(cmd: &mut Cmd, name: &str) {
         "cpp-simple" => cmd.cpp_simple = true,
         "cpp-ansi" => cmd.cpp_ansi = true,
         "json" => cmd.json = true,
+        "cc" => cmd.cc = true,
+        "sarif" => cmd.sarif = true,
         "serialise" => cmd.serialise = true,
         "no-summary" => cmd.no_summary = true,
         "no-exit-code" => cmd.no_exit_code = true,
@@ -680,6 +686,10 @@ pub fn run(args: Vec<String>) -> i32 {
     let ideas: Vec<Idea> = results.into_iter().flatten().collect();
     if cmd.json {
         println!("{}", show_ideas_json(&ideas));
+    } else if cmd.cc {
+        print!("{}", crate::output::show_cc(&ideas));
+    } else if cmd.sarif {
+        print!("{}", crate::output::show_sarif(&ideas));
     } else if cmd.serialise {
         let parts: Vec<String> = ideas
             .iter()
