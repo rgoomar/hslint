@@ -25,6 +25,7 @@ use crate::idea::{ISpan, Idea, RSpan, Refactoring};
 use crate::module::ModuleEx;
 use crate::scope::Scope;
 use crate::span::Span;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Everything about a module that the hints use.
@@ -32,9 +33,57 @@ pub struct Ctx<'a> {
     pub settings: &'a [Setting],
     pub scope: &'a Scope,
     pub m: &'a ModuleEx,
+    /// The classifications that apply to this module.
+    pub cls: Vec<Classify>,
+    pub module_name: Vec<String>,
+    /// The name of the declaration being checked.
+    pub decl_name: std::cell::RefCell<Vec<String>>,
+    pub filter: &'a Filter,
+    /// `wanted` for the current declaration.
+    pub wanted_cache: std::cell::RefCell<HashMap<(String, Severity), bool>>,
+}
+
+/// Which ideas the run reports, as HLint's `keep`.
+#[derive(Clone, Debug, Default)]
+pub struct Filter {
+    pub show_all: bool,
+    pub ignore_suggestions: bool,
+    pub only: Vec<String>,
+}
+
+impl Filter {
+    pub fn keep(&self, sev: Severity, hint: &str) -> bool {
+        let filtered = if self.show_all {
+            false
+        } else if self.ignore_suggestions {
+            sev == Severity::Ignore || sev == Severity::Suggestion
+        } else {
+            sev == Severity::Ignore
+        };
+        !filtered && (self.only.is_empty() || self.only.iter().any(|o| o == hint))
+    }
 }
 
 impl<'a> Ctx<'a> {
+    /// Would an idea from the current declaration be reported? Ideas that
+    /// would not are not built, as HLint never renders them.
+    pub fn wanted(&self, sev: Severity, hint: &str) -> bool {
+        if let Some(b) = self.wanted_cache.borrow().get(&(hint.to_string(), sev)) {
+            return *b;
+        }
+        let decl = self.decl_name.borrow();
+        let s = classify_severity(&self.cls, sev, hint, &self.module_name, &decl);
+        let b = self.filter.keep(s, hint);
+        self.wanted_cache.borrow_mut().insert((hint.to_string(), sev), b);
+        b
+    }
+
+    /// Set the declaration being checked.
+    pub fn set_decl(&self, names: Vec<String>) {
+        *self.decl_name.borrow_mut() = names;
+        self.wanted_cache.borrow_mut().clear();
+    }
+
     pub fn ispan(&self, s: Span) -> ISpan {
         self.m.ispan(s)
     }
@@ -56,6 +105,7 @@ pub struct Hints {
     pub classifiers: Vec<Classify>,
     pub builtin: Vec<Builtin>,
     pub restrictions: restrict::Restrictions,
+    pub filter: Filter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +226,7 @@ impl Hints {
             classifiers,
             builtin,
             restrictions: restrict::Restrictions::new(settings),
+            filter: Filter::default(),
         }
     }
 }
@@ -191,7 +242,6 @@ pub fn mod_name(m: &Module) -> String {
 /// Apply all hints to one module: `applyHintsReal` for a single module.
 pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Idea> {
     let scope = Scope::create(&m.module.imports);
-    let ctx = Ctx { settings, scope: &scope, m };
     let mut classifiers = hints.classifiers.clone();
     for d in &m.module.decls {
         if let Decl::Ann(a) = &d.node {
@@ -204,13 +254,24 @@ pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Ide
         classifiers.extend(read_comment(m, c));
     }
     let name = mod_name(&m.module);
+    let ctx = Ctx {
+        settings,
+        scope: &scope,
+        m,
+        cls: classifiers.clone(),
+        module_name: if name.is_empty() { vec![] } else { vec![name.clone()] },
+        decl_name: std::cell::RefCell::new(vec![]),
+        filter: &hints.filter,
+        wanted_cache: std::cell::RefCell::new(HashMap::new()),
+    };
     let env = ModEnv::new(&ctx);
     let modu_ideas = module_hints(hints, &ctx);
     let mut module_ideas = order(&name, &[], modu_ideas);
     let mut decl_ideas: Vec<Idea> = Vec::new();
     for d in &m.module.decls {
+        let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
+        ctx.set_decl(dn.clone());
         let ideas = decl_hints(hints, &ctx, &env, d);
-        let dn: Vec<String> = crate::hs::decl_name(d).into_iter().collect();
         decl_ideas.extend(order(&name, &dn, ideas));
     }
     module_ideas = merge_ideas(module_ideas, decl_ideas);
@@ -385,24 +446,35 @@ fn merge_ideas(a: Vec<Idea>, b: Vec<Idea>) -> Vec<Idea> {
 
 /// `classify`
 pub fn classify(cls: &[Classify], i: &mut Idea) {
-    let mut sev = i.severity;
+    i.severity = classify_severity(cls, i.severity, &i.hint, &i.module, &i.decl);
+}
+
+/// The severity of an idea after the classifications.
+pub fn classify_severity(cls: &[Classify], sev: Severity, hint: &str, module: &[String], decl: &[String]) -> Severity {
+    let mut sev = sev;
     for c in cls {
-        let hint_ok = c.hint.is_empty() || c.hint == i.hint || i.hint.starts_with(&format!("{}:", c.hint));
-        let module_ok = c.module.is_empty() || i.module.iter().any(|m| wildcard_match(&c.module, m));
-        let decl_ok = c.decl.is_empty() || i.decl.iter().any(|d| wildcard_match(&c.decl, d));
-        if hint_ok && module_ok && decl_ok {
+        let hint_ok = c.hint.is_empty()
+            || c.hint == hint
+            || (hint.len() > c.hint.len() && hint.starts_with(c.hint.as_str()) && hint.as_bytes()[c.hint.len()] == b':');
+        if hint_ok
+            && (c.module.is_empty() || module.iter().any(|m| wildcard_match(&c.module, m)))
+            && (c.decl.is_empty() || decl.iter().any(|d| wildcard_match(&c.decl, d)))
+        {
             sev = c.severity;
         }
     }
-    i.severity = sev;
+    sev
 }
 
 /// `wildcardMatch`: a file pattern match with `.` as the separator.
 pub fn wildcard_match(p: &str, m: &str) -> bool {
-    let p = p.replace('.', "/");
-    let m = m.replace('.', "/");
-    let ps: Vec<&str> = p.split('/').collect();
-    let ms: Vec<&str> = m.split('/').collect();
+    if !p.contains('*') {
+        // without wildcards, the components must be equal
+        let norm = |c: char| if c == '/' { '.' } else { c };
+        return p.len() == m.len() && p.chars().map(norm).eq(m.chars().map(norm));
+    }
+    let ps: Vec<&str> = p.split(['.', '/']).collect();
+    let ms: Vec<&str> = m.split(['.', '/']).collect();
     fn go(ps: &[&str], ms: &[&str]) -> bool {
         match ps.first() {
             None => ms.is_empty(),
@@ -574,14 +646,15 @@ pub fn read_haskell_string(s: &str) -> Option<String> {
 fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
     let mut out = Vec::new();
     for b in &hints.builtin {
-        match b {
+        let slot = 1 + ALL_BUILTINS.iter().position(|x| x == b).unwrap_or(0);
+        timed(slot, || match b {
             Builtin::Extensions => out.extend(extensions::extensions_hint(ctx)),
             Builtin::Import => out.extend(import::import_hint(ctx)),
             Builtin::Pragma => out.extend(pragma::pragma_hint(ctx)),
             Builtin::Comment => out.extend(comment::comment_hint(ctx)),
             Builtin::Restrict => out.extend(restrict::restrict_hint(ctx, &hints.restrictions)),
             _ => {}
-        }
+        });
     }
     out
 }
@@ -617,12 +690,43 @@ impl ModEnv {
     }
 }
 
+/// Time spent in each hint, when `HSLINT_HINT_TIMING` is set.
+pub static HINT_TIMES: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+
+pub fn hint_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HSLINT_HINT_TIMING").is_some())
+}
+
+fn timed<T>(slot: usize, f: impl FnOnce() -> T) -> T {
+    if !hint_timing() {
+        return f();
+    }
+    let t = std::time::Instant::now();
+    let r = f();
+    HINT_TIMES[slot].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+pub fn print_hint_times() {
+    let st: Vec<u64> = matching::STATS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+    eprintln!("subjects {} candidates {} names {} subject-time {:.3}s", st[0], st[1], st[2], st[3] as f64 / 1e9);
+    let names: Vec<&str> = std::iter::once("Match").chain(ALL_BUILTINS.iter().map(|b| b.name())).collect();
+    for (i, n) in names.iter().enumerate() {
+        let v = HINT_TIMES[i].load(std::sync::atomic::Ordering::Relaxed);
+        if v > 0 {
+            eprintln!("{:>12} {:.3}s", n, v as f64 / 1e9);
+        }
+    }
+}
+
 fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
     let matcher = if env.rebindable { &hints.rebindable_matcher } else { &hints.matcher };
-    out.extend(matcher.find_ideas(ctx, d));
+    out.extend(timed(0, || matcher.find_ideas(ctx, d)));
     for b in &hints.builtin {
-        match b {
+        let slot = 1 + ALL_BUILTINS.iter().position(|x| x == b).unwrap_or(0);
+        timed(slot, || match b {
             Builtin::Naming => out.extend(naming::naming_hint(ctx, &env.seen_names, d)),
             Builtin::Bracket => out.extend(bracket::bracket_hint(ctx, d)),
             Builtin::Lambda => out.extend(lambda::lambda_hint(ctx, d)),
@@ -636,7 +740,7 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::Unsafe => out.extend(unsafe_::unsafe_hint(ctx, &env.noinline, d)),
             Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
-        }
+        });
     }
     out
 }

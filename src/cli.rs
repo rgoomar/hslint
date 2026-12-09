@@ -620,7 +620,8 @@ pub fn run(args: Vec<String>) -> i32 {
         eprintln!("No files found");
         return 1;
     }
-    let hints = Hints::new(&settings);
+    let mut hints = Hints::new(&settings);
+    hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
     let threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads };
     let threads = threads.min(files.len()).max(1);
     let filtered: Vec<Severity> = if cmd.show_all {
@@ -676,6 +677,9 @@ pub fn run(args: Vec<String>) -> i32 {
             }
         }
         print!("{}", out);
+    }
+    if crate::hint::hint_timing() {
+        crate::hint::print_hint_times();
     }
     if cmd.timing {
         println!("Took {:.2}s", start.elapsed().as_secs_f64());

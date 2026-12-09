@@ -221,6 +221,9 @@ const MSG: &str = "Redundant bracket";
 
 impl<'c, 'a> Bracket<'c, 'a> {
     fn idea<T: Br>(&mut self, sev: Severity, o: &T, x: &T) {
+        if !self.ctx.wanted(sev, MSG) {
+            return;
+        }
         let r = replace_x(o, x);
         let i = self.ctx.raw_idea(sev, MSG, o.span(), o.show(), Some(x.show()), vec![], vec![r]);
         self.out.push(i);
@@ -246,10 +249,12 @@ impl<'c, 'a> Bracket<'c, 'a> {
                         return;
                     }
                     if !T::need_bracket(i, p, x) && !T::is_partial_atom(Some(p), x) && !p.has_splice_pat() {
-                        let r = replace_x(o, x);
-                        let to = p.replace_child(i, x).pretty();
-                        let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), p.pretty(), Some(to), vec![], vec![r]);
-                        self.out.push(idea);
+                        if self.ctx.wanted(Severity::Suggestion, MSG) {
+                            let r = replace_x(o, x);
+                            let to = p.replace_child(i, x).pretty();
+                            let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), p.pretty(), Some(to), vec![], vec![r]);
+                            self.out.push(idea);
+                        }
                         self.g(x);
                         return;
                     }
@@ -266,8 +271,11 @@ impl<'c, 'a> Bracket<'c, 'a> {
     }
 }
 
-fn suggest(ctx: &Ctx, hint: &str, x: &LExpr, y: &LExpr, r: Refactoring) -> Idea {
-    ctx.raw_idea(Severity::Suggestion, hint, x.span, show_expr(x), Some(show_expr(y)), vec![], vec![r])
+fn suggest(ctx: &Ctx, hint: &str, x: &LExpr, y: &LExpr, r: Refactoring) -> Option<Idea> {
+    if !ctx.wanted(Severity::Suggestion, hint) {
+        return None;
+    }
+    Some(ctx.raw_idea(Severity::Suggestion, hint, x.span, show_expr(x), Some(show_expr(y)), vec![], vec![r]))
 }
 
 /// `dollar`
@@ -283,9 +291,10 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                         subts: vec![("a".into(), rspan(a.span)), ("b".into(), rspan(b.span))],
                         orig: "a b".into(),
                     };
-                    let mut i = suggest(ctx, "Redundant $", x, &y, r);
-                    i.span = ctx.ispan(d.span);
-                    out.push(i);
+                    if let Some(mut i) = suggest(ctx, "Redundant $", x, &y, r) {
+                        i.span = ctx.ispan(d.span);
+                        out.push(i);
+                    }
                 }
             }
         }
@@ -306,7 +315,7 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                                 subts: vec![("a".into(), rspan(a1.span)), ("b".into(), rspan(a2.span))],
                                 orig: "a (b)".into(),
                             };
-                            out.push(suggest(ctx, "Move brackets to avoid $", x, &ty, r));
+                            out.extend(suggest(ctx, "Move brackets to avoid $", x, &ty, r));
                         }
                     }
                 }
@@ -323,9 +332,10 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                             subts: vec![("a".into(), rspan(o1.span))],
                             orig: "a".into(),
                         };
-                        let mut i = suggest(ctx, "Redundant bracket", x, &y, r);
-                        i.span = ctx.ispan(p.span);
-                        out.push(i);
+                        if let Some(mut i) = suggest(ctx, "Redundant bracket", x, &y, r) {
+                            i.span = ctx.ispan(p.span);
+                            out.push(i);
+                        }
                     }
                 }
             }
@@ -340,7 +350,7 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                         subts: vec![("x".into(), rspan(a.span)), ("op".into(), rspan(b.span)), ("y".into(), rspan(c.span))],
                         orig: "x op y".into(),
                     };
-                    out.push(suggest(ctx, "Redundant section", x, &y, r));
+                    out.extend(suggest(ctx, "Redundant section", x, &y, r));
                 }
             }
         }

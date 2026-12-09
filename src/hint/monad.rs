@@ -50,8 +50,11 @@ fn push(frames: &[Frame], f: Frame) -> Vec<Frame> {
     v
 }
 
-fn warn(ctx: &Ctx, hint: &str, from: &LExpr, to: &LExpr, rs: Vec<Refactoring>) -> Idea {
-    ctx.raw_idea(Severity::Warning, hint, from.span, show_expr(from), Some(show_expr(to)), vec![], rs)
+fn warn(ctx: &Ctx, hint: &str, from: &LExpr, to: &LExpr, rs: Vec<Refactoring>) -> Option<Idea> {
+    if !ctx.wanted(Severity::Warning, hint) {
+        return None;
+    }
+    Some(ctx.raw_idea(Severity::Warning, hint, from.span, show_expr(from), Some(show_expr(to)), vec![], rs))
 }
 
 /// `modifyAppHead`: the head of an application, through brackets and `$`.
@@ -162,7 +165,7 @@ fn monad_no_result(ctx: &Ctx, inside: &str, frames: &[Frame], x: &LExpr, out: &m
             let from = rewrap(frames, x.clone());
             let to = rewrap(frames, str_to_var(&x3));
             let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: vec![], orig: x3.clone() };
-            out.push(warn(ctx, &format!("Use {}", x3), &from, &to, vec![r]));
+            out.extend(warn(ctx, &format!("Use {}", x3), &from, &to, vec![r]));
         }
         return;
     }
@@ -219,7 +222,7 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
                                 Refactoring::Replace { rtype: RType::Stmt, pos: rspan(o[0].span), subts: vec![("x".into(), rspan(x.span))], orig: "x".into() },
                                 Refactoring::Delete { rtype: RType::Stmt, pos: rspan(o[1].span) },
                             ];
-                            out.push(warn(ctx, &format!("Redundant {}", ret), &from, &to, rs));
+                            out.extend(warn(ctx, &format!("Redundant {}", ret), &from, &to, rs));
                             return;
                         }
                     }
@@ -239,7 +242,7 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
                         Refactoring::Replace { rtype: RType::Stmt, pos: rspan(o[0].span), subts: vec![("x".into(), rspan(x.span))], orig: "join x".into() },
                         Refactoring::Delete { rtype: RType::Stmt, pos: rspan(o[1].span) },
                     ];
-                    out.push(warn(ctx, "Use join", &wrap(o.to_vec()), &wrap(stmts), rs));
+                    out.extend(warn(ctx, "Use join", &wrap(o.to_vec()), &wrap(stmts), rs));
                     return;
                 }
             }
@@ -264,7 +267,7 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
                 if let Expr::Var(u) = &v.node {
                     if returns_unit(x) && u.node.occ == "()" {
                         let r = Refactoring::Delete { rtype: RType::Stmt, pos: rspan(o[1].span) };
-                        out.push(warn(ctx, &format!("Redundant {}", ret), &wrap(o.to_vec()), &wrap(o[..1].to_vec()), vec![r]));
+                        out.extend(warn(ctx, &format!("Redundant {}", ret), &wrap(o.to_vec()), &wrap(o[..1].to_vec()), vec![r]));
                         return;
                     }
                 }
@@ -305,7 +308,7 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
                                 Refactoring::Replace { rtype: RType::Stmt, pos: rspan(o[0].span), subts, orig: tpl },
                                 Refactoring::Delete { rtype: RType::Stmt, pos: rspan(o[1].span) },
                             ];
-                            out.push(warn(ctx, "Use <$>", &wrap(o.to_vec()), &wrap(vec![body_stmt(body)]), rs));
+                            out.extend(warn(ctx, "Use <$>", &wrap(o.to_vec()), &wrap(vec![body_stmt(body)]), rs));
                         }
                     }
                 }
@@ -400,7 +403,7 @@ fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(u
         Expr::Do(flavour, stmts, _) if stmts.node.len() == 1 && matches!(stmts.node[0].node, Stmt::Body(_)) => {
             let Stmt::Body(y) = &stmts.node[0].node else { unreachable!() };
             let kw = if matches!(flavour, DoFlavour::MDoExpr(_)) { "mdo" } else { "do" };
-            if !do_as_brackets(parent, y) && !do_as_avoiding_indentation(parent_do, x) {
+            if ctx.wanted(Severity::Ignore, &format!("Redundant {}", kw)) && !do_as_brackets(parent, y) && !do_as_avoiding_indentation(parent_do, x) {
                 let sp = if x.span.is_real() {
                     let mut s = x.span;
                     s.el = s.sl;
@@ -482,7 +485,7 @@ fn seen_void_arg(ctx: &Ctx, frames: &[FrameArg], x: &LExpr, out: &mut Vec<Idea>)
     let wx = rewrap_arg(frames, x.clone());
     if returns_unit(x) {
         let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(wx.span), subts: vec![("a".into(), rspan(x.span))], orig: "a".into() };
-        out.push(warn(ctx, "Redundant void", &wx, x, vec![r]));
+        out.extend(warn(ctx, "Redundant void", &wx, x, vec![r]));
     }
     let rename = |n: &LName| -> LName {
         if BAD_FUNCS.contains(&n.node.occ.as_str()) {
@@ -499,7 +502,7 @@ fn seen_void_arg(ctx: &Ctx, frames: &[FrameArg], x: &LExpr, out: &mut Vec<Idea>)
                 Refactoring::Replace { rtype: RType::Expr, pos: rspan(wx.span), subts: vec![("a".into(), rspan(x.span))], orig: "a".into() },
                 Refactoring::Replace { rtype: RType::Expr, pos: rspan(fun.span), subts: vec![], orig: fun_.clone() },
             ];
-            out.push(warn(ctx, &format!("Use {}", fun_), &wx, &x2, rs));
+            out.extend(warn(ctx, &format!("Use {}", fun_), &wx, &x2, rs));
         }
     }
 }

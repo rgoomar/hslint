@@ -62,23 +62,27 @@ fn unwrap_name(w: &IEWrappedName) -> &str {
 
 /// `possImport`: could the name come from this import?
 fn poss_import(i: &ImportDecl, n: &RdrName) -> IsImported {
+    poss_import_(i, n, false)
+}
+
+/// `as_unqualified`: treat the import as not qualified, as HLint does by
+/// rewriting the import before recursing.
+fn poss_import_(i: &ImportDecl, n: &RdrName, as_unqualified: bool) -> IsImported {
     if is_special(n) {
         return IsImported::NotImported;
     }
     match &n.qual {
         Some(m) => {
             let matches_mod = i.module.node == *m || i.as_.as_ref().map(|a| a.node == *m).unwrap_or(false);
-            let mut i2 = i.clone();
-            i2.qualified = ImportQualified::Not;
             let un = RdrName { qual: None, occ: n.occ.clone(), ns: n.ns, exact: false };
-            if matches_mod && poss_import(&i2, &un) != IsImported::NotImported {
+            if matches_mod && poss_import_(i, &un, true) != IsImported::NotImported {
                 IsImported::Imported
             } else {
                 IsImported::NotImported
             }
         }
         None => {
-            if i.qualified != ImportQualified::Not {
+            if !as_unqualified && i.qualified != ImportQualified::Not {
                 return IsImported::NotImported;
             }
             match &i.list {
@@ -86,10 +90,10 @@ fn poss_import(i: &ImportDecl, n: &RdrName) -> IsImported {
                 Some((kind, xs)) => {
                     let hide = *kind == ImportListKind::EverythingBut;
                     let tag: &str = &n.occ;
-                    let ms: Vec<Option<bool>> = xs
-                        .node
-                        .iter()
-                        .map(|x| match &x.node {
+                    let mut any_true = false;
+                    let mut any_none = false;
+                    for x in xs.node.iter() {
+                        let m = match &x.node {
                             IE::Var(y) => Some(tag == unwrap_name(&y.node)),
                             IE::ThingAbs(y) => Some(tag == unwrap_name(&y.node)),
                             IE::ThingAll(y) => {
@@ -103,13 +107,18 @@ fn poss_import(i: &ImportDecl, n: &RdrName) -> IsImported {
                                 Some(tag == unwrap_name(&y.node) || ys.iter().any(|z| tag == unwrap_name(&z.node)))
                             }
                             IE::Module(_) => Some(false),
-                        })
-                        .collect();
+                        };
+                        match m {
+                            Some(true) => any_true = true,
+                            None => any_none = true,
+                            _ => {}
+                        }
+                    }
                     if hide {
-                        if ms.contains(&Some(true)) { IsImported::NotImported } else { IsImported::PossiblyImported }
-                    } else if ms.contains(&Some(true)) {
+                        if any_true { IsImported::NotImported } else { IsImported::PossiblyImported }
+                    } else if any_true {
                         IsImported::Imported
-                    } else if ms.contains(&None) {
+                    } else if any_none {
                         IsImported::PossiblyImported
                     } else {
                         IsImported::NotImported

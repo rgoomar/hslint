@@ -40,31 +40,71 @@ fn strip(mut e: LExpr) -> LExpr {
 }
 
 /// The index of the constructor at the root of an expression.
-fn ctor_index(e: &Expr) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::mem::discriminant(e).hash(&mut h);
-    h.finish()
+pub fn ctor_index(e: &Expr) -> u8 {
+    match e {
+        Expr::Var(_) => 0,
+        Expr::UnboundVar(_) => 1,
+        Expr::OverLabel(..) => 2,
+        Expr::IPVar(_) => 3,
+        Expr::OverLit(_) => 4,
+        Expr::Lit(_) => 5,
+        Expr::Lam(..) => 6,
+        Expr::App(..) => 7,
+        Expr::AppType(..) => 8,
+        Expr::OpApp(..) => 9,
+        Expr::NegApp(_) => 10,
+        Expr::Par(_) => 11,
+        Expr::SectionL(..) => 12,
+        Expr::SectionR(..) => 13,
+        Expr::ExplicitTuple(..) => 14,
+        Expr::ExplicitSum(..) => 15,
+        Expr::Case(..) => 16,
+        Expr::If(..) => 17,
+        Expr::MultiIf(_) => 18,
+        Expr::Let(..) => 19,
+        Expr::Do(..) => 20,
+        Expr::ExplicitList(_) => 21,
+        Expr::RecordCon(..) => 22,
+        Expr::RecordUpd(..) => 23,
+        Expr::GetField(..) => 24,
+        Expr::Projection(_) => 25,
+        Expr::ExprWithTySig(..) => 26,
+        Expr::ArithSeq(_) => 27,
+        Expr::TypedBracket(_) => 28,
+        Expr::UntypedBracket(_) => 29,
+        Expr::TypedSplice(_) => 30,
+        Expr::UntypedSplice(_) => 31,
+        Expr::Proc(..) => 32,
+        Expr::Static(_) => 33,
+        Expr::PragE(..) => 34,
+        Expr::EmbTy(_) => 35,
+        Expr::ForAll(..) => 36,
+        Expr::Qual(..) => 37,
+        Expr::FunArr(..) => 38,
+        Expr::PAs(..) => 39,
+        Expr::PLazy(_) => 40,
+        Expr::PBang(_) => 41,
+        Expr::PView(..) => 42,
+        Expr::POr(_) => 43,
+        Expr::PTypeAbs(_) => 44,
+    }
 }
 
-fn app_index() -> u64 {
-    ctor_index(&Expr::App(bx(str_to_var("_")), bx(str_to_var("_"))))
-}
+const NUM_TAGS: usize = 45;
+const APP_TAG: u8 = 7;
+const OP_TAG: u8 = 9;
 
-fn op_index() -> u64 {
-    ctor_index(&Expr::OpApp(bx(str_to_var("_")), bx(str_to_var("_")), bx(str_to_var("_"))))
-}
+pub static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub struct Matcher {
     rules: Vec<HintRule>,
     name_ids: HashMap<Str, u32>,
     /// For each name id, the rules anchored on it with their required names.
     by_anchor: HashMap<u32, Vec<(usize, Vec<u32>)>>,
-    root_of: Vec<Option<u64>>,
-    /// Rules that require no names, and their roots.
-    unanchored: Vec<usize>,
-    app_idx: u64,
-    op_idx: u64,
+    root_of: Vec<Option<u8>>,
+    /// For each root constructor, the rules that require no names and may
+    /// match it.
+    unanchored_by_root: Vec<Vec<usize>>,
 }
 
 /// `requiredNames`
@@ -78,7 +118,7 @@ fn required_names(lhs: &LExpr) -> Vec<Str> {
         .collect()
 }
 
-fn root_constructor(lhs: &LExpr) -> Option<u64> {
+fn root_constructor(lhs: &LExpr) -> Option<u8> {
     match &lhs.node {
         Expr::Var(n) if is_unify_var(&n.node.occ) => None,
         e => Some(ctor_index(e)),
@@ -118,19 +158,24 @@ impl Matcher {
                 by_anchor.entry(anchor).or_default().push((i, ns.clone()));
             }
         }
-        let root_of = rules.iter().map(|r| root_constructor(&r.lhs)).collect();
-        Matcher { rules, name_ids, by_anchor, root_of, unanchored, app_idx: app_index(), op_idx: op_index() }
+        let root_of: Vec<Option<u8>> = rules.iter().map(|r| root_constructor(&r.lhs)).collect();
+        let fits = |i: usize, t: u8| match root_of[i] {
+            None => true,
+            Some(r) => r == t || (r == APP_TAG && t == OP_TAG),
+        };
+        let unanchored_by_root = (0..NUM_TAGS as u8).map(|t| unanchored.iter().copied().filter(|i| fits(*i, t)).collect()).collect();
+        Matcher { rules, name_ids, by_anchor, root_of, unanchored_by_root }
     }
 
-    fn fits(&self, i: usize, subject_root: u64) -> bool {
+    fn fits(&self, i: usize, subject_root: u8) -> bool {
         match self.root_of[i] {
             None => true,
-            Some(t) => t == subject_root || (t == self.app_idx && subject_root == self.op_idx),
+            Some(t) => t == subject_root || (t == APP_TAG && subject_root == OP_TAG),
         }
     }
 
-    fn candidates(&self, present: &[u32], root: u64) -> Vec<usize> {
-        let mut hits: Vec<usize> = Vec::new();
+    fn candidates(&self, present: &[u32], root: u8, hits: &mut Vec<usize>) {
+        hits.clear();
         for n in present {
             if let Some(rs) = self.by_anchor.get(n) {
                 for (i, ns) in rs {
@@ -140,9 +185,13 @@ impl Matcher {
                 }
             }
         }
-        hits.extend(self.unanchored.iter().copied().filter(|i| self.fits(*i, root)));
-        hits.sort();
-        hits
+        let un = &self.unanchored_by_root[root as usize];
+        if hits.is_empty() {
+            hits.extend_from_slice(un);
+            return;
+        }
+        hits.extend_from_slice(un);
+        hits.sort_unstable();
     }
 
     /// `findIdeas`
@@ -151,13 +200,30 @@ impl Matcher {
             return vec![];
         }
         let mut out = Vec::new();
+        // whether each rule's ideas are reported in this declaration
+        let mut wanted: Vec<Option<bool>> = vec![None; self.rules.len()];
         for (name, root) in find_decls(decl) {
             let mut subjects: Vec<(Option<(usize, &LExpr)>, &LExpr, Vec<u32>)> = Vec::new();
+            let t0 = std::time::Instant::now();
             self.subjects(None, root, &mut subjects);
+            if super::hint_timing() {
+                STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut cands: Vec<usize> = Vec::new();
             for (parent, x, names) in &subjects {
                 let root_idx = ctor_index(&x.node);
-                for i in self.candidates(names, root_idx) {
+                self.candidates(names, root_idx, &mut cands);
+                if super::hint_timing() {
+                    STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    STATS[1].fetch_add(cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    STATS[2].fetch_add(names.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                for &i in cands.iter() {
                     let m = &self.rules[i];
+                    let w = *wanted[i].get_or_insert_with(|| ctx.wanted(m.severity, &m.name));
+                    if !w {
+                        continue;
+                    }
                     if let Some((y, tpl, notes, subst)) = match_idea(ctx.scope, &name, m, *parent, x) {
                         let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: subst, orig: show_expr(&tpl) };
                         let mut idea = ctx.raw_idea(m.severity, &m.name, x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);

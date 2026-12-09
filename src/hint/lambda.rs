@@ -160,6 +160,9 @@ fn lambda_bind(ctx: &Ctx, b: &Bind, span: Span, rtype: RType, out: &mut Vec<Idea
             reform(b, &m.ctxt, p2, b2)
         };
         let refacts = if matches!(new_body.node, Expr::Case(..)) { vec![] } else { vec![Refactoring::Replace { rtype, pos: rspan(span), subts: sub, orig: tpl }] };
+        if !ctx.wanted(Severity::Warning, "Redundant lambda") {
+            return;
+        }
         out.push(ctx.raw_idea(Severity::Warning, "Redundant lambda", span, show_bind(b), Some(show_bind(&gen_(pats.clone()))), vec![], refacts));
         return;
     }
@@ -385,8 +388,11 @@ fn is_dollar_app(e: &LExpr) -> bool {
     matches!(&e.node, Expr::OpApp(_, op, _) if is_dol(op))
 }
 
-fn idea(ctx: &Ctx, sev: Severity, hint: &str, from: &LExpr, to: &LExpr, r: Vec<Refactoring>) -> Idea {
-    ctx.raw_idea(sev, hint, from.span, show_expr(from), Some(show_expr(to)), vec![], r)
+fn idea(ctx: &Ctx, sev: Severity, hint: &str, from: &LExpr, to: &LExpr, r: Vec<Refactoring>) -> Option<Idea> {
+    if !ctx.wanted(sev, hint) {
+        return None;
+    }
+    Some(ctx.raw_idea(sev, hint, from.span, show_expr(from), Some(show_expr(to)), vec![], r))
 }
 
 /// `lambdaExp`
@@ -403,7 +409,7 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
                         subts: vec![("x".to_string(), rspan(y.span))],
                         orig: format!("(x {})", show(&crate::pretty::ppr::ppr_rdr(&f.node))),
                     };
-                    out.push(idea(ctx, Severity::Suggestion, "Use section", o, &to, vec![r]));
+                    out.extend(idea(ctx, Severity::Suggestion, "Use section", o, &to, vec![r]));
                     return;
                 }
             }
@@ -424,7 +430,7 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
                             subts: vec![(var.to_string(), rspan(y.span))],
                             orig: format!("({} {})", op, var),
                         };
-                        out.push(idea(ctx, Severity::Suggestion, "Use section", o, &to, vec![r]));
+                        out.extend(idea(ctx, Severity::Suggestion, "Use section", o, &to, vec![r]));
                         return;
                     }
                 }
@@ -456,7 +462,7 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
                 _ => o,
             };
             let sev = if is_var(&res) { Severity::Warning } else { Severity::Suggestion };
-            out.push(idea(ctx, sev, name, from, &res, refact(rspan(from.span))));
+            out.extend(idea(ctx, sev, name, from, &res, refact(rspan(from.span))));
             return;
         }
     }
@@ -470,7 +476,7 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
             let template = show_expr(&lambda(opats, var_body()));
             let to = lambda(pats, body);
             let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(o.span), subts, orig: template };
-            out.push(idea(ctx, Severity::Suggestion, "Collapse lambdas", o, &to, vec![r]));
+            out.extend(idea(ctx, Severity::Suggestion, "Collapse lambdas", o, &to, vec![r]));
             return;
         }
     }
@@ -493,9 +499,10 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
                         let new_args: Vec<Located<TupArg>> =
                             args.iter().map(|a| if is_x(a) { Located::new(a.span, TupArg::Missing) } else { a.clone() }).collect();
                         let to = noloc(Expr::ExplicitTuple(new_args, *boxity));
-                        let mut i = idea(ctx, Severity::Suggestion, "Use tuple-section", o, &to, vec![]);
-                        i.notes = vec![Note::RequiresExtension("TupleSections".to_string())];
-                        out.push(i);
+                        if let Some(mut i) = idea(ctx, Severity::Suggestion, "Use tuple-section", o, &to, vec![]) {
+                            i.notes = vec![Note::RequiresExtension("TupleSections".to_string())];
+                            out.push(i);
+                        }
                     }
                 }
             }
@@ -538,12 +545,13 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
                     let m = Match { ctxt: MatchContext::LamAlt(LamVariant::Single), pats: noloc(new_pats), grhss: oldmatch.grhss.clone() };
                     let mg2 = MatchGroup { origin: mg.origin, alts: noloc(vec![noloc(m)]), ann: mg.ann };
                     let to = noloc(Expr::Lam(LamVariant::Single, mg2));
-                    out.push(idea(ctx, Severity::Suggestion, "Use lambda", o, &to, r));
+                    out.extend(idea(ctx, Severity::Suggestion, "Use lambda", o, &to, r));
                 } else {
                     let to = noloc(Expr::Lam(LamVariant::Case, mg.clone()));
-                    let mut i = idea(ctx, Severity::Suggestion, "Use lambda-case", o, &to, vec![]);
-                    i.notes = vec![Note::RequiresExtension("LambdaCase".to_string())];
-                    out.push(i);
+                    if let Some(mut i) = idea(ctx, Severity::Suggestion, "Use lambda-case", o, &to, vec![]) {
+                        i.notes = vec![Note::RequiresExtension("LambdaCase".to_string())];
+                        out.push(i);
+                    }
                 }
             }
             _ => {}

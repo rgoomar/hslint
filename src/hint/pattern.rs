@@ -47,8 +47,11 @@ impl<'a> Pattern<'a> {
             Kind::Match(_) => self.span,
         }
     }
-    fn gen_(&self, ctx: &Ctx, msg: &str, pats: Vec<LPat>, grhss: GRHSs, rs: Vec<Refactoring>) -> Idea {
-        ctx.raw_idea(Severity::Suggestion, msg, self.idea_span(), self.original(), Some(self.render(pats, grhss)), vec![], rs)
+    fn gen_(&self, ctx: &Ctx, msg: &str, pats: Vec<LPat>, grhss: GRHSs, rs: Vec<Refactoring>) -> Option<Idea> {
+        if !ctx.wanted(Severity::Suggestion, msg) {
+            return None;
+        }
+        Some(ctx.raw_idea(Severity::Suggestion, msg, self.idea_span(), self.original(), Some(self.render(pats, grhss)), vec![], rs))
     }
 }
 
@@ -144,7 +147,7 @@ fn hints(ctx: &Ctx, p: &Pattern, out: &mut Vec<Idea>) {
             }
             let r = Refactoring::Replace { rtype: p.rtype, pos: rspan(p.span), subts, orig: template };
             let new = GRHSs { grhss: guards, binds: g.binds.clone(), ann: ListAnn::default() };
-            out.push(p.gen_(ctx, "Use guards", p.pats.clone(), new, vec![r]));
+            out.extend(p.gen_(ctx, "Use guards", p.pats.clone(), new, vec![r]));
             return;
         }
     }
@@ -159,7 +162,7 @@ fn hints(ctx: &Ctx, p: &Pattern, out: &mut Vec<Idea>) {
                 ann: g.ann,
             };
             let r = Refactoring::Delete { rtype: RType::Stmt, pos: rspan(test.span) };
-            out.push(p.gen_(ctx, "Redundant guard", p.pats.clone(), new, vec![r]));
+            out.extend(p.gen_(ctx, "Redundant guard", p.pats.clone(), new, vec![r]));
             return;
         }
     }
@@ -190,14 +193,17 @@ fn hints(ctx: &Ctx, p: &Pattern, out: &mut Vec<Idea>) {
                 gs.push(noloc(GRHS { guards: vec![noloc(Stmt::Body(str_to_var("otherwise")))], body: last.node.body.clone() }));
                 let new = GRHSs { grhss: gs, binds: g.binds.clone(), ann: g.ann };
                 let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(test.span), subts: vec![], orig: "otherwise".into() };
-                out.push(p.gen_(ctx, "Use otherwise", p.pats.clone(), new, vec![r]));
+                out.extend(p.gen_(ctx, "Use otherwise", p.pats.clone(), new, vec![r]));
             }
         }
     }
 }
 
-fn warn_p(ctx: &Ctx, hint: &str, o: &LPat, to: &LPat, rs: Vec<Refactoring>) -> Idea {
-    ctx.raw_idea(Severity::Warning, hint, o.span, show_pat(o), Some(show_pat(to)), vec![], rs)
+fn warn_p(ctx: &Ctx, hint: &str, o: &LPat, to: &LPat, rs: Vec<Refactoring>) -> Option<Idea> {
+    if !ctx.wanted(Severity::Warning, hint) {
+        return None;
+    }
+    Some(ctx.raw_idea(Severity::Warning, hint, o.span, show_pat(o), Some(show_pat(to)), vec![], rs))
 }
 
 /// `patHint lang strict`
@@ -209,15 +215,15 @@ fn pat_hint(ctx: &Ctx, lang: bool, strict: bool, o: &LPat, out: &mut Vec<Idea>) 
             out.push(ctx.raw_idea(Severity::Suggestion, "Use record patterns", o.span, show_pat(o), Some(show_pat(&new)), vec![], vec![r]));
         }
         Pat::Var(n) if n.node.occ == "otherwise" => {
-            out.push(warn_p(ctx, "Used otherwise as a pattern", o, &noloc(Pat::Wild), vec![]));
+            out.extend(warn_p(ctx, "Used otherwise as a pattern", o, &noloc(Pat::Wild), vec![]));
         }
         Pat::Bang(pat) if strict && redundant_bang(&pat.node) => {
             let r = Refactoring::Replace { rtype: RType::Pattern, pos: rspan(o.span), subts: vec![("x".into(), rspan(pat.span))], orig: "x".into() };
-            out.push(warn_p(ctx, "Redundant bang pattern", o, &noloc(pat.node.clone()), vec![r]));
+            out.extend(warn_p(ctx, "Redundant bang pattern", o, &noloc(pat.node.clone()), vec![r]));
         }
         Pat::Lazy(pat) if !lang && redundant_lazy(&pat.node) => {
             let r = Refactoring::Replace { rtype: RType::Pattern, pos: rspan(o.span), subts: vec![("x".into(), rspan(pat.span))], orig: "x".into() };
-            out.push(warn_p(ctx, "Redundant irrefutable pattern", o, &noloc(pat.node.clone()), vec![r]));
+            out.extend(warn_p(ctx, "Redundant irrefutable pattern", o, &noloc(pat.node.clone()), vec![r]));
         }
         Pat::As(v, inner) if matches!(inner.node, Pat::Wild) => {
             let r = Refactoring::Replace { rtype: RType::Pattern, pos: rspan(o.span), subts: vec![], orig: v.node.occ.to_string() };

@@ -159,6 +159,9 @@ fn type_string() -> LType {
 
 /// `stringType`: `[Char]` as `String`.
 fn string_type(ctx: &Ctx, d: &LDecl, out: &mut Vec<Idea>) {
+    if !ctx.wanted(Severity::Ignore, "Use String") {
+        return;
+    }
     let tys: Vec<&LType> = match &d.node {
         Decl::Inst(InstDecl::ClsInst(ci)) => {
             struct C<'a>(Vec<&'a LType>);
