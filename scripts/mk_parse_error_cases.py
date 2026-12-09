@@ -65,6 +65,12 @@ cases.append('{-# LANGUAGE DataKi\u00a0nds #-}\nmodule M where\n')
 add("{-# LANGUAGE CPP, TypeFamilies, CApiFFI, ImplicitParams #-}\n", ['x = (__GLASGOW_HASKELL__)', "d4 = '(#,,#)", "d4 = '(+,)", "d4 = '(M.+)",
   'class QA a where\n   type QRep a = QRep (Maybe\nx = 1', 'class C a where\n  type F a = r |', 'foreign import capi "wrapper"::\n  )',
   'foreign import capi "wrapper" f :: Int\nx = )', 'import M ( default:T )', 'f3 :: ((?lo=c :: CallStack) => () -> IO ()) -> IO f3', 'f :: [?x]'])
+add("{-# LANGUAGE CPP #-}\n", ['#line x', '#line  x  y', '#line', '#define F(a', '#define F(a b) a\ny = 1', '#if FOO(4\nx = 1\n#endif', '#if FOO(,)\nx = 1\n#endif',
+  '#if FOO()\nx = 1\n#endif', '#if FOO (4) || 1\nx = 1\n#endif', '#if 1 2\nx = 1\n#endif'])
+add("{-# LANGUAGE NoCPP #-}\n", ['#line x', '#line 5', '# 5 "f.hs"\nx = )', '#lines', '#foo', 'f = do\n#foo\n  1', 'f = do\n#! x\n  1'])
+add("", ['f = do\n    let spin :: Int -> I family nt -> ST s ()\n    return ()', 'data T = A\n  | {-# UNPACK #-} !Doub forall le', 'data T = {-# NOUNPACK #-} !Int Int',
+  'data T = {-# NOUNPACK #-} Int Int'])
+cases.append('{-# LANGUAGE Overload\n{-# L')
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

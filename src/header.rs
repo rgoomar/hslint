@@ -152,7 +152,8 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
     let mut p = j;
     let mut last_tok = start;
     let mut items = Vec::new();
-    let skip = |mut p: usize| -> usize {
+    // `None` where a comment does not end, which GHC's lexer fails on
+    let skip = |mut p: usize| -> Option<usize> {
         loop {
             while let Some(c) = src[p..].chars().next().filter(|c| crate::lexer::is_white(*c)) {
                 p += c.len_utf8();
@@ -171,15 +172,15 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 }
             }
             if b[p..].starts_with(b"{-") && !b[p..].starts_with(b"{-#") {
-                p = skip_nested(b, p);
+                p = nested_end(b, p)?;
                 continue;
             }
             // unknown and ignored pragmas are comments
             if b[p..].starts_with(b"{-#") && pragma_token(src, p).is_none() {
-                p = skip_nested(b, p);
+                p = nested_end(b, p)?;
                 continue;
             }
-            return p;
+            return Some(p);
         }
     };
     // where GHC puts the token at `p`: a pragma that reads its text starts
@@ -210,7 +211,10 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
         Some(q)
     };
     loop {
-        p = skip(p);
+        p = match skip(p) {
+            Some(p) => p,
+            None => return Err(last_tok),
+        };
         // a constructor name
         match ident_end(p) {
             Some(q) => {
@@ -230,7 +234,10 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 return Err(if lexable { token_at(p) } else { last_tok });
             }
         }
-        p = skip(p);
+        p = match skip(p) {
+            Some(p) => p,
+            None => return Err(last_tok),
+        };
         if b[p..].starts_with(b"#-}") {
             return Ok((items, p + 3));
         }
@@ -274,6 +281,27 @@ fn pragma_token(src: &str, p: usize) -> Option<(String, usize)> {
     }
 }
 
+/// The end of the nested comment at `i`, if it ends.
+fn nested_end(b: &[u8], i: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = i;
+    while i < b.len() {
+        if b[i..].starts_with(b"{-") {
+            depth += 1;
+            i += 2;
+        } else if b[i..].starts_with(b"-}") {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 fn skip_nested(b: &[u8], mut i: usize) -> usize {
     let mut depth = 0;
     while i < b.len() {
@@ -293,9 +321,6 @@ fn skip_nested(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-/// GHC's `toArgs`: split an OPTIONS string into arguments.
-/// GHC's `toArgs`: `None` for an unterminated string or a string not
-/// followed by a space.
 /// GHC's `toArgs`: the arguments of an `OPTIONS_GHC` pragma whose text
 /// starts at byte offset `base`, each with the offsets of its span.
 fn to_args(s: &str, base: usize) -> Option<Vec<(String, usize, usize)>> {

@@ -239,7 +239,7 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
                         end: Loc::new(e.line, e.col),
                         context: error_context(e.line, src),
                         msg: e.msg,
-                        fatal: false,
+                        fatal: e.fatal,
                     })
                 }
             },

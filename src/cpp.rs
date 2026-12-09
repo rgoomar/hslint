@@ -17,6 +17,8 @@ pub struct CppError {
     pub line: u32,
     pub col: u32,
     pub msg: String,
+    /// cpphs crashed, which ends HLint's whole run.
+    pub fatal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,11 +78,17 @@ enum ArgOrText {
 
 #[derive(Clone, Debug)]
 enum HashDefine {
-    LineDrop,
+    /// A `#line` directive that is not a line number, kept as its text.
+    LineDrop(String),
     Pragma,
     AntiDefined { name: String },
     SymbolReplacement { name: String, replacement: String, linebreaks: usize },
     MacroExpansion { name: String, arguments: Vec<String>, expansion: Vec<(ArgOrText, String)>, linebreaks: usize },
+    /// A `#define` or `#undef` without a name, on which cpphs crashes
+    /// with this message.
+    Crash(&'static str),
+    /// A macro whose arguments do not end, an `error` in cpphs.
+    Incomplete,
 }
 
 impl HashDefine {
@@ -151,13 +159,15 @@ fn parse_hash_define(ansi: bool, def: &[String]) -> Option<HashDefine> {
     let xs = &def[i..];
     let count: usize = def.iter().map(|w| w.matches('\n').count()).sum();
     match xs.first().map(|s| s.as_str()) {
-        Some("line") => Some(HashDefine::LineDrop),
+        Some("line") => Some(HashDefine::LineDrop(format!("#line{}", xs[1..].concat()))),
         Some("pragma") => Some(HashDefine::Pragma),
         Some("define") => {
             let rest = &xs[1..];
             let j = skip(rest);
             let rest = &rest[j..];
-            let sym = rest.first()?.clone();
+            let Some(sym) = rest.first().cloned() else {
+                return Some(HashDefine::Crash("Language/Preprocessor/Cpphs/HashDefine.hs:(89,5)-(94,80): Non-exhaustive patterns in function define"));
+            };
             let after = &rest[1..];
             if after.first().map(|s| s.as_str()) == Some("(") {
                 // macroHead
@@ -181,7 +191,7 @@ fn parse_hash_define(ansi: bool, def: &[String]) -> Option<HashDefine> {
                             k += 1;
                             k += skip(&after[k..]);
                         }
-                        None => return None,
+                        None => return Some(HashDefine::Incomplete),
                     }
                 }
             } else {
@@ -197,7 +207,9 @@ fn parse_hash_define(ansi: bool, def: &[String]) -> Option<HashDefine> {
         Some("undef") => {
             let rest = &xs[1..];
             let j = skip(rest);
-            let sym = rest.get(j)?.clone();
+            let Some(sym) = rest.get(j).cloned() else {
+                return Some(HashDefine::Crash("Language/Preprocessor/Cpphs/HashDefine.hs:88:5-61: Non-exhaustive patterns in function undef"));
+            };
             Some(HashDefine::AntiDefined { name: sym })
         }
         _ => None,
@@ -644,6 +656,9 @@ impl<'a> Pass1<'a> {
                             "define" => {
                                 let def = format!("{} {}", sym, if rest.is_empty() { "1".to_string() } else { rest.join(" ") });
                                 let (n, hd) = define_macro(self.opts.ansi, &def);
+                                if let HashDefine::Incomplete = hd {
+                                    return Err(CppError { line: 1, col: 1, msg: "incomplete macro definition:".to_string(), fatal: false });
+                                }
                                 syms.insert(n, hd);
                                 skipn(&mut self.out, &mut p, true);
                             }
@@ -655,7 +670,7 @@ impl<'a> Pass1<'a> {
                                 let b = match cmd {
                                     "ifndef" => !syms.contains_key(sym),
                                     "ifdef" => syms.contains_key(sym),
-                                    _ => gather_defined(&p, &syms, &line.join(" "))?,
+                                    _ => gather_defined(&p, &syms, &line.join(" "), &mut self.warnings)?,
                                 };
                                 let mut ps2 = ps.clone();
                                 ps2.insert(0, p.clone());
@@ -698,7 +713,11 @@ impl<'a> Pass1<'a> {
                                 skipn(&mut self.out, &mut p, false);
                             }
                             "error" => {
-                                return Err(CppError { line: p.line, col: 1, msg: l.trim().to_string() });
+                                return Err(CppError { line: p.line, col: 1, msg: l.trim().to_string(), fatal: false });
+                            }
+                            // `read ""` for a `#line` without a number
+                            "line" if sym.is_empty() => {
+                                return Err(CppError { line: 1, col: 1, msg: "Prelude.read: no parse".to_string(), fatal: false });
                             }
                             _ => {
                                 let is_line = (cmd == "line" && !sym.is_empty() && sym.chars().all(|c| c.is_ascii_digit()))
@@ -744,7 +763,7 @@ impl<'a> Pass1<'a> {
                                 KeepState::Drop(n + 1, b, ps3)
                             }
                             "elif" => {
-                                let v = gather_defined(&p, &syms, &ws[1..].join(" "))?;
+                                let v = gather_defined(&p, &syms, &ws[1..].join(" "), &mut self.warnings)?;
                                 if n == 1 && !b && v { KeepState::Keep(ps2) } else { KeepState::Drop(n, b, ps2) }
                             }
                             "else" => {
@@ -939,40 +958,53 @@ fn pre_expand(st: &SymTab, inp: &str, depth: usize) -> Result<String, String> {
             }
             continue;
         }
-        // function call?
-        if i < cs.len() && cs[i] == '(' {
-            // parse args up to the matching ')'
-            let mut j = i + 1;
+        // a call: `parenthesis (commit $ fragment `sepBy` skip (isWord ","))`;
+        // once the `(' is read, failing to read the rest fails the
+        // expansion
+        let ws_end = |mut k: usize| {
+            while k < cs.len() && cs[k].is_whitespace() {
+                k += 1;
+            }
+            k
+        };
+        // `fragment = many1 (satisfy (`notElem` ",)"))`
+        let fragment = |k: usize| {
+            let mut e = k;
+            while e < cs.len() && cs[e] != ',' && cs[e] != ')' {
+                e += 1;
+            }
+            (e > k).then(|| (cs[k..e].iter().collect::<String>(), e))
+        };
+        let open = ws_end(i);
+        if open < cs.len() && cs[open] == '(' {
+            let mut j = open + 1;
             let mut args = Vec::new();
-            let mut cur = String::new();
-            let mut ok = false;
-            while j < cs.len() {
-                if cs[j] == ')' {
-                    args.push(std::mem::take(&mut cur));
-                    j += 1;
-                    ok = true;
+            if let Some((f, e)) = fragment(j) {
+                args.push(f);
+                j = e;
+                loop {
+                    let k = ws_end(j);
+                    if k < cs.len() && cs[k] == ',' {
+                        if let Some((f, e)) = fragment(k + 1) {
+                            args.push(f);
+                            j = e;
+                            continue;
+                        }
+                    }
                     break;
                 }
-                if cs[j] == ',' {
-                    args.push(std::mem::take(&mut cur));
-                    j += 1;
-                    while j < cs.len() && cs[j].is_whitespace() {
-                        j += 1;
-                    }
-                    continue;
-                }
-                cur.push(cs[j]);
-                j += 1;
             }
-            if ok && args.iter().all(|a| !a.is_empty()) {
-                let mut args2 = Vec::new();
-                for a in args {
-                    args2.push(pre_expand(st, &a, depth + 1)?);
-                }
-                i = j;
-                out.push_str(&convert_sym(st, &sym, &args2, depth)?);
-                continue;
+            let close = ws_end(j);
+            if close >= cs.len() || cs[close] != ')' {
+                return Err("Missing closing bracket".to_string());
             }
+            let mut args2 = Vec::new();
+            for a in args {
+                args2.push(pre_expand(st, &a, depth + 1)?);
+            }
+            i = close + 1;
+            out.push_str(&convert_sym(st, &sym, &args2, depth)?);
+            continue;
         }
         out.push_str(&convert_sym(st, &sym, &[], depth)?);
     }
@@ -1181,19 +1213,26 @@ impl<'s> BoolParser<'s> {
     }
 }
 
-fn gather_defined(p: &Posn, st: &SymTab, inp: &str) -> Result<bool, CppError> {
+fn gather_defined(p: &Posn, st: &SymTab, inp: &str, warnings: &mut Vec<String>) -> Result<bool, CppError> {
     // HLint reads the position from the lines after the first, which give
     // none here, so it reports these at 1:1
     let s = pre_expand(st, inp, 0).map_err(|_| CppError {
         line: 1,
         col: 1,
         msg: format!("Cannot expand #if directive in file {}:", p.show()),
+        fatal: false,
     })?;
     let cs: Vec<char> = s.chars().collect();
     let mut bp = BoolParser { s: &cs, i: 0 };
     match bp.bool_exp() {
-        Some(b) => Ok(b),
-        None => Err(CppError { line: 1, col: 1, msg: format!("Cannot parse #if directive in file {}:", p.show()) }),
+        Some(b) => {
+            let rest: String = cs[bp.i..].iter().collect();
+            if rest.chars().any(|c| !c.is_whitespace()) && !rest.trim_start().starts_with("//") {
+                warnings.push(format!("Warning: trailing characters after #if directive in file {}: {}", p.show(), rest));
+            }
+            Ok(b)
+        }
+        None => Err(CppError { line: 1, col: 1, msg: format!("Cannot parse #if directive in file {}:", p.show()), fatal: false }),
     }
 }
 
@@ -1265,6 +1304,10 @@ fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Optio
 struct Pass2 {
     st: SymTab,
     file: String,
+    /// The message cpphs crashed with.
+    crash: Option<&'static str>,
+    /// A macro definition did not end.
+    incomplete: bool,
 }
 
 /// Expansion stops this deep, so that a recursive macro cannot loop.
@@ -1277,8 +1320,19 @@ impl Pass2 {
             match w {
                 WordStyle::Other(x) => out.push_str(&x),
                 WordStyle::Cmd(None) => out.push('\n'),
-                WordStyle::Cmd(Some(HashDefine::LineDrop)) => out.push('\n'),
+                WordStyle::Cmd(Some(HashDefine::LineDrop(x))) => {
+                    out.push('\n');
+                    out.push_str(&x);
+                }
                 WordStyle::Cmd(Some(HashDefine::Pragma)) => out.push('\n'),
+                WordStyle::Cmd(Some(HashDefine::Crash(msg))) => {
+                    self.crash.get_or_insert(msg);
+                    return;
+                }
+                WordStyle::Cmd(Some(HashDefine::Incomplete)) => {
+                    self.incomplete = true;
+                    return;
+                }
                 WordStyle::Cmd(Some(hd)) => {
                     let n = 1 + hd.linebreaks();
                     for _ in 0..n {
@@ -1390,9 +1444,15 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
         let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
         st.insert(n, hd);
     }
-    let mut p2 = Pass2 { st, file: clean_path(file) };
+    let mut p2 = Pass2 { st, file: clean_path(file), crash: None, incomplete: false };
     let mut out = String::with_capacity(text.len());
     p2.process(toks, 0, &mut out);
+    if let Some(msg) = p2.crash {
+        return Err(CppError { line: 1, col: 1, msg: format!("{}\n", msg), fatal: true });
+    }
+    if p2.incomplete {
+        return Err(CppError { line: 1, col: 1, msg: "incomplete macro definition:".to_string(), fatal: false });
+    }
     // safetail: drop the leading "\n"
     let out = if let Some(s) = out.strip_prefix('\n') { s.to_string() } else { out };
     // dropLine: drop the first line if it is a LINE pragma

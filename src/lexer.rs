@@ -911,7 +911,8 @@ impl<'a> Lexer<'a> {
                 if self.top_state() == LexState::Bol
                     || matches!(self.top_state(), LexState::Layout | LexState::LayoutDo | LexState::LayoutIf)
                 {
-                    if self.try_hash_line()? {
+                    let layout = self.top_state() != LexState::Bol;
+                    if self.try_hash_line(layout)? {
                         continue;
                     }
                 }
@@ -982,41 +983,76 @@ impl<'a> Lexer<'a> {
     }
 
     /// `# line` pragmas, `#!` and `#pragma` lines at the start of a line.
-    fn try_hash_line(&mut self) -> Result<bool, LexError> {
+    /// A `#` at the start of a line. In the `bol` state GHC skips `#!` and
+    /// `#pragma` lines, and reads `#line` or `#` and a digit as a line
+    /// pragma; in the layout states any `#` (or `#line`) starts one.
+    fn try_hash_line(&mut self, layout: bool) -> Result<bool, LexError> {
         let rest = &self.src[self.pos..];
         let line_end = rest.find('\n').map(|i| self.pos + i).unwrap_or(self.src.len());
         let line = &self.src[self.pos..line_end];
-        if line.starts_with("#!") || line.starts_with("#pragma") {
-            if line_end < self.src.len() {
-                self.bump_n(line_end + 1 - self.pos);
+        let skip_line = |lx: &mut Self| {
+            if line_end < lx.src.len() {
+                lx.bump_n(line_end + 1 - lx.pos);
             } else {
-                self.bump_n(line_end - self.pos);
+                lx.bump_n(line_end - lx.pos);
             }
-            return Ok(true);
+        };
+        if !layout && (line.starts_with("#!") || line.starts_with("#pragma")) {
+            // `.* \n`: only a whole line
+            if line_end < self.src.len() {
+                skip_line(self);
+                return Ok(true);
+            }
+            return Ok(false);
         }
-        // # 123 "file" or #line 123 "file"
-        let after = line[1..].strip_prefix("line").unwrap_or(&line[1..]);
-        let after_trim = after.trim_start_matches([' ', '\t']);
-        if after_trim.starts_with(|c: char| c.is_ascii_digit()) {
-            let digits: String = after_trim.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let rest2 = after_trim[digits.len()..].trim_start_matches([' ', '\t']);
-            if rest2.starts_with('"') {
-                if let Some(endq) = rest2[1..].rfind('"') {
-                    let fname = &rest2[1..1 + endq];
-                    let n: u32 = digits.parse().unwrap_or(1);
-                    let fname = decode_line_file(fname);
-                    // consume the whole line including newline
-                    if line_end < self.src.len() {
-                        self.bump_n(line_end + 1 - self.pos);
-                    } else {
-                        self.bump_n(line_end - self.pos);
-                    }
-                    self.set_line_and_file(n, &fname);
-                    return Ok(true);
+        let prefix = if line.starts_with("#line") { 5 } else { 1 };
+        if !layout && prefix == 1 && !line[1..].starts_with(|c: char| c.is_ascii_digit()) {
+            return Ok(false);
+        }
+        // `line_prag1`: `@decimal $white_no_nl+ \" [$graphic \ ]* \"`
+        self.bump_n(prefix);
+        while let Some(c) = self.char_at(self.pos).filter(|c| *c == '\t' || is_white_no_nl(*c)) {
+            self.bump_n(c.len_utf8());
+        }
+        let ds = self.pos;
+        let mut r = ds;
+        while self.byte_at(r).is_ascii_digit() {
+            r += 1;
+        }
+        let digits_end = r;
+        while let Some(c) = self.char_at(r).filter(|c| is_white_no_nl(*c)) {
+            r += c.len_utf8();
+        }
+        let mut quoted = None;
+        if r > digits_end && digits_end > ds && self.byte_at(r) == b'"' {
+            let fs = r + 1;
+            let mut q = fs;
+            let mut last = None;
+            while let Some(c) = self.char_at(q) {
+                if c == '"' {
+                    last = Some(q);
+                } else if !(is_graphic(c) || c == ' ') {
+                    break;
                 }
+                q += c.len_utf8();
             }
+            quoted = last.map(|e| (fs, e));
         }
-        Ok(false)
+        let Some((fs, fe)) = quoted else {
+            // `failLinePrag1`
+            let here = self.loc();
+            return match self.char_at(self.pos) {
+                None => self.err_code(here, here, 21231, "lexical error in pragma at end of input"),
+                Some('\0') => self.err_code(here, here, 21231, "lexical error in pragma (UTF-8 decoding error)"),
+                Some(c) => self.err_code(here, here, 21231, format!("lexical error in pragma at character {}", hs_show_char(c))),
+            };
+        };
+        let n: u32 = self.src[ds..digits_end].parse().unwrap_or(1);
+        let fname = decode_line_file(&self.src[fs..fe]);
+        // `line_prag1a`: the rest of the line is ignored
+        skip_line(self);
+        self.set_line_and_file(n, &fname);
+        Ok(true)
     }
 
     fn set_line_and_file(&mut self, line: u32, fname: &str) {

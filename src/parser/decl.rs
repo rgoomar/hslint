@@ -1362,7 +1362,7 @@ impl<'a> Parser<'a> {
         let span = t.span;
         let invalid = |t: &LType| {
             let d = hang(text("Cannot parse data constructor in a data/newtype declaration:"), 2, ppr_ltype(t));
-            ParseError::new(t.span, 46574, show(&d))
+            ParseError::new(t.span, 46574, crate::pretty::ppr::show_msg(d))
         };
         // `mkHsAppKindTyPV`: the leftmost kind application
         {
@@ -1389,7 +1389,7 @@ impl<'a> Parser<'a> {
             }
         }
         if let Type::Bang(b, inner) = &t.node {
-            if let (Some((src, true)), None, false) = (&b.unpack, b.strict, matches!(inner.node, Type::Op(..))) {
+            if let (Some((src, _)), None, false) = (&b.unpack, b.strict, matches!(inner.node, Type::Op(..))) {
                 // `mkUnpackednessPV`: a non-fatal error at the pragma
                 let end = crate::span::Loc::new(span.sl, span.sc + src.chars().count() as u32 + 4);
                 self.lex.nonfatal.push(crate::lexer::LexError {
@@ -1430,6 +1430,12 @@ impl<'a> Parser<'a> {
                     let mut n = op;
                     n.node.ns = NameSpace::Data;
                     return Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: l2 }, ScaledType { mult: Arrow::Unrestricted, ty: *r })));
+                }
+                // `unpackedness infixtype`: the strict type is built, and
+                // fails, before the pragma is added
+                if let (Some(_), Some(strict)) = (&b.unpack, b.strict) {
+                    let sspan = Span { sc: inner.span.sc.saturating_sub(1), ..inner.span };
+                    return Err(invalid(&Located::new(sspan, Type::Bang(SrcBang { unpack: None, strict: Some(strict) }, inner))));
                 }
                 Err(invalid(&Located::new(span, Type::Bang(b, inner))))
             }

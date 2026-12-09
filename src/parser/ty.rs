@@ -131,7 +131,7 @@ impl<'a> Parser<'a> {
     /// Can the current token start an `atype`?
     pub fn starts_atype(&self) -> bool {
         let t = self.t();
-        Self::is_varid_tok(t)
+        Self::tyvarid_text(t).is_some()
             || matches!(
                 t,
                 Tok::ConId(_)
