@@ -222,8 +222,8 @@ pub fn ppr_lit(l: &Lit) -> Doc {
             if src.is_empty() { t(&v.to_string()) } else { t(src) }
         }
         Lit::Rat(f) => t(&f.src),
-        Lit::FloatPrim(f) => t(&f.src),
-        Lit::DoublePrim(f) => t(&f.src),
+        Lit::FloatPrim(f) => t(&format!("{}#", f.src)),
+        Lit::DoublePrim(f) => t(&format!("{}##", f.src)),
     }
 }
 
@@ -406,12 +406,18 @@ pub fn ppr_expr(e: &Expr) -> Doc {
             sep(vec![c, ppr_lexpr(body)])
         }
         Expr::ForAll(tele, body) => sep(vec![ppr_forall_tele(tele), ppr_lexpr(body)]),
-        Expr::FunArr(a, b) => sep(vec![ppr_lexpr(a), sp(arrow(), ppr_lexpr(b))]),
+        Expr::FunArr(m, a, b) => {
+            let arr = match m {
+                None => t("%1 ->"),
+                Some(m) => sp(beside(t("%"), ppr_lexpr(m)), arrow()),
+            };
+            sep(vec![ppr_lexpr(a), sp(arr, ppr_lexpr(b))])
+        }
         // Pattern syntax, printed as the pattern would be
         Expr::PAs(n, x) => hcat(vec![ppr_prefix_occ(&n.node), char('@'), ppr_lexpr(x)]),
         Expr::PLazy(x) => bs(char('~'), ppr_lexpr(x)),
         Expr::PBang(x) => bs(char('!'), ppr_lexpr(x)),
-        Expr::PView(a, b) => hcat(vec![ppr_lexpr(a), t(" -> "), ppr_lexpr(b)]),
+        Expr::PView(a, b) => sep(vec![ppr_lexpr(a), sp(arrow(), ppr_lexpr(b))]),
         Expr::POr(xs) => fsep(punctuate(char(';'), xs.iter().map(ppr_lexpr).collect())),
         Expr::PArrApp(f, a, ho, ltr) => {
             let (l, r) = if *ltr { (f, a) } else { (a, f) };
@@ -785,7 +791,14 @@ pub fn ppr_binds_for_user(binds: &[LBind], sigs: &[LSig]) -> Vec<Doc> {
 pub fn ppr_bind(b: &Bind) -> Doc {
     match b {
         Bind::Fun { matches, .. } => ppr_matches(matches),
-        Bind::Pat { lhs, rhs } => sp(empty(), sep(vec![ppr_lpat(lhs), nest(2, ppr_grhss(Ctx::PatBindRhs, rhs))])),
+        Bind::Pat { lhs, mult, rhs } => {
+            let m = match mult {
+                MultAnn::None => empty(),
+                MultAnn::One => t("%1"),
+                MultAnn::Ty(ty) => beside(t("%"), ppr_ltype(ty)),
+            };
+            sp(m, sep(vec![ppr_lpat(lhs), nest(2, ppr_grhss(Ctx::PatBindRhs, rhs))]))
+        }
         Bind::PatSyn(ps) => ppr_patsyn(ps),
     }
 }

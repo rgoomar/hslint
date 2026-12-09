@@ -264,6 +264,45 @@ pub struct LexerSnapshot {
     last_tok_span: Span,
     ncomments: usize,
     in_rule_prag: bool,
+    alr: Option<Box<Alr>>,
+}
+
+/// The state of the alternative layout rule (`AlternativeLayoutRule`).
+#[derive(Clone)]
+struct Alr {
+    pending: Vec<Token>,
+    next: Option<Token>,
+    last_span: Span,
+    ctx: Vec<AlrCtx>,
+    expecting: Option<AlrLayout>,
+    just_closed_let: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlrLayout {
+    Let,
+    Where,
+    Of,
+    Do,
+}
+
+#[derive(Clone, Copy)]
+enum AlrCtx {
+    /// Contains commas, is a `let`.
+    NoLayout(bool, bool),
+    Layout(AlrLayout, u32),
+}
+
+fn is_alr_open(t: &Tok) -> bool {
+    matches!(t, Tok::Case | Tok::If | Tok::Then | Tok::OParen | Tok::OBrack | Tok::OCurly | Tok::OUbxParen)
+}
+
+fn is_alr_close(t: &Tok) -> bool {
+    matches!(t, Tok::Of | Tok::Then | Tok::Else | Tok::CParen | Tok::CBrack | Tok::CCurly | Tok::CUbxParen)
+}
+
+fn alr_contains_commas(t: &Tok) -> bool {
+    matches!(t, Tok::OParen | Tok::OBrack | Tok::OCurly | Tok::OUbxParen)
 }
 
 pub struct Lexer<'a> {
@@ -281,6 +320,7 @@ pub struct Lexer<'a> {
     pub last_tok_span: Span,
     pub comments: Vec<Comment>,
     in_rule_prag: bool,
+    alr: Option<Box<Alr>>,
 }
 
 #[inline]
@@ -501,6 +541,19 @@ impl<'a> Lexer<'a> {
             last_tok_span: Span::default(),
             comments: Vec::new(),
             in_rule_prag: false,
+            alr: if exts.has(Ext::AlternativeLayoutRule) {
+                let l = Loc::new(1, 1);
+                Some(Box::new(Alr {
+                    pending: Vec::new(),
+                    next: None,
+                    last_span: Span::point(0, l),
+                    ctx: Vec::new(),
+                    expecting: None,
+                    just_closed_let: false,
+                }))
+            } else {
+                None
+            },
         }
     }
 
@@ -516,6 +569,7 @@ impl<'a> Lexer<'a> {
             last_tok_span: self.last_tok_span,
             ncomments: self.comments.len(),
             in_rule_prag: self.in_rule_prag,
+            alr: self.alr.clone(),
         }
     }
 
@@ -530,6 +584,7 @@ impl<'a> Lexer<'a> {
         self.last_tok_span = s.last_tok_span;
         self.comments.truncate(s.ncomments);
         self.in_rule_prag = s.in_rule_prag;
+        self.alr = s.alr;
     }
 
     #[inline]
@@ -887,6 +942,176 @@ impl<'a> Lexer<'a> {
 
     /// Produce the next token for the parser.
     pub fn next_token(&mut self) -> Result<Token, LexError> {
+        if self.alr.is_some() {
+            return self.lex_token_alr();
+        }
+        self.lex_token()
+    }
+
+    /// `lexTokenAlr`
+    fn lex_token_alr(&mut self) -> Result<Token, LexError> {
+        let pending = {
+            let a = self.alr.as_mut().unwrap();
+            if a.pending.is_empty() {
+                None
+            } else {
+                Some(a.pending.remove(0))
+            }
+        };
+        let t = match pending {
+            Some(t) => t,
+            None => {
+                let next = self.alr.as_mut().unwrap().next.take();
+                let t = match next {
+                    Some(t) => t,
+                    None => self.lex_token()?,
+                };
+                self.alr_token(t)
+            }
+        };
+        let a = self.alr.as_mut().unwrap();
+        a.last_span = t.span;
+        let exp = match t.tok {
+            Tok::Where => Some(AlrLayout::Where),
+            Tok::Let => Some(AlrLayout::Let),
+            Tok::Of | Tok::Lcase | Tok::Lcases => Some(AlrLayout::Of),
+            Tok::Do(_) | Tok::Mdo(_) | Tok::Rec => Some(AlrLayout::Do),
+            _ => None,
+        };
+        if exp.is_some() {
+            a.expecting = exp;
+        }
+        Ok(t)
+    }
+
+    /// `alternativeLayoutRuleToken`
+    fn alr_token(&mut self, t: Token) -> Token {
+        let transitional = self.exts.has(Ext::AlternativeLayoutRuleTransitional);
+        let a = self.alr.as_mut().unwrap();
+        let just_closed_let = a.just_closed_let;
+        a.just_closed_let = false;
+        let last = a.last_span;
+        let this_col = t.span.sc;
+        let new_line = t.span.sl > last.el;
+        let tstart = t.start;
+        let virt_at = move |tok: Tok, s: Span| Token { tok, span: s, start: tstart, end: tstart };
+        let this_point = Span::point(t.span.file, Loc::new(t.span.sl, t.span.sc));
+        if let (Tok::OCurly, Some(layout)) = (&t.tok, a.expecting) {
+            a.expecting = None;
+            a.ctx.push(AlrCtx::NoLayout(true, layout == AlrLayout::Let));
+            return t;
+        }
+        if let Some(exp) = a.expecting {
+            a.expecting = None;
+            match a.ctx.last() {
+                Some(AlrCtx::Layout(_, col)) if !(this_col > *col || (this_col == *col && exp == AlrLayout::Do)) => {
+                    a.pending = vec![virt_at(Tok::VCCurly, last)];
+                    a.next = Some(t);
+                    return virt_at(Tok::VOCurly, last);
+                }
+                _ => {
+                    a.ctx.push(AlrCtx::Layout(exp, this_col));
+                    let s = t.span;
+                    a.next = Some(t);
+                    return virt_at(Tok::VOCurly, s);
+                }
+            }
+        }
+        let top = a.ctx.last().copied();
+        match (&t.tok, top) {
+            (Tok::Eof, Some(AlrCtx::Layout(..))) => {
+                a.ctx.pop();
+                let s = t.span;
+                a.next = Some(t);
+                return virt_at(Tok::VCCurly, s);
+            }
+            (Tok::Eof, _) => return t,
+            (Tok::In, _) if just_closed_let => return t,
+            (Tok::In, Some(AlrCtx::Layout(AlrLayout::Let, _))) if new_line => {
+                a.ctx.pop();
+                let s = t.span;
+                a.pending = vec![t];
+                return virt_at(Tok::VCCurly, s);
+            }
+            (Tok::Where | Tok::Vbar, Some(AlrCtx::Layout(_, col))) if new_line && this_col == col && transitional => {
+                a.ctx.pop();
+                a.next = Some(t);
+                return virt_at(Tok::VCCurly, last);
+            }
+            (_, Some(AlrCtx::Layout(_, col))) if new_line && this_col == col => {
+                a.next = Some(t);
+                return virt_at(Tok::Semi, this_point);
+            }
+            (_, Some(AlrCtx::Layout(_, col))) if new_line && this_col < col => {
+                a.ctx.pop();
+                a.next = Some(t);
+                return virt_at(Tok::VCCurly, last);
+            }
+            _ => {}
+        }
+        if is_alr_close(&t.tok) {
+            match top {
+                Some(AlrCtx::Layout(..)) => {
+                    a.ctx.pop();
+                    let s = t.span;
+                    a.next = Some(t);
+                    return virt_at(Tok::VCCurly, s);
+                }
+                Some(AlrCtx::NoLayout(_, is_let)) => {
+                    a.ctx.pop();
+                    if is_alr_open(&t.tok) {
+                        a.ctx.push(AlrCtx::NoLayout(alr_contains_commas(&t.tok), false));
+                    }
+                    if is_let {
+                        a.just_closed_let = true;
+                    }
+                    return t;
+                }
+                None => {
+                    if is_alr_open(&t.tok) {
+                        a.ctx.push(AlrCtx::NoLayout(alr_contains_commas(&t.tok), false));
+                    }
+                    return t;
+                }
+            }
+        }
+        if is_alr_open(&t.tok) {
+            a.ctx.push(AlrCtx::NoLayout(alr_contains_commas(&t.tok), false));
+            return t;
+        }
+        match (&t.tok, top) {
+            (Tok::In, Some(AlrCtx::Layout(AlrLayout::Let, _))) => {
+                a.ctx.pop();
+                let s = t.span;
+                a.pending = vec![t];
+                virt_at(Tok::VCCurly, s)
+            }
+            (Tok::In, Some(AlrCtx::Layout(..))) => {
+                a.ctx.pop();
+                let s = t.span;
+                a.next = Some(t);
+                virt_at(Tok::VCCurly, s)
+            }
+            (Tok::Comma, Some(AlrCtx::Layout(..))) if {
+                let n = a.ctx.len();
+                a.ctx[..n - 1].iter().rev().find_map(|c| if let AlrCtx::NoLayout(b, _) = c { Some(*b) } else { None }).unwrap_or(false)
+            } => {
+                a.ctx.pop();
+                let s = t.span;
+                a.next = Some(t);
+                virt_at(Tok::VCCurly, s)
+            }
+            (Tok::Where, Some(AlrCtx::Layout(AlrLayout::Do, _))) => {
+                a.ctx.pop();
+                let s = t.span;
+                a.pending = vec![t];
+                virt_at(Tok::VCCurly, s)
+            }
+            _ => t,
+        }
+    }
+
+    fn lex_token(&mut self) -> Result<Token, LexError> {
         loop {
             match self.top_state() {
                 LexState::Bol => {
@@ -1152,8 +1377,9 @@ impl<'a> Lexer<'a> {
                     // #"string" label
                     let save = self.snapshot();
                     self.bump();
+                    self.bump();
                     match self.lex_string_body() {
-                        Ok(Some((s, false))) => {
+                        Ok(Some((s, _))) => {
                             let src = Str::from(&self.src[sb + 1..self.pos]);
                             return Ok(self.make(Tok::LabelVarId(src, Str::from(s)), start, sb));
                         }
@@ -2108,7 +2334,17 @@ impl<'a> Lexer<'a> {
                 }
                 Some('\\') => {
                     self.bump();
-                    self.bump();
+                    if self.char_at(self.pos).is_some_and(is_whitechar) {
+                        // a string gap: whitespace up to the closing backslash
+                        while self.char_at(self.pos).is_some_and(is_whitechar) {
+                            self.bump();
+                        }
+                        if self.char_at(self.pos) == Some('\\') {
+                            self.bump();
+                        }
+                    } else {
+                        self.bump();
+                    }
                 }
                 Some(_) => {
                     self.bump();
@@ -2135,7 +2371,7 @@ impl<'a> Lexer<'a> {
                 }
             }
             Some('\'') | Some('\n') | None => None,
-            Some(c) if is_graphic(c) || c == ' ' => {
+            Some(c) if is_graphic(c) || c == ' ' || (!c.is_ascii() && uni_class(c) == UniClass::Space) => {
                 self.bump();
                 Some(c)
             }

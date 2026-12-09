@@ -69,6 +69,7 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
         let body = &src[j..end];
         match name.as_str() {
             "language" => {
+                let body = blank_comments(body);
                 let mut off = j;
                 for e in body.split(',') {
                     let lead = e.len() - e.trim_start().len();
@@ -102,6 +103,46 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
             }
         }
     }
+}
+
+/// Replace the comments in a pragma body with spaces, keeping offsets.
+fn blank_comments(body: &str) -> String {
+    let b = body.as_bytes();
+    let mut out = body.as_bytes().to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i..].starts_with(b"--") {
+            let mut j = i + 2;
+            while j < b.len() && b[j] == b'-' {
+                j += 1;
+            }
+            let is_comment = j >= b.len() || {
+                let c = body[j..].chars().next().unwrap_or('\n');
+                c == '\n' || !"!#$%&*+./<=>?@\\^|-~:".contains(c)
+            };
+            if is_comment {
+                while i < b.len() && b[i] != b'\n' {
+                    out[i] = b' ';
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b[i..].starts_with(b"{-") {
+            let e = skip_nested(b, i).min(b.len());
+            for x in &mut out[i..e] {
+                if *x != b'\n' {
+                    *x = b' ';
+                }
+            }
+            i = e;
+            continue;
+        }
+        i += 1;
+    }
+    // only ASCII bytes were replaced, so the result is valid UTF-8 again
+    // once multi-byte characters inside comments are fully blanked
+    String::from_utf8(out).unwrap_or_else(|_| body.to_string())
 }
 
 fn skip_nested(b: &[u8], mut i: usize) -> usize {

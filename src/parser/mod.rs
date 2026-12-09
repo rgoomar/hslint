@@ -60,6 +60,66 @@ pub struct ParsedModule {
     pub files: Vec<String>,
 }
 
+/// The errors of GHC's `DisambECP HsExpr` instance: pattern and command
+/// syntax left in an expression.
+fn check_expr_context(decls: &[LDecl]) -> PResult<()> {
+    use crate::pretty::doc::{nest, sep, text, vcat, beside};
+    use crate::pretty::ppr::{ppr_lexpr, ppr_prefix_occ, show};
+    use crate::visit::{walk_expr, Visitor};
+    struct V(Option<ParseError>);
+    impl<'a> Visitor<'a> for V {
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            if self.0.is_some() {
+                return;
+            }
+            let err = |code: u32, msg: String| Some(ParseError { span: e.span, msg, code });
+            let found = match &e.node {
+                Expr::PAs(n, x) => err(
+                    84077,
+                    show(&vcat(vec![
+                        sep(vec![text("@-pattern in expression context:"), nest(4, beside(beside(ppr_prefix_occ(&n.node), text("@")), ppr_lexpr(x)))]),
+                        text("Type application syntax requires a space before '@'"),
+                    ])),
+                ),
+                Expr::PLazy(x) => err(
+                    27207,
+                    show(&vcat(vec![
+                        sep(vec![text("Lazy pattern in expression context:"), nest(4, beside(text("~"), ppr_lexpr(x)))]),
+                        text("Did you mean to add a space after the '~'?"),
+                    ])),
+                ),
+                Expr::PBang(x) => err(
+                    95644,
+                    show(&vcat(vec![
+                        sep(vec![text("Bang pattern in expression context:"), nest(4, beside(text("!"), ppr_lexpr(x)))]),
+                        text("Did you mean to add a space after the '!'?"),
+                    ])),
+                ),
+                Expr::Par(x) if matches!(x.node, Expr::POr(_)) => {
+                    err(66718, show(&sep(vec![text("Or pattern in expression context:"), nest(4, ppr_lexpr(e))])))
+                }
+                Expr::PArrApp(..) | Expr::PArrForm(..) => {
+                    err(66043, show(&vcat(vec![text("Arrow command found where an expression was expected:"), nest(2, ppr_lexpr(e))])))
+                }
+                _ => None,
+            };
+            if found.is_some() {
+                self.0 = found;
+                return;
+            }
+            walk_expr(self, e)
+        }
+    }
+    let mut v = V(None);
+    for d in decls {
+        v.visit_decl(d);
+        if let Some(e) = v.0 {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 pub fn is_virtual(t: &Token) -> bool {
     t.span.sl == t.span.el && t.span.sc == t.span.ec && t.start == t.end
 }
@@ -459,6 +519,7 @@ impl<'a> Parser<'a> {
         let end = self.tok.span;
         let span = Span { sl: 1, sc: 1, el: end.el, ec: end.ec, file: file_span_start.file };
         let decls = getmonobind_decls(decls);
+        check_expr_context(&decls)?;
         let module = Module { name, warning, exports, imports, decls, span, header_span };
         let comments = std::mem::take(&mut self.lex.comments);
         let files = std::mem::take(&mut self.lex.files);
@@ -773,6 +834,17 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 self.expect(Tok::CBrack)?;
                 Ok(Located::new(self.span_from(start), RdrName::exact("[]", NameSpace::Data)))
+            }
+            Tok::OUbxParen => {
+                // '(#' '#)' | '(#' commas '#)'
+                self.advance()?;
+                let mut n = 0;
+                while *self.t() == Tok::Comma {
+                    self.advance()?;
+                    n += 1;
+                }
+                self.expect(Tok::CUbxParen)?;
+                Ok(Located::new(self.span_from(start), RdrName::exact(&format!("(#{}#)", ",".repeat(n)), NameSpace::Data)))
             }
             _ => self.parse_error_here(),
         }

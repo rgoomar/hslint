@@ -281,7 +281,14 @@ impl Flat for Expr {
                 c.flat(o)
             }
             Expr::NegApp(a) | Expr::Par(a) | Expr::TypedBracket(a) | Expr::TypedSplice(a) | Expr::Static(a) => a.flat(o),
-            Expr::SectionL(a, b) | Expr::SectionR(a, b) | Expr::FunArr(a, b) => {
+            Expr::FunArr(m, a, b) => {
+                if let Some(m) = m {
+                    m.flat(o);
+                }
+                a.flat(o);
+                b.flat(o)
+            }
+            Expr::SectionL(a, b) | Expr::SectionR(a, b) => {
                 a.flat(o);
                 b.flat(o)
             }
@@ -590,8 +597,12 @@ impl Flat for Bind {
                 id.flat(o);
                 matches.flat(o)
             }
-            Bind::Pat { lhs, rhs } => {
+            Bind::Pat { lhs, mult, rhs } => {
                 lhs.flat(o);
+                o.tag(mult);
+                if let MultAnn::Ty(t) = mult {
+                    t.flat(o)
+                }
                 rhs.flat(o)
             }
             Bind::PatSyn(p) => {

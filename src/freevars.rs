@@ -205,7 +205,7 @@ pub fn all_vars_local_binds(b: &LocalBinds) -> Vars {
 pub fn all_vars_bind(b: &Bind) -> Vars {
     match b {
         Bind::Fun { id, matches } => Vars::bound_one(&id.node).union(all_vars_matches(&matches.alts.node)),
-        Bind::Pat { lhs, rhs } => all_vars_pat(lhs).union(all_vars_grhss(rhs)),
+        Bind::Pat { lhs, rhs, .. } => all_vars_pat(lhs).union(all_vars_grhss(rhs)),
         Bind::PatSyn(_) => Vars::default(),
     }
 }

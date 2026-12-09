@@ -138,6 +138,18 @@ impl<'a> Parser<'a> {
         }
         let e = self.infixexp(true)?;
         match self.t() {
+            Tok::Percent => {
+                // infixexp expmult '->' infixexp2
+                self.advance()?;
+                let m = self.aexp()?;
+                self.expect(Tok::RArrow)?;
+                let r = self.infixexp2()?;
+                let m = match &m.node {
+                    Expr::OverLit(OverLit { val: OverLitVal::Integral(IntegralLit { src, val: 1, .. }) }) if &**src == "1" => None,
+                    _ => Some(bx(m)),
+                };
+                Ok(Located::new(self.span_from(start), Expr::FunArr(m, bx(e), bx(r))))
+            }
             Tok::RArrow => {
                 self.advance()?;
                 let r = self.infixexp2()?;
@@ -310,6 +322,19 @@ impl<'a> Parser<'a> {
                         let span = self.span_from(start);
                         return Ok(Located::new(span, Expr::PAs(Located::new(nt.span, n), bx(e))));
                     }
+                }
+                if *self.t() == Tok::OParen && matches!(self.peek2()?.tok, Tok::VarSym(_) | Tok::QVarSym(..)) {
+                    // `(op)@p`
+                    let s = self.snapshot();
+                    if let Ok(n) = self.qvar() {
+                        if *self.t() == Tok::At {
+                            self.advance()?;
+                            let e = self.aexp()?;
+                            let span = self.span_from(start);
+                            return Ok(Located::new(span, Expr::PAs(n, bx(e))));
+                        }
+                    }
+                    self.restore(s);
                 }
                 self.aexp1()
             }
@@ -499,10 +524,10 @@ impl<'a> Parser<'a> {
         let start = self.start();
         let e = self.exp()?;
         let p = self.expr_to_pat(e)?;
-        if *self.t() == Tok::Semi && !super::is_virtual(&self.tok) && self.lex.exts.has(Ext::OrPatterns) {
+        if *self.t() == Tok::Semi && self.lex.exts.has(Ext::OrPatterns) {
             // orpats
             let mut ps = vec![p];
-            while *self.t() == Tok::Semi && !super::is_virtual(&self.tok) {
+            while *self.t() == Tok::Semi {
                 self.advance()?;
                 let e = self.exp()?;
                 ps.push(self.expr_to_pat(e)?);
@@ -795,7 +820,7 @@ impl<'a> Parser<'a> {
                             self.qcon()?
                         }
                     }
-                } else if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..)) {
+                } else if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..) | Tok::OUbxParen) {
                     self.qcon()?
                 } else {
                     self.qvar()?
@@ -897,6 +922,27 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 self.expect(Tok::CBrack)?;
                 Ok(Located::new(self.span_from(start), RdrName::exact("[]", NameSpace::TcClsName)))
+            }
+            Tok::OUbxParen => {
+                // '(#' '#)' | '(#' commas '#)' | '(#' bars '#)'
+                self.advance()?;
+                let name = if *self.t() == Tok::Vbar {
+                    let mut n = 0;
+                    while *self.t() == Tok::Vbar {
+                        self.advance()?;
+                        n += 1;
+                    }
+                    format!("Sum{}#", n + 1)
+                } else {
+                    let mut n = 0;
+                    while *self.t() == Tok::Comma {
+                        self.advance()?;
+                        n += 1;
+                    }
+                    format!("(#{}#)", ",".repeat(n))
+                };
+                self.expect(Tok::CUbxParen)?;
+                Ok(Located::new(self.span_from(start), RdrName::exact(&name, NameSpace::TcClsName)))
             }
             _ => self.oqtycon(),
         }
@@ -1050,6 +1096,19 @@ impl<'a> Parser<'a> {
             before += 1;
         }
         if *self.t() == Tok::Comma && before == 0 {
+            let s = self.snapshot();
+            let mut n = 0;
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+                n += 1;
+            }
+            if *self.t() == Tok::CUbxParen {
+                self.advance()?;
+                let span = self.span_from(start);
+                let name = RdrName::exact(&format!("(#{}#)", ",".repeat(n)), NameSpace::Data);
+                return Ok(Located::new(span, Expr::Var(Located::new(span, name))));
+            }
+            self.restore(s);
             return self.tuple_rest(start, Vec::new(), Boxity::Unboxed, Tok::CUbxParen);
         }
         let e = self.texp()?;

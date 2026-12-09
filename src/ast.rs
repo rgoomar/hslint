@@ -256,7 +256,9 @@ pub enum Expr {
     EmbTy(LType),
     ForAll(Box<ForAllTelescope>, Box<LExpr>),
     Qual(Located<Vec<LExpr>>, Box<LExpr>),
-    FunArr(Box<LExpr>, Box<LExpr>),
+    /// A function arrow with a multiplicity in an expression: `a %m -> b`
+    /// (`None` for `%1`). An unrestricted arrow is a `PView`.
+    FunArr(Option<Box<LExpr>>, Box<LExpr>, Box<LExpr>),
 
     // Pattern syntax that only exists while the parser has not decided
     // whether it is reading an expression or a pattern.
@@ -473,9 +475,18 @@ pub struct IPBind {
 pub type LBind = Located<Bind>;
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum MultAnn {
+    None,
+    /// `%1`
+    One,
+    /// `%m`
+    Ty(LType),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Bind {
     Fun { id: LName, matches: MatchGroup },
-    Pat { lhs: LPat, rhs: GRHSs },
+    Pat { lhs: LPat, mult: MultAnn, rhs: GRHSs },
     PatSyn(PatSynBind),
 }
 

@@ -84,7 +84,7 @@ pub fn ctor_index(e: &Expr) -> u8 {
         Expr::PAs(..) => 39,
         Expr::PLazy(_) => 40,
         Expr::PBang(_) => 41,
-        Expr::PView(..) => 42,
+        Expr::PView(..) => 38,
         Expr::POr(_) => 43,
         Expr::PTypeAbs(_) => 44,
         Expr::PArrApp(..) => 45,
@@ -617,7 +617,7 @@ pub fn expr_constr_name(e: &Expr) -> &'static str {
         Expr::EmbTy(_) => "HsEmbTy",
         Expr::ForAll(..) => "HsForAll",
         Expr::Qual(..) => "HsQual",
-        Expr::FunArr(..) => "HsFunArr",
+        Expr::FunArr(..) | Expr::PView(..) => "HsFunArr",
         _ => "",
     }
 }

@@ -85,7 +85,38 @@ impl<'a> Parser<'a> {
     /// `decl_no_th`/`sigdecl` for expressions-headed declarations.
     fn value_decl(&mut self, ctx: DeclCtx) -> PResult<LDecl> {
         let start = self.start();
+        let mult = if *self.t() == Tok::Percent {
+            // PREFIX_PERCENT atype infixexp opt_sig rhs
+            self.advance()?;
+            let m = self.atype()?;
+            match &m.node {
+                Type::Lit(TyLit::Num(src, 1)) if &**src == "1" => MultAnn::One,
+                _ => MultAnn::Ty(m),
+            }
+        } else {
+            MultAnn::None
+        };
+        let has_mult = !matches!(mult, MultAnn::None);
         let lhs = self.infixexp(false)?;
+        if has_mult {
+            // `%p x = rhs` and `%p x :: sig = rhs` are pattern bindings
+            let lhs = if *self.t() == Tok::DColon {
+                self.advance()?;
+                let sig = self.sigtype()?;
+                let ty = match sig.node.bndrs {
+                    None => sig.node.body,
+                    Some(b) => Located::new(sig.span, Type::ForAll(bx(ForAllTelescope::Invis(b)), bx(sig.node.body))),
+                };
+                let p = self.expr_to_pat(lhs)?;
+                let pspan = p.span.combine(ty.span);
+                Located::new(pspan, Pat::Sig(bx(p), ty))
+            } else {
+                self.expr_to_pat(lhs)?
+            };
+            let rhs = self.rhs()?;
+            return Ok(Located::new(self.span_from(start), Decl::Val(Bind::Pat { lhs, mult, rhs })));
+        }
+        let mult = MultAnn::None;
         match self.t() {
             Tok::DColon => {
                 self.advance()?;
@@ -100,7 +131,7 @@ impl<'a> Parser<'a> {
                     let pspan = p.span.combine(ty.span);
                     let p = Located::new(pspan, Pat::Sig(bx(p), ty));
                     let rhs = self.rhs()?;
-                    return Ok(Located::new(self.span_from(start), Decl::Val(Bind::Pat { lhs: p, rhs })));
+                    return Ok(Located::new(self.span_from(start), Decl::Val(Bind::Pat { lhs: p, mult, rhs })));
                 }
                 let v = self.check_val_sig_lhs(&lhs)?;
                 let span = self.span_from(start);
@@ -164,8 +195,9 @@ impl<'a> Parser<'a> {
     fn check_val_def(&mut self, span: Span, lhs: LExpr, rhs: GRHSs) -> PResult<LDecl> {
         if let Some(f) = is_fun_lhs(&lhs) {
             let mut pats = Vec::new();
+            let infix_fun = if f.infix { Some(&f.fun.node) } else { None };
             for a in f.args {
-                pats.push(self.expr_to_pat(a)?);
+                pats.push(self.arg_to_pat(a, infix_fun)?);
             }
             let pats_span = list_span(&pats);
             let m = Match {
@@ -189,7 +221,7 @@ impl<'a> Parser<'a> {
                 return Ok(Located::new(span, Decl::Val(Bind::Fun { id: v.clone(), matches: mg })));
             }
         }
-        Ok(Located::new(span, Decl::Val(Bind::Pat { lhs: p, rhs })))
+        Ok(Located::new(span, Decl::Val(Bind::Pat { lhs: p, mult: MultAnn::None, rhs })))
     }
 
     /// `rhs`: `= exp wherebinds` or guarded right-hand sides.
@@ -815,7 +847,7 @@ impl<'a> Parser<'a> {
                     Decl::Val(Bind::Fun { matches, .. }) => alts.extend(matches.alts.node),
                     // `mkPatSynMatchGroup`: a constructor pattern binding is a
                     // match of the builder
-                    Decl::Val(Bind::Pat { lhs, rhs }) => {
+                    Decl::Val(Bind::Pat { lhs, rhs, .. }) => {
                         let lhs = crate::hs::from_pparen(&lhs).clone();
                         if let Pat::Con(ln, details) = lhs.node {
                             let (pats, infix) = match details {
@@ -860,26 +892,23 @@ impl<'a> Parser<'a> {
     /// GHC's `checkTyClHdr`: split a declaration head into the name, its
     /// binders and whether it was infix.
     fn check_tycl_hdr(&self, t: &LType) -> PResult<(LName, Vec<LTyVarBndr>, bool)> {
+        // `checkTyVars`: a type variable or wildcard, possibly with a kind
+        // signature, inside any number of parentheses
         fn to_bndr(t: &LType) -> Option<LTyVarBndr> {
-            match &t.node {
-                Type::TyVar(_, n) if !is_tc_name(&n.node) => {
-                    Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n.clone()), kind: None }))
-                }
-                Type::Wildcard => Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: None })),
-                Type::Par(inner) => match &inner.node {
-                    Type::KindSig(v, k) => match &v.node {
-                        Type::TyVar(_, n) => Some(Located::new(
-                            t.span,
-                            TyVarBndr { flag: BndrFlag::Specified, name: Some(n.clone()), kind: Some((**k).clone()) },
-                        )),
-                        Type::Wildcard => Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: Some((**k).clone()) })),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                Type::Record(_) => None,
-                _ => None,
+            let mut cur = t;
+            while let Type::Par(inner) = &cur.node {
+                cur = inner;
             }
+            let var = |v: &LType| match &v.node {
+                Type::TyVar(_, n) if !is_tc_name(&n.node) && !n.node.is_sym() => Some(Some(n.clone())),
+                Type::Wildcard => Some(None),
+                _ => None,
+            };
+            let (name, kind) = match &cur.node {
+                Type::KindSig(v, k) => (var(v)?, Some((**k).clone())),
+                _ => (var(cur)?, None),
+            };
+            Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name, kind }))
         }
         fn is_tc_name(n: &RdrName) -> bool {
             matches!(n.ns, NameSpace::TcClsName | NameSpace::Data)
@@ -901,8 +930,12 @@ impl<'a> Parser<'a> {
                     go(f, acc)
                 }
                 Type::Par(inner) => go(inner, acc),
-                Type::Tuple(TupleSort::BoxedOrConstraint, ts) if ts.is_empty() => {
-                    Some((Located::new(t.span, RdrName::exact("()", NameSpace::TcClsName)), false))
+                Type::Tuple(TupleSort::BoxedOrConstraint, ts) if acc.is_empty() => {
+                    for x in ts {
+                        acc.push(to_bndr(x)?);
+                    }
+                    let name = format!("({})", ",".repeat(ts.len().saturating_sub(1)));
+                    Some((Located::new(t.span, RdrName::exact(&name, NameSpace::TcClsName)), false))
                 }
                 _ => None,
             }
@@ -1464,18 +1497,28 @@ impl<'a> Parser<'a> {
         Ok((result, inj))
     }
 
+    /// `tv_bndr_no_braces`
     fn tv_bndrs_one(&mut self) -> PResult<Vec<LTyVarBndr>> {
         let start = self.start();
         if *self.t() == Tok::OParen {
             self.advance()?;
-            let name = self.varid(NameSpace::TvName)?;
+            let name = self.tyvar_wc()?;
             self.expect(Tok::DColon)?;
             let k = self.kind()?;
             self.expect(Tok::CParen)?;
-            return Ok(vec![Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name: Some(name), kind: Some(k) })]);
+            return Ok(vec![Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name, kind: Some(k) })]);
         }
-        let name = self.varid(NameSpace::TvName)?;
-        Ok(vec![Located::new(name.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(name), kind: None })])
+        let name = self.tyvar_wc()?;
+        Ok(vec![Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name, kind: None })])
+    }
+
+    /// `tyvar_wc`: a type variable or `_`.
+    fn tyvar_wc(&mut self) -> PResult<Option<LName>> {
+        if *self.t() == Tok::Underscore {
+            self.advance()?;
+            return Ok(None);
+        }
+        Ok(Some(self.varid(NameSpace::TvName)?))
     }
 
     /// `ty_fam_inst_eqn`
@@ -1530,11 +1573,15 @@ impl<'a> Parser<'a> {
             let eqn = self.ty_fam_inst_eqn()?;
             return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
         }
-        self.eat(&Tok::Family)?;
+        if *self.t() == Tok::Forall {
+            let eqn = self.ty_fam_inst_eqn()?;
+            return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
+        }
+        let family = self.eat(&Tok::Family)?;
         // Either a family declaration or a default instance (type eqn).
         let s = self.snapshot();
         let hdr = self.type_()?;
-        if *self.t() == Tok::Equal {
+        if *self.t() == Tok::Equal && !family {
             // could be `type F a = b` (default instance) or a result tyvar
             // sig `type F a = (r :: K) | r -> a`. Try the equation.
             self.restore(s);
@@ -1645,8 +1692,11 @@ impl<'a> Parser<'a> {
 /// Split the head of a type family equation or data instance into the
 /// family name and its argument types.
 fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
+    // GHC's `checkTyClHdr`
+    let is_tc = |n: &RdrName| matches!(n.ns, NameSpace::TcClsName | NameSpace::Data) || n.is_sym();
     let mut args = Vec::new();
     let mut cur = t;
+    let mut infix = false;
     loop {
         match &cur.node {
             Type::App(f, a) => {
@@ -1657,16 +1707,17 @@ fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
                 args.push(TypeArg::Ty(Anno(k.span), (**k).clone()));
                 cur = f;
             }
-            Type::Par(inner) if args.is_empty() => cur = inner,
-            Type::Op(_, l, op, r) => {
-                if !args.is_empty() {
-                    return None;
-                }
-                return Some((op.clone(), vec![TypeArg::Val((**l).clone()), TypeArg::Val((**r).clone())], true));
-            }
-            Type::TyVar(_, n) => {
+            Type::Par(inner) => cur = inner,
+            Type::Op(_, l, op, r) if is_tc(&op.node) => {
+                args.push(TypeArg::Val((**r).clone()));
+                args.push(TypeArg::Val((**l).clone()));
+                infix = true;
                 args.reverse();
-                return Some((n.clone(), args, false));
+                return Some((op.clone(), args, infix));
+            }
+            Type::TyVar(_, n) if is_tc(&n.node) => {
+                args.reverse();
+                return Some((n.clone(), args, infix));
             }
             _ => return None,
         }

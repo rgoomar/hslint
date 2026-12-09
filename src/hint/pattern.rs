@@ -12,7 +12,7 @@ use crate::visit::{walk_bind, Visitor};
 /// A binding or match with its patterns and right-hand sides.
 enum Kind<'a> {
     /// A pattern binding: the binding, for printing.
-    PatBind,
+    PatBind(&'a MultAnn),
     /// A match of a function binding.
     Match(&'a Match),
 }
@@ -33,7 +33,7 @@ impl<'a> Pattern<'a> {
     /// The printed binding or match with new patterns and right-hand sides.
     fn render(&self, pats: Vec<LPat>, grhss: GRHSs) -> String {
         match &self.kind {
-            Kind::PatBind => show(&ppr_bind(&Bind::Pat { lhs: pats.into_iter().next().unwrap(), rhs: grhss })),
+            Kind::PatBind(m) => show(&ppr_bind(&Bind::Pat { lhs: pats.into_iter().next().unwrap(), mult: (*m).clone(), rhs: grhss })),
             Kind::Match(m) => show(&ppr_match(&Match { ctxt: m.ctxt.clone(), pats: Located::new(m.pats.span, pats), grhss })),
         }
     }
@@ -43,7 +43,7 @@ impl<'a> Pattern<'a> {
     /// The span of the idea: no location for pattern bindings.
     fn idea_span(&self) -> Span {
         match self.kind {
-            Kind::PatBind => NO_SPAN,
+            Kind::PatBind(_) => NO_SPAN,
             Kind::Match(_) => self.span,
         }
     }
@@ -74,7 +74,7 @@ fn as_pattern(d: &LDecl) -> Vec<Pattern<'_>> {
     let mut out = Vec::new();
     for b in binds {
         match b {
-            Bind::Pat { lhs, rhs } => out.push(Pattern { span: d.span, rtype: RType::Bind, pats: vec![lhs.clone()], grhss: rhs.clone(), kind: Kind::PatBind }),
+            Bind::Pat { lhs, mult, rhs } => out.push(Pattern { span: d.span, rtype: RType::Bind, pats: vec![lhs.clone()], grhss: rhs.clone(), kind: Kind::PatBind(mult) }),
             Bind::Fun { matches, .. } => {
                 for m in &matches.alts.node {
                     out.push(Pattern { span: m.span, rtype: RType::Match, pats: m.node.pats.node.clone(), grhss: m.node.grhss.clone(), kind: Kind::Match(&m.node) });
@@ -313,7 +313,7 @@ pub fn pattern_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
         hints(ctx, p, &mut out);
     }
     for p in &pats {
-        if let Kind::PatBind = p.kind {
+        if let Kind::PatBind(_) = p.kind {
             pat_hint(ctx, strict, false, &p.pats[0], &mut out);
         }
     }

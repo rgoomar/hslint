@@ -98,8 +98,11 @@ pub fn walk_bind<'a, V: Visitor<'a>>(v: &mut V, b: &'a LBind) {
             v.visit_name(id);
             walk_mg(v, matches);
         }
-        Bind::Pat { lhs, rhs } => {
+        Bind::Pat { lhs, mult, rhs } => {
             v.visit_pat(lhs);
+            if let MultAnn::Ty(t) = mult {
+                v.visit_type(t);
+            }
             walk_grhss(v, rhs);
         }
         Bind::PatSyn(ps) => {
@@ -301,7 +304,10 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: &'a LExpr) {
             }
             v.visit_expr(x);
         }
-        Expr::FunArr(a, b) => {
+        Expr::FunArr(m, a, b) => {
+            if let Some(m) = m {
+                v.visit_expr(m);
+            }
             v.visit_expr(a);
             v.visit_expr(b);
         }
@@ -762,8 +768,11 @@ pub fn walk_decl<'a, V: Visitor<'a>>(v: &mut V, d: &'a LDecl) {
                     v.visit_name(id);
                     walk_mg(v, matches);
                 }
-                Bind::Pat { lhs, rhs } => {
+                Bind::Pat { lhs, mult, rhs } => {
                     v.visit_pat(lhs);
+                    if let MultAnn::Ty(t) = mult {
+                        v.visit_type(t);
+                    }
                     walk_grhss(v, rhs);
                 }
                 Bind::PatSyn(ps) => {
@@ -919,8 +928,11 @@ pub fn local_binds_mut<V: MutVisitor>(v: &mut V, b: &mut LocalBinds) {
 pub fn bind_mut<V: MutVisitor>(v: &mut V, b: &mut Bind) {
     match b {
         Bind::Fun { matches, .. } => mg_mut(v, matches),
-        Bind::Pat { lhs, rhs } => {
+        Bind::Pat { lhs, mult, rhs } => {
             v.visit_pat(lhs);
+            if let MultAnn::Ty(t) = mult {
+                v.visit_type(t);
+            }
             grhss_mut(v, rhs);
         }
         Bind::PatSyn(ps) => {
@@ -1176,7 +1188,14 @@ pub fn walk_expr_mut<V: MutVisitor>(v: &mut V, e: &mut LExpr) {
             }
             v.visit_expr(x);
         }
-        Expr::FunArr(a, b) | Expr::PView(a, b) => {
+        Expr::FunArr(m, a, b) => {
+            if let Some(m) = m {
+                v.visit_expr(m);
+            }
+            v.visit_expr(a);
+            v.visit_expr(b);
+        }
+        Expr::PView(a, b) => {
             v.visit_expr(a);
             v.visit_expr(b);
         }

@@ -349,6 +349,21 @@ impl<'a> Parser<'a> {
                     let name = RdrName::exact(&format!("(#{}#)", ",".repeat(n)), NameSpace::TcClsName);
                     return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
                 }
+                if *self.t() == Tok::Vbar {
+                    let s = self.snapshot();
+                    let mut n = 0;
+                    while *self.t() == Tok::Vbar {
+                        self.advance()?;
+                        n += 1;
+                    }
+                    if *self.t() == Tok::CUbxParen {
+                        self.advance()?;
+                        let span = self.span_from(start);
+                        let name = RdrName::exact(&format!("Sum{}#", n + 1), NameSpace::TcClsName);
+                        return Ok(Located::new(span, Type::TyVar(Promoted::NotPromoted, Located::new(span, name))));
+                    }
+                    self.restore(s);
+                }
                 let t1 = self.ktype()?;
                 let mut ts = vec![t1];
                 let mut sum = false;
@@ -435,6 +450,10 @@ impl<'a> Parser<'a> {
                         }
                         self.expect(Tok::CBrack)?;
                         Ok(Located::new(self.span_from(start), Type::ExplicitList(Promoted::IsPromoted, ts)))
+                    }
+                    Tok::OUbxParen => {
+                        let n = self.qcon()?;
+                        Ok(Located::new(self.span_from(start), Type::TyVar(Promoted::IsPromoted, n)))
                     }
                     Tok::ConId(_) | Tok::QConId(..) => {
                         let mut n = self.qcon()?;
