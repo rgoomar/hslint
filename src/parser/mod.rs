@@ -128,7 +128,14 @@ pub fn is_virtual(t: &Token) -> bool {
 
 impl<'a> Parser<'a> {
     pub fn new(src: &'a str, file: &str, exts: ExtSet) -> PResult<Parser<'a>> {
+        Self::new_with(src, file, exts, false)
+    }
+
+    /// A parser whose lexer reads multiline strings as GHC 9.12.3 does when
+    /// `strings_9_12_3` is set.
+    pub fn new_with(src: &'a str, file: &str, exts: ExtSet, strings_9_12_3: bool) -> PResult<Parser<'a>> {
         let mut lex = Lexer::new(src, file, exts);
+        lex.strings_9_12_3 = strings_9_12_3;
         let tok = lex.next_token()?;
         Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1), ty_op_err: None })
     }
@@ -1154,7 +1161,16 @@ fn fun_has_args(m: &MatchGroup) -> bool {
 /// Parse a whole module. An error comes with the name of the file its
 /// span is in (a `LINE` pragma can name another file).
 pub fn parse_module(src: &str, file: &str, exts: ExtSet) -> Result<ParsedModule, (ParseError, String)> {
-    let mut p = Parser::new(src, file, exts).map_err(|e| (e, file.to_string()))?;
+    match parse_module_with(src, file, exts, false) {
+        // GHC 9.12.1's lexer crashes on this file, which stops HLint 3.10.
+        // Lex it as GHC 9.12.3, which fixed the crash, does.
+        Err((e, _)) if e.code == crate::lexer::LEXER_CRASH => parse_module_with(src, file, exts, true),
+        r => r,
+    }
+}
+
+fn parse_module_with(src: &str, file: &str, exts: ExtSet, strings_9_12_3: bool) -> Result<ParsedModule, (ParseError, String)> {
+    let mut p = Parser::new_with(src, file, exts, strings_9_12_3).map_err(|e| (e, file.to_string()))?;
     p.parse_module().map_err(|e| {
         let name = p.lex.files.get(e.span.file as usize).cloned().unwrap_or_else(|| file.to_string());
         (e, name)

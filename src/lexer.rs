@@ -327,6 +327,10 @@ pub struct Lexer<'a> {
     /// Fatal errors of expressions that may still become patterns (GHC
     /// reports them only once it builds the expression as an expression).
     pub pending: Vec<LexError>,
+    /// Lex multiline strings as GHC 9.12.3 does, with only the string
+    /// rules. HLint 3.10's lexer (GHC 9.12.1) crashes on some multiline
+    /// strings; `parse_module` lexes such a file again with this set.
+    pub strings_9_12_3: bool,
     in_rule_prag: bool,
     alr: Option<Box<Alr>>,
 }
@@ -476,6 +480,10 @@ fn is_smart_quote(c: char) -> bool {
 fn is_gap_white(c: char) -> bool {
     c != '\t' && is_whitechar(c)
 }
+
+/// The code of the error that stands for a crash of GHC 9.12.1's lexer
+/// (`alex rule requiring context was invoked by alexScan`, GHC #25609).
+pub const LEXER_CRASH: u32 = u32::MAX;
 
 /// GHC's `$whitechar`, with tabs: Unicode spaces count.
 pub fn is_white(c: char) -> bool {
@@ -627,6 +635,7 @@ impl<'a> Lexer<'a> {
             comments: Vec::new(),
             nonfatal: Vec::new(),
             pending: Vec::new(),
+            strings_9_12_3: false,
             in_rule_prag: false,
             alr: if exts.has(Ext::AlternativeLayoutRule) {
                 let l = Loc::new(1, 1);
@@ -2709,7 +2718,15 @@ impl<'a> Lexer<'a> {
         // (whitespace and line comments) also apply. A comment can run over
         // the closing quotes.
         let mut p = self.pos;
+        let fixed = self.strings_9_12_3;
         let content_end = loop {
+            // GHC 9.12.1 crashes when the scan reaches a comment rule whose
+            // condition reads the lexer state: `{-`, or `-- ` and a Haddock
+            // symbol
+            if !fixed && (self.src[p..].starts_with("{-") || (self.src[p..].starts_with("-- ") && matches!(self.byte_at(p + 3), b'|' | b'^' | b'*' | b'$'))) {
+                let here = self.loc();
+                return self.err_code(here, here, LEXER_CRASH, "alex rule requiring context was invoked by alexScan");
+            }
             let a = match self.ml_content_len(p) {
                 Ok(e) => e - p,
                 Err(at) => {
@@ -2724,7 +2741,8 @@ impl<'a> Lexer<'a> {
                     best = (b, 13, false);
                 }
             }
-            if let Some((len, rule, skip)) = self.ml_global_rule(p) {
+            // GHC 9.12.3 lexes the content with the string rules alone
+            if let Some((len, rule, skip)) = if fixed { None } else { self.ml_global_rule(p) } {
                 if len > best.0 || (len == best.0 && rule < best.1) {
                     best = (len, rule, skip);
                 }
@@ -2760,7 +2778,7 @@ impl<'a> Lexer<'a> {
                 let here = self.loc();
                 return self.err_code(here, here, 21231, "lexical error at end of input");
             }
-            if len == 0 || self.byte_at(i1) == b'\t' {
+            if len == 0 || (!fixed && self.byte_at(i1) == b'\t') {
                 self.advance_to(i1);
                 return self.lex_fail(self.loc());
             }
@@ -2823,7 +2841,9 @@ impl<'a> Lexer<'a> {
     fn gap_end(&self, p: usize) -> Option<usize> {
         let mut q = p + 1;
         let mut any = false;
-        while let Some(c) = self.char_at(q).filter(|c| is_gap_white(*c)) {
+        // GHC 9.12.3 also allows tabs in gaps (GHC #26415)
+        let tabs = self.strings_9_12_3;
+        while let Some(c) = self.char_at(q).filter(|c| is_gap_white(*c) || (tabs && *c == '\t')) {
             q += c.len_utf8();
             any = true;
         }
