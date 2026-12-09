@@ -136,15 +136,22 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
                 let (line, col) = offset_loc(src, off);
                 ghc_error(file, line, col, 46537, &msg)
             }
-            crate::header::FlagError::Safe(errs) => {
+            crate::header::FlagError::Usage(errs) => {
                 // GHC's `UsageError`: each error at its source span, then
                 // the short usage
                 let mut lines: Vec<String> = errs
                     .iter()
-                    .map(|(msg, off, len)| {
+                    .map(|(msg, off, end)| {
                         let (line, col) = offset_loc(src, *off);
-                        let span = if *len > 1 { format!("{}-{}", col, col + *len as u32 - 1) } else { col.to_string() };
-                        format!("{}:{}:{}: {}", file, line, span, msg)
+                        let (eline, ecol) = offset_loc(src, (*end).max(*off));
+                        let span = if eline != line {
+                            format!("({},{})-({},{})", line, col, eline, ecol.saturating_sub(1).max(1))
+                        } else if ecol > col + 1 {
+                            format!("{}:{}-{}", line, col, ecol - 1)
+                        } else {
+                            format!("{}:{}", line, col)
+                        };
+                        format!("{}:{}: {}", normalise_path(file), span, msg)
                     })
                     .collect();
                 lines.push("Usage: For basic information, try the `--help' option.".to_string());

@@ -50,6 +50,12 @@ add("{-# LANGUAGE PatternSynonyms #-}\n", ['pattern Head,', 'pattern Head, Tail\
 add("", ['type A,\nx = 1', 'type A, b :: Type', 'f (forall rep (mb :: TYPE rep) (mc :: TYPE rep) (md :: TYPE rep). () -> mb -> mc) = 1'])
 add("{-# LANGUAGE Arrows, UnboxedSums #-}\n", ['f = proc x -> (_ -< _,\n               _ -< _,\n            _)', 'f = proc x -> [g -< x, y]', 'f = proc x -> (# g -< x | #)'])
 add("{-# LANGUAGE DataKinds, TypeFamilies, UnboxedTuples #-}\n", ["class Eq a => 'TC a where", "data a ':+ b = X", "x :: (# Int, Int | Int #)"])
+for h in ['{-# OPTIONS_GHC -Wno- data orphans #-}', '{-# OPTIONS_GHC -Werror= #-}', '{-# OPTIONS_GHC -fmax-errors=x #-}', '{-# OPTIONS_GHC -j0 #-}',
+          '{-# OPTIONS_GHC -o #-}', '{-# OPTIONS_GHC -XSafe -XUnsafe #-}', '{-# OPTIONS_GHC -fno-safe-haskell -XSafe -XUnsafe #-}',
+          '{-# OPTIONS_GHC -DFOO="bar baz" -Wno- #-}', '{-# OPTIONS_GHC ["-Wno-", "-W"] #-}', '{-# OPTIONS_GHC "a"b #-}', '{-# OPTIONS_GHC\n  -Wno- #-}']:
+    cases.append(h + "\nmodule M where\nx = 1\n")
+add("{-# LANGUAGE NoBangPatterns, NoBlockArguments, NoDoAndIfThenElse, NoUnboxedSums #-}\n", ['f (+ x) = 1', 'f !x = 1', 'f (x | ) = 1', 'f = g do { x } y', 'f = if a; then b; else c'])
+add("{-# LANGUAGE RecordWildCards, PatternSynonyms #-}\n", ['x = R { a = 1, }', 'f R { a = 1, } = 1', 'data R = R { a :: Int, }', 'pattern P {a, } = (a, b)', 'pattern P {} = (a, b)'])
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

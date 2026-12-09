@@ -9,13 +9,20 @@ pub fn header_flags(src: &str) -> Vec<String> {
     header_flags_at(src).into_iter().map(|x| x.0).collect()
 }
 
-/// A header flag: the flag, the byte offset GHC reports it at, and whether
-/// it came from a `LANGUAGE` pragma (rather than `OPTIONS_GHC`).
-pub type HeaderFlag = (String, usize, bool);
+/// A header flag, with the span GHC gives it.
+#[derive(Clone, Debug)]
+pub struct HeaderFlag {
+    pub arg: String,
+    /// The byte offsets of the start and end of the flag's span.
+    pub off: usize,
+    pub end: usize,
+    /// Whether it came from a `LANGUAGE` pragma (rather than `OPTIONS_GHC`).
+    pub from_language: bool,
+}
 
 /// Drop the origin of header flags.
 fn untag(xs: Vec<HeaderFlag>) -> Vec<(String, usize)> {
-    xs.into_iter().map(|(a, b, _)| (a, b)).collect()
+    xs.into_iter().map(|h| (h.arg, h.off)).collect()
 }
 
 /// An error reading a header pragma: the GHC code, the message and the
@@ -105,8 +112,8 @@ pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>)
         let body = &src[j..end];
         match name.as_str() {
             "options_ghc" | "options" => {
-                match to_args(body) {
-                    Some(args) => out.extend(args.into_iter().map(|a| (a, i, false))),
+                match to_args(body, j) {
+                    Some(args) => out.extend(args.into_iter().map(|(arg, off, end)| HeaderFlag { arg, off, end, from_language: false })),
                     None => {
                         let msg = format!(
                             "Error while parsing OPTIONS_GHC pragma.\nExpecting whitespace-separated list of GHC options.\n  E.g. {{-# OPTIONS_GHC -Wall -O2 #-}}\nInput was: {}",
@@ -212,7 +219,7 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
                 if !is_conid {
                     return Err(p);
                 }
-                items.push((format!("-X{}", word), p, true));
+                items.push(HeaderFlag { arg: format!("-X{}", word), off: p, end: q, from_language: true });
                 last_tok = p;
                 p = q;
             }
@@ -289,42 +296,142 @@ fn skip_nested(b: &[u8], mut i: usize) -> usize {
 /// GHC's `toArgs`: split an OPTIONS string into arguments.
 /// GHC's `toArgs`: `None` for an unterminated string or a string not
 /// followed by a space.
-fn to_args(s: &str) -> Option<Vec<String>> {
+/// GHC's `toArgs`: the arguments of an `OPTIONS_GHC` pragma whose text
+/// starts at byte offset `base`, each with the offsets of its span.
+fn to_args(s: &str, base: usize) -> Option<Vec<(String, usize, usize)>> {
+    let skip = |p: usize| p + s[p..].len() - s[p..].trim_start_matches(is_hs_space).len();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_quote = false;
-    let mut chars = s.chars().peekable();
-    let mut has = false;
-    while let Some(c) = chars.next() {
-        if in_quote {
-            if c == '\\' {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            } else if c == '"' {
-                in_quote = false;
-            } else {
-                cur.push(c);
+    let mut p = skip(0);
+    if s[p..].starts_with('[') {
+        // `readAsList`
+        p = skip(p + 1);
+        if s[p..].starts_with(']') && s[p + 1..].chars().all(is_hs_space) {
+            return Some(out);
+        }
+        loop {
+            p = skip(p);
+            let (arg, e) = read_hs_string(s, p)?;
+            out.push((arg, base + p, base + e));
+            p = skip(e);
+            if s[p..].starts_with(',') {
+                p += 1;
+                continue;
             }
-        } else if c == '"' {
-            in_quote = true;
-            has = true;
-        } else if c.is_whitespace() {
-            if has || !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-                has = false;
+            if s[p..].starts_with(']') && s[p + 1..].chars().all(is_hs_space) {
+                return Some(out);
             }
-        } else {
-            cur.push(c);
+            return None;
         }
     }
-    if in_quote {
+    // `toArgs'`
+    let space_after = |e: usize| s[e..].chars().next().is_none_or(is_hs_space);
+    loop {
+        p = skip(p);
+        if p >= s.len() {
+            return Some(out);
+        }
+        if s[p..].starts_with('"') {
+            let (arg, e) = read_hs_string(s, p)?;
+            if !space_after(e) {
+                return None;
+            }
+            out.push((arg, base + p, base + e));
+            p = e;
+            continue;
+        }
+        let q = s[p..].find(|c: char| is_hs_space(c) || c == '"').map_or(s.len(), |q| p + q);
+        if s[q..].starts_with('"') {
+            // the quotes are kept inside an argument
+            let (part, e) = read_hs_string(s, q)?;
+            if !space_after(e) {
+                return None;
+            }
+            out.push((format!("{}{}", &s[p..q], crate::cpp::hs_show_string(&part)), base + p, base + e));
+            p = e;
+        } else {
+            out.push((s[p..q].to_string(), base + p, base + q));
+            p = q;
+        }
+    }
+}
+
+/// `reads :: ReadS String` on the string literal at `p`: its value and end.
+fn read_hs_string(s: &str, p: usize) -> Option<(String, usize)> {
+    const NAMES: &[(&str, u32)] = &[
+        ("NUL", 0), ("SOH", 1), ("STX", 2), ("ETX", 3), ("EOT", 4), ("ENQ", 5), ("ACK", 6), ("BEL", 7), ("BS", 8), ("HT", 9),
+        ("LF", 10), ("VT", 11), ("FF", 12), ("CR", 13), ("SO", 14), ("SI", 15), ("DLE", 16), ("DC1", 17), ("DC2", 18),
+        ("DC3", 19), ("DC4", 20), ("NAK", 21), ("SYN", 22), ("ETB", 23), ("CAN", 24), ("EM", 25), ("SUB", 26), ("ESC", 27),
+        ("FS", 28), ("GS", 29), ("RS", 30), ("US", 31), ("SP", 32), ("DEL", 127),
+    ];
+    let mut it = s[p..].char_indices().peekable();
+    if it.next()?.1 != '"' {
         return None;
     }
-    if has || !cur.is_empty() {
-        out.push(cur);
+    let mut out = String::new();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '"' => return Some((out, p + i + 1)),
+            '\\' => {
+                let (k, d) = it.next()?;
+                let rest = &s[p + k..];
+                match d {
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'v' => out.push('\x0b'),
+                    '\\' | '"' | '\'' => out.push(d),
+                    '&' => {}
+                    '^' => {
+                        let (_, e) = it.next()?;
+                        if !('@'..='_').contains(&e) {
+                            return None;
+                        }
+                        out.push(char::from_u32(e as u32 - 64)?);
+                    }
+                    c if is_hs_space(c) => {
+                        // a gap
+                        loop {
+                            let (_, e) = it.next()?;
+                            if e == '\\' {
+                                break;
+                            }
+                            if !is_hs_space(e) {
+                                return None;
+                            }
+                        }
+                    }
+                    '0'..='9' | 'o' | 'x' => {
+                        let (radix, digits) = match d {
+                            'o' => (8, &rest[1..]),
+                            'x' => (16, &rest[1..]),
+                            _ => (10, rest),
+                        };
+                        let n = digits.chars().take_while(|c| c.is_digit(radix)).count();
+                        if n == 0 {
+                            return None;
+                        }
+                        let v = u32::from_str_radix(&digits[..n], radix).ok().filter(|v| *v <= 0x10FFFF)?;
+                        out.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                        for _ in 0..n - if d == 'o' || d == 'x' { 0 } else { 1 } {
+                            it.next();
+                        }
+                    }
+                    _ => {
+                        let (name, v) = NAMES.iter().filter(|(n, _)| rest.starts_with(n)).max_by_key(|(n, _)| n.len())?;
+                        out.push(char::from_u32(*v)?);
+                        for _ in 1..name.len() {
+                            it.next();
+                        }
+                    }
+                }
+            }
+            c => out.push(c),
+        }
     }
-    Some(out)
+    None
 }
 
 /// The extension settings HLint parses with before reading the file.
@@ -401,10 +508,10 @@ pub struct FileFlags {
 /// Apply the header flags of a file on top of the base flags. Returns an
 /// error message for an unsupported extension.
 pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, String> {
-    let at: Vec<HeaderFlag> = header.iter().map(|h| (h.clone(), 0, true)).collect();
+    let at: Vec<HeaderFlag> = header.iter().map(|h| HeaderFlag { arg: h.clone(), off: 0, end: 0, from_language: true }).collect();
     file_flags_at(base, &at).map_err(|e| match e {
         FlagError::Unsupported(m, _) => m,
-        FlagError::Safe(xs) => xs.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("\n"),
+        FlagError::Usage(xs) => xs.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("\n"),
     })
 }
 
@@ -412,18 +519,24 @@ pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, Stri
 pub enum FlagError {
     /// An unsupported extension, at an offset.
     Unsupported(String, usize),
-    /// Incompatible Safe Haskell flags: each message, with the offset and
-    /// length of the flag.
-    Safe(Vec<(String, usize, usize)>),
+    /// Errors in the flags (`processArgs`): each message, with the start
+    /// and end offsets of the flag.
+    Usage(Vec<(String, usize, usize)>),
 }
 
 /// As `file_flags`, with the offset of a bad flag.
 pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlags, FlagError> {
+    use crate::ghcflags::{OptKind, DYNAMIC_FLAGS};
     let mut flags = base.initial();
-    // `combineSafeFlags`
-    let mut safe_mode: Option<&str> = None;
-    let mut safe_errs = Vec::new();
-    for (arg, off, from_language) in header {
+    // `combineSafeFlags`; `None` is `Sf_Ignore`
+    let mut safe_mode: Option<Option<&str>> = None;
+    let mut errs: Vec<(String, usize, usize)> = Vec::new();
+    let mut k = 0;
+    while k < header.len() {
+        let h = &header[k];
+        k += 1;
+        let err = |msg: String| (msg, h.off, h.end);
+        let arg = h.arg.as_str();
         if let Some(x) = arg.strip_prefix("-X") {
             if let Some(l) = Language::read(x) {
                 flags.language = Some(l);
@@ -432,8 +545,8 @@ pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlag
             if let Some(e) = read_extension(x) {
                 // JavaScriptFFI is only supported on the JavaScript and
                 // Wasm backends (`checkExtension` on LANGUAGE pragmas)
-                if e == Ext::JavaScriptFFI && *from_language {
-                    return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
+                if e == Ext::JavaScriptFFI && h.from_language {
+                    return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), h.off));
                 }
                 set_ext(&mut flags, e);
                 continue;
@@ -446,34 +559,147 @@ pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlag
             }
             if matches!(x, "Safe" | "Trustworthy" | "Unsafe") {
                 match safe_mode {
-                    None => safe_mode = Some(x),
-                    Some(a) if a == x => {}
-                    Some(a) => safe_errs.push((format!("Incompatible Safe Haskell flags! ({}, {})", a, x), *off, x.len())),
+                    None => safe_mode = Some(Some(x)),
+                    Some(None) => {}
+                    Some(Some(a)) if a == x => {}
+                    Some(Some(a)) => errs.push(err(format!("Incompatible Safe Haskell flags! ({}, {})", a, x))),
                 }
                 continue;
             }
-            // an unknown flag in OPTIONS_GHC is left over and ignored
-            if *from_language {
-                return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
+            if h.from_language {
+                return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), h.off));
             }
-        } else if arg == "-cpp" {
-            set_ext(&mut flags, Ext::Cpp);
-        } else if arg == "-fglasgow-exts" {
-            for e in GLASGOW_EXTS {
-                set_ext(&mut flags, *e);
+        }
+        match arg {
+            "-cpp" => {
+                set_ext(&mut flags, Ext::Cpp);
+                continue;
             }
-        } else if arg == "-fno-glasgow-exts" {
-            for e in GLASGOW_EXTS {
-                flags.mods.push((false, *e));
+            "-fglasgow-exts" => {
+                for e in GLASGOW_EXTS {
+                    set_ext(&mut flags, *e);
+                }
+                continue;
+            }
+            "-fno-glasgow-exts" => {
+                for e in GLASGOW_EXTS {
+                    flags.mods.push((false, *e));
+                }
+                continue;
+            }
+            "-fno-safe-haskell" => {
+                safe_mode = Some(None);
+                continue;
+            }
+            _ => {}
+        }
+        // `processArgs`: other flags only matter for their errors, and
+        // anything unknown is left over
+        let Some(a) = arg.strip_prefix('-') else { continue };
+        let mut best: Option<(usize, OptKind, &str)> = None;
+        for (name, kind) in DYNAMIC_FLAGS {
+            let Some(rest) = a.strip_prefix(name) else { continue };
+            let ok = match kind {
+                OptKind::NoArg | OptKind::SepArg => rest.is_empty(),
+                _ => true,
+            };
+            let rest = rest.trim_matches(is_hs_space);
+            if ok && best.is_none_or(|b| rest.chars().count() < b.0) {
+                best = Some((rest.chars().count(), *kind, rest));
+            }
+        }
+        let Some((_, kind, rest)) = best else { continue };
+        let rest_no_eq = rest.strip_prefix('=').unwrap_or(rest);
+        let missing = || format!("missing argument for flag: {}", arg);
+        match kind {
+            OptKind::NoArg | OptKind::OptPrefix | OptKind::AnySuffix => {}
+            OptKind::HasArg if !rest_no_eq.is_empty() => {}
+            OptKind::HasArg | OptKind::SepArg => {
+                if k < header.len() {
+                    k += 1;
+                } else {
+                    errs.push(err(missing()));
+                }
+            }
+            OptKind::Prefix => {
+                if rest_no_eq.is_empty() {
+                    errs.push(err(missing()));
+                }
+            }
+            OptKind::OptIntSuffix | OptKind::IntSuffix => {
+                if !(kind == OptKind::OptIntSuffix && rest.is_empty()) {
+                    match parse_hs_int(rest_no_eq) {
+                        None => errs.push(err(format!("malformed integer argument in {}", arg))),
+                        Some(n) if n <= 0 && a.starts_with('j') && kind == OptKind::OptIntSuffix => {
+                            errs.push(err("Syntax: -j[n] where n > 0".to_string()))
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            OptKind::Word64Suffix => {
+                if !rest_no_eq.chars().all(|c| c.is_ascii_digit()) || rest_no_eq.is_empty() {
+                    errs.push(err(format!("malformed natural argument in {}", arg)));
+                }
+            }
+            OptKind::FloatSuffix => {
+                if parse_hs_float(rest_no_eq).is_none() {
+                    errs.push(err(format!("malformed float argument in {}", arg)));
+                }
             }
         }
     }
-    if !safe_errs.is_empty() {
-        return Err(FlagError::Safe(safe_errs));
+    if !errs.is_empty() {
+        return Err(FlagError::Usage(errs));
     }
     // lang_set to the command line's language
     flags.language = base.language;
     Ok(FileFlags { exts: flags.flatten(), flags })
+}
+
+/// Haskell's `isSpace`.
+fn is_hs_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c' | '\x0b' | '\u{a0}') || (!c.is_ascii() && c.is_whitespace())
+}
+
+/// `reads :: ReadS Int` with nothing left over.
+fn parse_hs_int(s: &str) -> Option<i64> {
+    let (neg, t) = match s.strip_prefix('-') {
+        Some(t) => (true, t),
+        None => (false, s),
+    };
+    let lower = t.to_ascii_lowercase();
+    let v = if let Some(h) = lower.strip_prefix("0x") {
+        i64::from_str_radix(h, 16).ok()?
+    } else if let Some(o) = lower.strip_prefix("0o") {
+        i64::from_str_radix(o, 8).ok()?
+    } else {
+        if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        t.parse::<i64>().unwrap_or(i64::MAX)
+    };
+    Some(if neg { -v } else { v })
+}
+
+/// `reads :: ReadS Double` with nothing left over.
+fn parse_hs_float(s: &str) -> Option<f64> {
+    let t = s.strip_prefix('-').unwrap_or(s);
+    let digits = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit());
+    let (mant, exp) = match t.find(['e', 'E']) {
+        Some(i) => (&t[..i], Some(&t[i + 1..])),
+        None => (t, None),
+    };
+    let mant_ok = match mant.split_once('.') {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(mant),
+    };
+    let exp_ok = exp.is_none_or(|e| digits(e.strip_prefix(['-', '+']).unwrap_or(e)));
+    if mant_ok && exp_ok || matches!(t, "NaN" | "Infinity") {
+        s.parse::<f64>().ok().or(Some(0.0))
+    } else {
+        None
+    }
 }
 
 pub fn glasgow_exts() -> &'static [Ext] {

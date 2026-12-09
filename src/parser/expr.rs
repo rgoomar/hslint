@@ -279,7 +279,9 @@ impl<'a> Parser<'a> {
             Expr::Proc(..) => ("proc expression".to_string(), 4807),
             _ => return,
         };
-        let msg = format!("Unexpected {} in function application:\n    {}", what, crate::pretty::ppr::show_expr(e).replace('\n', "\n    "));
+        use crate::pretty::doc::{nest, text, vcat};
+        let d = vcat(vec![text(&format!("Unexpected {} in function application:", what)), nest(4, crate::pretty::ppr::ppr_lexpr(e))]);
+        let msg = crate::pretty::ppr::show_msg(d);
         self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg, code });
     }
 
@@ -493,15 +495,17 @@ impl<'a> Parser<'a> {
         let span = self.span_from(start);
         // `checkDoAndIfThenElse`
         if (semi1 || semi2) && !self.lex.exts.has(Ext::DoAndIfThenElse) {
-            use crate::pretty::ppr::show_expr;
-            let msg = format!(
-                "Unexpected semi-colons in conditional:\n    if {}{} then {}{} else {}",
-                show_expr(&c),
-                if semi1 { ";" } else { "" },
-                show_expr(&t),
-                if semi2 { ";" } else { "" },
-                show_expr(&e)
+            use crate::pretty::doc::{beside, beside_sp, nest, text, vcat};
+            use crate::pretty::ppr::ppr_lexpr;
+            let semi = |b: bool| if b { text(";") } else { crate::pretty::doc::empty() };
+            let expr = beside_sp(
+                beside_sp(
+                    beside_sp(beside_sp(beside_sp(text("if"), beside(ppr_lexpr(&c), semi(semi1))), text("then")), beside(ppr_lexpr(&t), semi(semi2))),
+                    text("else"),
+                ),
+                ppr_lexpr(&e),
             );
+            let msg = crate::pretty::ppr::show_msg(vcat(vec![text("Unexpected semi-colons in conditional:"), nest(4, expr)]));
             let at = c.span.combine(e.span);
             self.lex.nonfatal.push(crate::lexer::LexError { loc: at.start(), end: at.end(), file: at.file, msg, code: 75254 });
         }
@@ -714,7 +718,8 @@ impl<'a> Parser<'a> {
         let mut proj_fields: Vec<Located<RecProjField>> = Vec::new();
         let mut dotdot = None;
         loop {
-            if *self.t() == Tok::CCurly {
+            // `fbinds`: no field after a trailing comma
+            if *self.t() == Tok::CCurly && fields.is_empty() && proj_fields.is_empty() {
                 break;
             }
             if *self.t() == Tok::DotDot {

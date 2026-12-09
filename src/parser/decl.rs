@@ -865,11 +865,9 @@ impl<'a> Parser<'a> {
             let con = self.qcon()?;
             if *self.t() == Tok::OCurly {
                 self.advance()?;
+                // `cvars1`: at least one, no trailing comma
                 let mut fs = Vec::new();
                 loop {
-                    if *self.t() == Tok::CCurly {
-                        break;
-                    }
                     fs.push(self.var()?);
                     if *self.t() == Tok::Comma {
                         self.advance()?;
@@ -1022,20 +1020,13 @@ impl<'a> Parser<'a> {
             if !eq_or_where.is_empty() {
                 form.push(eq_or_where.to_string());
             }
-            let article = "A";
-            ParseError::new(
-                bad.span,
-                77878,
-                format!(
-                    "Unexpected type {}\nIn the {} declaration for {}\n{} {} declaration should have form\n  {}",
-                    crate::parser::ascii_quotes(&show(&ppr_ltype(bad))),
-                    what,
-                    crate::parser::ascii_quotes(&tc),
-                    article,
-                    what,
-                    form.join(" ")
-                ),
-            )
+            use crate::pretty::doc::{beside_sp, nest, text, vcat};
+            let d = vcat(vec![
+                beside_sp(text("Unexpected type"), crate::pretty::ppr::ghc_quotes(ppr_ltype(bad))),
+                text(&format!("In the {} declaration for {}", what, crate::parser::ascii_quotes(&tc))),
+                vcat(vec![text(&format!("A {} declaration should have form", what)), nest(2, text(&form.join(" ")))]),
+            ]);
+            ParseError::new(bad.span, 77878, crate::pretty::ppr::show_msg(d))
         };
         let to_bndr = |t: &LType, flag: BndrFlag, span: Span| -> PResult<LTyVarBndr> {
             let mut cur = t;

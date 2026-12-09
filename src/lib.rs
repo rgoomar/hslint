@@ -7,6 +7,7 @@ pub mod cpp;
 pub mod exts;
 pub mod fixity;
 pub mod freevars;
+pub mod ghcflags;
 pub mod header;
 pub mod hint;
 pub mod hs;

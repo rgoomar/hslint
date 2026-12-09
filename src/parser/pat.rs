@@ -225,7 +225,12 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
                 Expr::Var(n) => show(&crate::pretty::ppr::ppr_infix_occ(&n.node)),
                 _ => show_expr(op),
             };
-            err(span, 72516, format!("Parse error in pattern: {}{}", opd, show_expr(p)))
+            let _ = opd;
+            let o = match &op.node {
+                Expr::Var(n) => crate::pretty::ppr::ppr_infix_occ(&n.node),
+                _ => crate::pretty::ppr::ppr_lexpr(op),
+            };
+            err(span, 72516, crate::pretty::ppr::msg_with("Parse error in pattern:", crate::pretty::doc::beside(o, ppr_pat_builder(p))))
         }
         Expr::ExplicitTuple(args, _) => {
             for a in args {
@@ -283,7 +288,9 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             build_check(x, b)?;
             // `hintBangPat` (a non-fatal error)
             if !b.bang {
-                b.nonfatal.push(ParseError { span, msg: format!("Illegal bang-pattern or strict binding\n!{}", show_expr(x)), code: 79767 });
+                use crate::pretty::doc::{beside, text, vcat};
+                let d = vcat(vec![text("Illegal bang-pattern or strict binding"), beside(text("!"), ppr_pat_builder(x))]);
+                b.nonfatal.push(ParseError { span, msg: crate::pretty::ppr::show_msg(d), code: 79767 });
             }
             Ok(())
         }
@@ -302,7 +309,10 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
             build_check(p, b)
         }
         Expr::POr(ps) => ps.iter().try_for_each(|x| pat_build(x, b)),
-        Expr::PBoxedSum(..) => err(span, 16863, format!("Boxed sums not supported: {}", show_expr(e))),
+        Expr::PBoxedSum(..) => {
+            let d = crate::pretty::doc::hang(crate::pretty::doc::text("Boxed sums not supported:"), 2, crate::pretty::ppr::ppr_lexpr(e));
+            err(span, 16863, crate::pretty::ppr::show_msg(d))
+        }
         // the bodies are built as patterns before the construct is rejected
         Expr::Lam(v, mg) => {
             pat_build_mg(mg, b)?;

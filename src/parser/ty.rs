@@ -358,7 +358,8 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let mut fields = Vec::new();
                 loop {
-                    if *self.t() == Tok::CCurly {
+                    // `fielddecls`: no field after a trailing comma
+                    if *self.t() == Tok::CCurly && fields.is_empty() {
                         break;
                     }
                     fields.push(self.fielddecl()?);
