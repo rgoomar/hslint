@@ -23,8 +23,11 @@ pub fn mod_and_first_decl_comments(m: &ModuleEx) -> (Vec<&Comment>, Vec<&Comment
     match md.decls.first() {
         None => (m.comments.iter().filter(free).collect(), vec![]),
         Some(d) => {
-            let ds = d.span.start();
-            let before: Vec<&Comment> = m.comments.iter().filter(|c| c.span.start() < ds).filter(free).collect();
+            // `RealSrcSpan` order: the file name, then the positions. Text
+            // included by the C preprocessor has another file name.
+            let key = |s: &Span| (m.file_name(s), s.sl, s.sc, s.el, s.ec);
+            let dk = key(&d.span);
+            let before: Vec<&Comment> = m.comments.iter().filter(|c| key(&c.span) <= dk).filter(free).collect();
             // splitPriorComments: the comments directly above the
             // declaration belong to it.
             let mut later_start_line = d.span.sl;

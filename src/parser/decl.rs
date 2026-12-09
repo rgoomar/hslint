@@ -156,7 +156,7 @@ impl<'a> Parser<'a> {
     fn check_val_sig_lhs(&self, e: &LExpr) -> PResult<LName> {
         match &e.node {
             Expr::Var(n) if !is_data_con(&n.node) && n.node.qual.is_none() => Ok(Located::new(e.span, n.node.clone())),
-            _ => Err(ParseError { span: e.span, msg: "Invalid type signature".to_string() }),
+            _ => Err(ParseError::new(e.span, 94426, "Invalid type signature")),
         }
     }
 
@@ -177,6 +177,18 @@ impl<'a> Parser<'a> {
             return Ok(Located::new(span, Decl::Val(Bind::Fun { id: f.fun, matches: mg })));
         }
         let p = self.expr_to_pat(lhs)?;
+        // `checkPatBind`: a banged variable is a strict function binding
+        if let Pat::Bang(inner) = &p.node {
+            if let Pat::Var(v) = &inner.node {
+                let m = Match {
+                    ctxt: MatchContext::FunRhs { fun: v.clone(), infix: false, strict: true },
+                    pats: crate::hs::noloc(vec![]),
+                    grhss: rhs,
+                };
+                let mg = MatchGroup { origin: Origin::FromSource, alts: Located::new(span, vec![Located::new(span, m)]), ann: ListAnn::default() };
+                return Ok(Located::new(span, Decl::Val(Bind::Fun { id: v.clone(), matches: mg })));
+            }
+        }
         Ok(Located::new(span, Decl::Val(Bind::Pat { lhs: p, rhs })))
     }
 
@@ -898,7 +910,7 @@ impl<'a> Parser<'a> {
         let mut acc = Vec::new();
         match go(t, &mut acc) {
             Some((n, infix)) => Ok((n, acc, infix)),
-            None => Err(ParseError { span: t.span, msg: "Malformed head of type or class declaration".to_string() }),
+            None => Err(ParseError::new(t.span, 47568, "Malformed head of type or class declaration")),
         }
     }
 
@@ -1066,10 +1078,51 @@ impl<'a> Parser<'a> {
                 _ => self.restore(s),
             }
         }
+        if *self.t() == Tok::OUbxParen {
+            if let Some((name, args)) = self.usum_constr()? {
+                let span = self.span_from(start);
+                return Ok(Located::new(span, ConDecl::H98 { name, forall, ex_tvs, ctxt, args }));
+            }
+        }
         let body = self.btype()?;
         let (name, args) = self.data_con_builder(body)?;
         let span = self.span_from(start);
         Ok(Located::new(span, ConDecl::H98 { name, forall, ex_tvs, ctxt, args }))
+    }
+
+    /// `'(#' usum_constr '#)'`: a constructor of an unboxed sum, as the
+    /// declarations of `SumN#` have.
+    fn usum_constr(&mut self) -> PResult<Option<(LName, ConDetails)>> {
+        let s = self.snapshot();
+        self.advance()?; // (#
+        let mut before = 0usize;
+        while *self.t() == Tok::Vbar {
+            before += 1;
+            self.advance()?;
+        }
+        let ty = match self.ktype() {
+            Ok(t) => t,
+            Err(_) => {
+                self.restore(s);
+                return Ok(None);
+            }
+        };
+        let mut after = 0usize;
+        while *self.t() == Tok::Vbar {
+            after += 1;
+            self.advance()?;
+        }
+        if (before == 0 && after == 0) || *self.t() != Tok::CUbxParen {
+            self.restore(s);
+            return Ok(None);
+        }
+        self.advance()?; // #)
+        let arity = before + after + 1;
+        let alt = before;
+        let bars = |i: usize| vec!["|"; i].join(" ");
+        let occ = format!("(# {}_{} #)", bars(alt), bars(arity - alt - 1));
+        let name = crate::hs::noloc(RdrName::exact(&occ, NameSpace::Data));
+        Ok(Some((name, ConDetails::Prefix(vec![ScaledType { mult: Arrow::Unrestricted, ty }]))))
     }
 
     /// GHC's `DataConBuilder`: read a constructor and its arguments from a
@@ -1091,7 +1144,7 @@ impl<'a> Parser<'a> {
                     n.node.ns = NameSpace::Data;
                     return Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: l2 }, ScaledType { mult: Arrow::Unrestricted, ty: *r })));
                 }
-                Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() })
+                Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration"))
             }
             _ => {
                 let mut args = Vec::new();
@@ -1121,16 +1174,24 @@ impl<'a> Parser<'a> {
                         args = all;
                         n
                     }
+                    Type::Tuple(TupleSort::Unboxed, ts) => {
+                        let name = if ts.is_empty() { "(# #)".to_string() } else { format!("(#{}#)", ",".repeat(ts.len().saturating_sub(1))) };
+                        let n = Located::new(cur.span, RdrName::exact(&name, NameSpace::Data));
+                        let mut all = ts;
+                        all.extend(args);
+                        args = all;
+                        n
+                    }
                     Type::Par(inner) => {
                         if let Type::TyVar(_, n) = inner.node {
                             let mut n = n;
                             n.node.ns = NameSpace::Data;
                             Located::new(cur.span, n.node)
                         } else {
-                            return Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() });
+                            return Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration"));
                         }
                     }
-                    _ => return Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() }),
+                    _ => return Err(ParseError::new(span, 46574, "Cannot parse data constructor in a data/newtype declaration")),
                 };
                 if args.len() == 1 {
                     if let Type::Record(_) = &args[0].node {
@@ -1429,7 +1490,7 @@ impl<'a> Parser<'a> {
         let lhs = self.type_()?;
         self.expect(Tok::Equal)?;
         let rhs = self.ktype()?;
-        let (tycon, pats, infix) = split_fam_head(&lhs).ok_or_else(|| ParseError { span: lhs.span, msg: "Malformed type family equation".to_string() })?;
+        let (tycon, pats, infix) = split_fam_head(&lhs).ok_or_else(|| ParseError::new(lhs.span, 85316, "Malformed type family equation"))?;
         Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
     }
 
@@ -1442,7 +1503,7 @@ impl<'a> Parser<'a> {
             self.expect_dot()?;
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError { span: hdr.span, msg: "Malformed data family instance".to_string() })?;
+        let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError::new(hdr.span, 85316, "Malformed data family instance"))?;
         let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
         defn.ctype = ctype;
         Ok(DataFamInstDecl { tycon, bndrs, pats, infix, defn })

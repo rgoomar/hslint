@@ -8,7 +8,23 @@ use crate::exts::Ext;
 use crate::span::Span;
 
 fn pat_err<T>(span: Span, msg: &str) -> PResult<T> {
-    Err(ParseError { span, msg: msg.to_string() })
+    Err(ParseError { span, msg: msg.to_string(), code: 7626 })
+}
+
+/// GHC's `PsErrInPat`: the expression that is not a pattern.
+fn not_pat<T>(e: &LExpr) -> PResult<T> {
+    // A right section is reported with its operator: `PsErrParseRightOpSectionInPat`.
+    if let Expr::SectionR(op, p) = &e.node {
+        if let Expr::Var(n) = &op.node {
+            let msg = format!(
+                "Parse error in pattern: {}{}",
+                crate::pretty::ppr::show(&crate::pretty::ppr::ppr_infix_occ(&n.node)),
+                crate::pretty::ppr::show_expr(p)
+            );
+            return Err(ParseError { span: e.span, msg, code: 72516 });
+        }
+    }
+    Err(ParseError { span: e.span, msg: format!("Parse error in pattern: {}", crate::pretty::ppr::show_expr(e)), code: 7626 })
 }
 
 pub fn is_data_con(n: &RdrName) -> bool {
@@ -37,6 +53,7 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
     let span = e.span;
     // Application chains: a constructor applied to arguments.
     if matches!(e.node, Expr::App(..) | Expr::AppType(..)) {
+        let orig = e.clone();
         let mut args: Vec<LExpr> = Vec::new();
         let mut tyargs: Vec<LType> = Vec::new();
         let mut cur = e;
@@ -44,7 +61,7 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
             match cur.node {
                 Expr::App(f, a) => {
                     if !tyargs.is_empty() {
-                        return pat_err(span, "parse error in pattern");
+                        return not_pat(&orig);
                     }
                     args.push(*a);
                     cur = *f;
@@ -66,7 +83,7 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
                 }
                 return Ok(Located::new(span, Pat::Con(n, ConPatDetails::Prefix(tyargs, ps))));
             }
-            _ => return pat_err(span, "parse error in pattern"),
+            _ => return not_pat(&orig),
         }
     }
     let node = match e.node {
@@ -94,7 +111,11 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
         Expr::OverLit(l) => Pat::NPat(Located::new(span, l), false),
         Expr::NegApp(inner) => match inner.node {
             Expr::OverLit(l) => Pat::NPat(Located::new(inner.span, l), true),
-            _ => return pat_err(span, "parse error in pattern"),
+            other => {
+                let inner = Located::new(inner.span, other);
+                let msg = format!("Parse error in pattern: -{}", crate::pretty::ppr::show_expr(&inner));
+                return Err(ParseError { span, msg, code: 7626 });
+            }
         },
         Expr::ExplicitTuple(args, boxity) => {
             let mut ps = Vec::new();
@@ -128,7 +149,7 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
         Expr::OpApp(l, op, r) => {
             let opn = match op.node {
                 Expr::Var(n) => n,
-                _ => return pat_err(span, "parse error in pattern"),
+                other => return not_pat(&Located::new(span, Expr::OpApp(l, bx(Located::new(op.span, other)), r))),
             };
             // n+k patterns
             if nplusk && opn.node.occ == "+" && opn.node.qual.is_none() {
@@ -143,7 +164,14 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
                 let rp = expr_to_pat(*r, nplusk)?;
                 Pat::Con(opn, ConPatDetails::Infix(bx(lp), bx(rp)))
             } else {
-                return pat_err(span, "parse error in pattern");
+                // GHC prints the operator of a pattern builder by name
+                let msg = format!(
+                    "Parse error in pattern: {} {} {}",
+                    crate::pretty::ppr::show_expr(&l),
+                    crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&opn.node)),
+                    crate::pretty::ppr::show_expr(&r)
+                );
+                return Err(ParseError { span, msg, code: 7626 });
             }
         }
         Expr::ExprWithTySig(inner, sig) => {
@@ -158,7 +186,7 @@ pub fn expr_to_pat(e: LExpr, nplusk: bool) -> PResult<LPat> {
         Expr::UntypedSplice(s) => Pat::Splice(s),
         Expr::EmbTy(t) => Pat::EmbTy(t),
         Expr::PTypeAbs(t) => Pat::Invis(t),
-        _ => return pat_err(span, "parse error in pattern"),
+        other => return not_pat(&Located::new(span, other)),
     };
     Ok(Located::new(span, node))
 }

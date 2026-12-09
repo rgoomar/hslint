@@ -230,8 +230,24 @@ enum LexState {
 #[derive(Clone, Debug)]
 pub struct LexError {
     pub loc: Loc,
+    /// The end of the error's span.
+    pub end: Loc,
     pub file: u32,
     pub msg: String,
+    /// GHC's diagnostic code.
+    pub code: u32,
+}
+
+/// Haskell's `show` for a character.
+pub fn hs_show_char(c: char) -> String {
+    match c {
+        '\'' => "'\\''".to_string(),
+        '"' => "'\"'".to_string(),
+        _ => {
+            let s = crate::pretty::ppr::show_string(&c.to_string());
+            format!("'{}'", &s[1..s.len() - 1])
+        }
+    }
 }
 
 /// The parts of the lexer state that change as tokens are produced, saved
@@ -566,7 +582,21 @@ impl<'a> Lexer<'a> {
     }
 
     fn err<T>(&self, loc: Loc, msg: impl Into<String>) -> Result<T, LexError> {
-        Err(LexError { loc, file: self.file, msg: msg.into() })
+        Err(LexError { loc, end: loc, file: self.file, msg: msg.into(), code: 21231 })
+    }
+
+    fn err_code<T>(&self, loc: Loc, end: Loc, code: u32, msg: impl Into<String>) -> Result<T, LexError> {
+        Err(LexError { loc, end, file: self.file, msg: msg.into(), code })
+    }
+
+    /// GHC's `reportLexError` for a token that does not lex: from the start
+    /// of the token to where lexing failed, naming the character there.
+    fn lex_fail<T>(&self, start: Loc) -> Result<T, LexError> {
+        let here = self.loc();
+        match self.char_at(self.pos) {
+            None => self.err_code(start, here, 21231, "lexical error at end of input"),
+            Some(c) => self.err_code(start, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+        }
     }
 
     fn top_state(&self) -> LexState {
@@ -778,7 +808,7 @@ impl<'a> Lexer<'a> {
         let mut depth = 1;
         loop {
             match self.char_at(self.pos) {
-                None => return self.err(start, "unterminated `{-'"),
+                None => return self.err(start, "unterminated `{-' at end of input"),
                 Some('-') if self.byte_at(self.pos + 1) == b'}' => {
                     self.bump();
                     self.bump();
@@ -902,7 +932,7 @@ impl<'a> Lexer<'a> {
                                 _ => true,
                             };
                         if !ok {
-                            return self.err(self.loc(), "Missing block");
+                            return self.err_code(self.loc(), self.loc(), 16849, "Missing block");
                         }
                         self.pop_state();
                         let start = self.loc();
@@ -1235,7 +1265,7 @@ impl<'a> Lexer<'a> {
             return self.lex_symbol(start, sb);
         }
 
-        self.err(start, format!("lexical error at character {:?}", c))
+        self.err(start, format!("lexical error at character {}", hs_show_char(c)))
     }
 
     fn try_quasiquote(&mut self, start: Loc, sb: usize) -> Result<Option<Token>, LexError> {
@@ -1295,7 +1325,7 @@ impl<'a> Lexer<'a> {
         // Read until "|]"
         loop {
             match self.char_at(self.pos) {
-                None => return self.err(start, "unterminated quasi-quotation"),
+                None => return self.err(start, "unterminated quasi-quotation at end of input"),
                 Some('|') if self.byte_at(self.pos + 1) == b']' => break,
                 Some(_) => {
                     self.bump();
@@ -1703,7 +1733,7 @@ impl<'a> Lexer<'a> {
                     _ => Tok::VarSym(Str::from(s)),
                 },
                 OpWs::Suffix => match s {
-                    "@" => return self.err(start, "Suffix occurrence of @"),
+                    "@" => return self.err_code(start, start, 33856, "Suffix occurrence of @. For an as-pattern, remove the leading whitespace."),
                     "." => Tok::Dot,
                     _ => Tok::VarSym(Str::from(s)),
                 },
@@ -2063,7 +2093,7 @@ impl<'a> Lexer<'a> {
                 let src = Str::from(&self.src[sb..self.pos]);
                 Ok(self.make(Tok::String(src, s), start, sb))
             }
-            None => self.err(start, "lexical error in string/character literal"),
+            None => self.lex_fail(start),
         }
     }
 
@@ -2071,7 +2101,7 @@ impl<'a> Lexer<'a> {
         self.bump_n(3);
         loop {
             match self.char_at(self.pos) {
-                None => return self.err(start, "unterminated multiline string"),
+                None => return self.lex_fail(start),
                 Some('"') if self.src[self.pos..].starts_with("\"\"\"") => {
                     self.bump_n(3);
                     break;

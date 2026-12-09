@@ -16,11 +16,19 @@ use crate::span::{Loc, Span, Str};
 pub struct ParseError {
     pub span: Span,
     pub msg: String,
+    /// GHC's diagnostic code.
+    pub code: u32,
+}
+
+impl ParseError {
+    pub fn new(span: Span, code: u32, msg: impl Into<String>) -> ParseError {
+        ParseError { span, msg: msg.into(), code }
+    }
 }
 
 impl From<LexError> for ParseError {
     fn from(e: LexError) -> ParseError {
-        ParseError { span: Span::point(e.file, e.loc), msg: e.msg }
+        ParseError { span: Span::new(e.file, e.loc, e.end), msg: e.msg, code: e.code }
     }
 }
 
@@ -115,7 +123,7 @@ impl<'a> Parser<'a> {
     }
 
     pub fn err<T>(&self, msg: impl Into<String>) -> PResult<T> {
-        Err(ParseError { span: self.tok.span, msg: msg.into() })
+        Err(ParseError { span: self.tok.span, msg: msg.into(), code: 58481 })
     }
 
     pub fn parse_error_here<T>(&self) -> PResult<T> {
@@ -124,9 +132,10 @@ impl<'a> Parser<'a> {
             return Err(ParseError {
                 span: self.tok.span,
                 msg: "parse error (possibly incorrect indentation or mismatched brackets)".to_string(),
+                code: 58481,
             });
         }
-        Err(ParseError { span: self.tok.span, msg: format!("parse error on input {}", ascii_quotes(&text)) })
+        Err(ParseError { span: self.tok.span, msg: format!("parse error on input {}", ascii_quotes(&text)), code: 58481 })
     }
 
     pub fn expect(&mut self, t: Tok) -> PResult<Token> {
@@ -623,11 +632,7 @@ impl<'a> Parser<'a> {
             let n = self.oqtycon()?;
             return Ok(Located::new(self.span_from(start), IEWrappedName::Type(Anno(start), n)));
         }
-        if *self.t() == Tok::Data {
-            self.advance()?;
-            let n = self.qvarcon_any()?;
-            return Ok(Located::new(self.span_from(start), IEWrappedName::Data(Anno(start), n)));
-        }
+        // GHC 9.12 has no `data` namespace in import and export lists.
         let n = self.qcname()?;
         Ok(Located::new(n.span, IEWrappedName::Name(n)))
     }

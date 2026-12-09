@@ -5,7 +5,7 @@ use crate::ast::Module;
 use crate::cpp::{run_cpp, CppOptions};
 use crate::exts::{Ext, ExtFlags, ExtSet};
 use crate::fixity::{apply_fixities_module, fixities_from_module, Fixity, FixityTable};
-use crate::header::{file_flags, header_flags, BaseFlags};
+use crate::header::{file_flags_at, header_flags_at, BaseFlags};
 use crate::lexer::Comment;
 use crate::parser;
 use crate::span::{Loc, Span};
@@ -66,7 +66,7 @@ pub struct ParseFailure {
 
 /// HLint's `context`: up to five lines around the error line.
 pub fn error_context(line: u32, src: &str) -> String {
-    let lines: Vec<&str> = src.lines().collect();
+    let lines: Vec<&str> = crate::idea::haskell_lines(src);
     let mut padded: Vec<&str> = lines.clone();
     for _ in 0..5 {
         padded.push("");
@@ -114,8 +114,17 @@ pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
 }
 
 fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header::FileFlags, ParseFailure> {
-    let h = header_flags(src);
-    file_flags(base, &h).map_err(|msg| ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), msg, context: src.to_string() })
+    let h = header_flags_at(src);
+    file_flags_at(base, &h).map_err(|(msg, off)| {
+        let (line, col) = offset_loc(src, off);
+        ParseFailure {
+            file: file.to_string(),
+            loc: Loc::new(1, 1),
+            end: Loc::new(1, 1),
+            msg: ghc_error(file, line, col, 46537, &msg),
+            context: src.to_string(),
+        }
+    })
 }
 
 /// Parse a module from source text (already decoded).
@@ -178,7 +187,29 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
         }
         Err(e) => {
             let line = e.span.sl;
-            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &text), msg: e.msg })
+            let msg = ghc_error(file, e.span.sl, e.span.sc, e.code, &e.msg);
+            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &text), msg })
         }
     }
+}
+
+/// The GHC line and column of a byte offset.
+pub fn offset_loc(src: &str, off: usize) -> (u32, u32) {
+    let mut line = 1;
+    let mut col = 1;
+    for c in src[..off.min(src.len())].chars() {
+        if c == '\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col = crate::span::advance_col(col, c);
+        }
+    }
+    (line, col)
+}
+
+/// A GHC error message as `show` of a `SourceError` prints it.
+pub fn ghc_error(file: &str, line: u32, col: u32, code: u32, msg: &str) -> String {
+    let body: Vec<String> = msg.split('\n').map(|l| format!("    {}", l)).collect();
+    format!("{}:{}:{}: error: [GHC-{:05}]\n{}", file, line, col, code, body.join("\n"))
 }

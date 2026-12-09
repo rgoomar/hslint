@@ -6,6 +6,11 @@ use crate::exts::{extension_implies, read_extension, Ext, ExtFlags, ExtSet, Lang
 
 /// The flags found in the header of a file, in order.
 pub fn header_flags(src: &str) -> Vec<String> {
+    header_flags_at(src).into_iter().map(|x| x.0).collect()
+}
+
+/// The header flags, each with the byte offset GHC reports it at.
+pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -64,16 +69,19 @@ pub fn header_flags(src: &str) -> Vec<String> {
         let body = &src[j..end];
         match name.as_str() {
             "language" => {
+                let mut off = j;
                 for e in body.split(',') {
-                    let e = e.trim();
-                    if !e.is_empty() {
-                        out.push(format!("-X{}", e));
+                    let lead = e.len() - e.trim_start().len();
+                    let e2 = e.trim();
+                    if !e2.is_empty() {
+                        out.push((format!("-X{}", e2), off + lead));
                     }
+                    off += e.len() + 1;
                 }
                 i = end + 3;
             }
             "options_ghc" | "options" => {
-                out.extend(to_args(body));
+                out.extend(to_args(body).into_iter().map(|a| (a, i)));
                 i = end + 3;
             }
             "include" | "options_haddock" => {
@@ -225,14 +233,25 @@ pub struct FileFlags {
 /// Apply the header flags of a file on top of the base flags. Returns an
 /// error message for an unsupported extension.
 pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, String> {
+    let at: Vec<(String, usize)> = header.iter().map(|h| (h.clone(), 0)).collect();
+    file_flags_at(base, &at).map_err(|e| e.0)
+}
+
+/// As `file_flags`, with the offset of a bad flag.
+pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<FileFlags, (String, usize)> {
     let mut flags = base.initial();
-    for arg in header {
+    for (arg, off) in header {
         if let Some(x) = arg.strip_prefix("-X") {
             if let Some(l) = Language::read(x) {
                 flags.language = Some(l);
                 continue;
             }
             if let Some(e) = read_extension(x) {
+                // JavaScriptFFI is only supported on the JavaScript and
+                // Wasm backends
+                if e == Ext::JavaScriptFFI {
+                    return Err((format!("Unsupported extension: {}", x), *off));
+                }
                 set_ext(&mut flags, e);
                 continue;
             }
@@ -245,7 +264,7 @@ pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, Stri
             if matches!(x, "Safe" | "Trustworthy" | "Unsafe") {
                 continue;
             }
-            return Err(format!("Unsupported extension: {}", x));
+            return Err((format!("Unsupported extension: {}", x), *off));
         } else if arg == "-cpp" {
             set_ext(&mut flags, Ext::Cpp);
         } else if arg == "-fglasgow-exts" {
