@@ -38,11 +38,12 @@ is byte-identical, including the exit code:
   `scripts/iotests.py`.
 - Every test case embedded in HLint's hint sources (`src/Hint/*.hs`) and
   data files.
-- About 40,000 mutated copies of files from GHC and the production code
+- About 80,000 mutated copies of files from GHC and the production code
   base, with random edits that mostly break them. These check that
   hslint-rs reports the same parse error as HLint: the same message,
   position and layout, and the same choice of error when a file has
-  several.
+  several. Some of the edits keep the code valid but add brackets, `$`
+  and lambdas, which check the hints.
 
 These output modes are all identical: text (plain and coloured), `--json`,
 `--serialise`, `--cc`, `--sarif`, `--report`, `--show`, `--find`,
