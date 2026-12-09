@@ -324,6 +324,10 @@ fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
             vs.extend(b);
         }
     }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for v in &vs {
+        *counts.entry(v.as_str()).or_default() += 1;
+    }
     let template = |lhs: &str, rhs: LExpr| -> LStmt {
         let name = noloc(RdrName::var(lhs));
         let m = Match {
@@ -338,11 +342,8 @@ fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
         if let Stmt::Bind(v, e) = &x.node {
             if let Some(p) = view_pvar(v) {
                 if let Some((_, y)) = from_ret(e) {
-                    let mut others = vs.clone();
-                    if let Some(k) = others.iter().position(|s| s == p) {
-                        others.remove(k);
-                    }
-                    if !vars(&y).contains(p) && !others.iter().any(|s| s == p) {
+                    // `p notElem delete p vs`: p is bound at most once
+                    if !vars(&y).contains(p) && counts.get(p).copied().unwrap_or(0) < 2 {
                         let to = template(p, y.clone());
                         let r = Refactoring::Replace {
                             rtype: RType::Stmt,

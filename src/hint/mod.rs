@@ -678,21 +678,24 @@ pub struct ModEnv {
     pub numeric_underscores: bool,
     pub overloaded_lists: bool,
     pub strict_data: bool,
+    /// A `Strict` LANGUAGE pragma is present.
+    pub strict: bool,
     pub noinline: Vec<String>,
 }
 
 impl ModEnv {
     fn new(ctx: &Ctx) -> ModEnv {
-        let module_exts: Vec<crate::exts::Ext> =
-            crate::pragmas::language_pragma_names(ctx.m).iter().filter_map(|x| crate::exts::read_extension(x)).collect();
+        let names = crate::pragmas::language_pragma_names(ctx.m);
+        let module_exts: Vec<crate::exts::Ext> = names.iter().filter_map(|x| crate::exts::read_extension(x)).collect();
         let has = |e: crate::exts::Ext| ctx.m.configured.contains(&e) || module_exts.contains(&e);
         ModEnv {
             seen_names: naming::seen_names(&ctx.m.module),
             rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
             numeric_underscores: has(crate::exts::Ext::NumericUnderscores),
-            overloaded_lists: crate::pragmas::language_pragma_names(ctx.m).iter().any(|x| x == "OverloadedLists"),
+            overloaded_lists: names.iter().any(|x| x == "OverloadedLists"),
+            strict: names.iter().any(|x| x == "Strict"),
             noinline: unsafe_::no_inline_names(&ctx.m.module),
-            strict_data: crate::pragmas::language_pragma_names(ctx.m)
+            strict_data: names
                 .iter()
                 .filter(|x| ["StrictData", "NoStrictData", "Strict"].contains(&x.as_str()))
                 .last()
@@ -743,7 +746,7 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::Bracket => out.extend(bracket::bracket_hint(ctx, d)),
             Builtin::Lambda => out.extend(lambda::lambda_hint(ctx, d)),
             Builtin::Stutter => out.extend(stutter::stutter_hint(ctx, d)),
-            Builtin::Pattern => out.extend(pattern::pattern_hint(ctx, d)),
+            Builtin::Pattern => out.extend(pattern::pattern_hint(ctx, env, d)),
             Builtin::Monad if !env.rebindable => out.extend(monad::monad_hint(ctx, d)),
             Builtin::List => out.extend(list::list_hint(ctx, env.overloaded_lists, d)),
             Builtin::ListRec => out.extend(listrec::list_rec_hint(ctx, d)),

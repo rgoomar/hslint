@@ -305,9 +305,9 @@ fn universe_pat_skipping<'a>(p: &'a LPat, skip: &std::collections::HashSet<*cons
     }
 }
 
-pub fn pattern_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
+pub fn pattern_hint(ctx: &Ctx, env: &super::ModEnv, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
-    let strict = crate::pragmas::language_pragma_names(ctx.m).iter().any(|x| x == "Strict");
+    let strict = env.strict;
     let pats = as_pattern(d);
     for p in &pats {
         hints(ctx, p, &mut out);
