@@ -38,6 +38,11 @@ is byte-identical, including the exit code:
   `scripts/iotests.py`.
 - Every test case embedded in HLint's hint sources (`src/Hint/*.hs`) and
   data files.
+- About 40,000 mutated copies of files from GHC and the production code
+  base, with random edits that mostly break them. These check that
+  hslint-rs reports the same parse error as HLint: the same message,
+  position and layout, and the same choice of error when a file has
+  several.
 
 These output modes are all identical: text (plain and coloured), `--json`,
 `--serialise`, `--cc`, `--sarif`, `--report`, `--show`, `--find`,
@@ -109,7 +114,7 @@ pretty-printing, so each module follows its Haskell original closely:
 |---|---|
 | `lexer.rs`, `parser/` | GHC's `Lexer.x`, `Parser.y` and `PostProcess.hs`, including the layout algorithm and parse errors |
 | `cpp.rs`, `unlit.rs` | cpphs, which HLint uses for CPP and literate Haskell |
-| `header.rs`, `exts.rs` | GHC's header pragma parsing and extension flags |
+| `header.rs`, `exts.rs`, `ghcflags.rs` | GHC's header pragma parsing, extension flags and `OPTIONS_GHC` flag checking |
 | `fixity.rs` | Re-association of operators with fixities |
 | `pretty/` | GHC's `Outputable` pretty-printer |
 | `unify.rs`, `freevars.rs`, `scope.rs` | HLint's `GHC.Util` modules |
