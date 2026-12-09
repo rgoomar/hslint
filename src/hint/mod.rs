@@ -1,6 +1,7 @@
 //! Running hints over a module: a port of HLint's `Apply` and `Hint.All`.
 
 pub mod bracket;
+pub mod extensions;
 pub mod lambda;
 pub mod matching;
 pub mod naming;
@@ -197,7 +198,11 @@ pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Ide
     }
     module_ideas = merge_ideas(module_ideas, decl_ideas);
     let unsound = unsound_hints(m);
-    let exts: Vec<String> = crate::pragmas::language_pragma_names(m);
+    // `removeRequiresExtensionNotes` looks only at the module's comments
+    let exts: Vec<String> = {
+        let (mc, _) = crate::pragmas::mod_and_first_decl_comments(m);
+        crate::pragmas::language_pragmas(&crate::pragmas::pragmas(&mc)).into_iter().flat_map(|(_, xs)| xs).collect()
+    };
     module_ideas
         .into_iter()
         .filter(|i| !unsound.contains(&i.hint.as_str()))
@@ -553,10 +558,10 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
     let mut out = Vec::new();
     for b in &hints.builtin {
         match b {
+            Builtin::Extensions => out.extend(extensions::extensions_hint(ctx)),
             _ => {}
         }
     }
-    out.extend(Vec::<Idea>::new());
     out
 }
 
