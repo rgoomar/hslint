@@ -56,6 +56,9 @@ for h in ['{-# OPTIONS_GHC -Wno- data orphans #-}', '{-# OPTIONS_GHC -Werror= #-
     cases.append(h + "\nmodule M where\nx = 1\n")
 add("{-# LANGUAGE NoBangPatterns, NoBlockArguments, NoDoAndIfThenElse, NoUnboxedSums #-}\n", ['f (+ x) = 1', 'f !x = 1', 'f (x | ) = 1', 'f = g do { x } y', 'f = if a; then b; else c'])
 add("{-# LANGUAGE RecordWildCards, PatternSynonyms #-}\n", ['x = R { a = 1, }', 'f R { a = 1, } = 1', 'data R = R { a :: Int, }', 'pattern P {a, } = (a, b)', 'pattern P {} = (a, b)'])
+add("", ['{-# LINE 8 "a.hs"[| #-}\nx = 1', '{-# LINE 8 "a.hs" #-}\nx = )', '{-# LINE x "a.hs" #-}\nx = 1', '{-# LINE 8"a.hs" #-}\nx = 1',
+  '{-# LINE 8 "a.hs" -- c\nx = 1', '{-# LINE 8 "a.hs" "b.hs" #-}\nx = )', '{-# LINE 8 "" #-}\nx = )', '{-# LINE 8 "." #-}\nx = (1)', '{-# LINE 8 "./a//b.hs" #-}\nx = (1)'])
+add("{-# LANGUAGE TypeFamilies, TypeFamilyDependencies #-}\n", ['class C a where\n  type Plugh a |c b', 'class C a where\n  type F a :: Type | a -> b', 'type family F a | a -> b'])
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

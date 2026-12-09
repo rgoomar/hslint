@@ -1629,7 +1629,7 @@ impl<'a> Parser<'a> {
             Tok::Family => {
                 self.advance()?;
                 let hdr = self.type_()?;
-                let (result, injectivity) = self.fam_result_sig(true)?;
+                let (result, injectivity) = self.fam_result_sig(true, false)?;
                 let closed = *self.t() == Tok::Where;
                 let info = if closed {
                     self.advance()?;
@@ -1752,7 +1752,10 @@ impl<'a> Parser<'a> {
 
     /// Result signature of a type family: `:: kind`, `= tv`, with an
     /// optional injectivity annotation.
-    fn fam_result_sig(&mut self, allow_tv: bool) -> PResult<(Located<FamilyResultSig>, Option<Located<(LName, Vec<LName>)>>)> {
+    /// `opt_tyfam_kind_sig opt_injective_info`, or for an associated type
+    /// (`assoc`) `opt_at_kind_inj_sig`, where only `= r` comes with (and
+    /// needs) an injectivity annotation.
+    fn fam_result_sig(&mut self, allow_tv: bool, assoc: bool) -> PResult<(Located<FamilyResultSig>, Option<Located<(LName, Vec<LName>)>>)> {
         let start = self.start();
         let result = match self.t() {
             Tok::DColon => {
@@ -1768,7 +1771,11 @@ impl<'a> Parser<'a> {
             _ => Located::new(NO_SPAN, FamilyResultSig::NoSig),
         };
         let mut inj = None;
-        if *self.t() == Tok::Vbar {
+        let tv = matches!(result.node, FamilyResultSig::Tyvar(_));
+        if assoc && tv && *self.t() != Tok::Vbar {
+            return self.parse_error_here();
+        }
+        if *self.t() == Tok::Vbar && (!assoc || tv) {
             let is = self.start();
             self.advance()?;
             let l = self.varid(NameSpace::TvName)?;
@@ -1855,7 +1862,7 @@ impl<'a> Parser<'a> {
             self.eat(&Tok::Family)?;
             let hdr = self.type_()?;
             let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
-            let (result, _) = self.fam_result_sig(false)?;
+            let (result, _) = self.fam_result_sig(false, true)?;
             let span = self.span_from(start);
             return Ok(Located::new(
                 span,
@@ -1890,7 +1897,7 @@ impl<'a> Parser<'a> {
                     self.restore(s2);
                     let hdr = self.type_()?;
                     let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
-                    let (result, injectivity) = self.fam_result_sig(true)?;
+                    let (result, injectivity) = self.fam_result_sig(true, true)?;
                     let span = self.span_from(start);
                     return Ok(Located::new(
                         span,
@@ -1900,7 +1907,7 @@ impl<'a> Parser<'a> {
             }
         }
         let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
-        let (result, injectivity) = self.fam_result_sig(true)?;
+        let (result, injectivity) = self.fam_result_sig(true, true)?;
         let span = self.span_from(start);
         Ok(Located::new(
             span,

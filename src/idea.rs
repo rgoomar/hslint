@@ -146,26 +146,19 @@ pub struct Idea {
     pub refactorings: Vec<Refactoring>,
 }
 
-/// `normalise` from System.FilePath (POSIX), as GHC prints file paths.
+/// `normalise` from System.FilePath (POSIX), as GHC prints file paths:
+/// repeated separators and `.` components go.
 pub fn normalise(path: &str) -> String {
-    if path.is_empty() {
-        return String::new();
+    let rest = path.trim_start_matches('/');
+    let drive = if rest.len() < path.len() { "/" } else { "" };
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    let body = parts.join("/");
+    let mut out = if drive.is_empty() && body.is_empty() { ".".to_string() } else { format!("{}{}", drive, body) };
+    let is_dir = rest.ends_with('/') || rest.ends_with("/.");
+    if is_dir && !rest.is_empty() && !out.ends_with('/') {
+        out.push('/');
     }
-    let absolute = path.starts_with('/');
-    let trailing = path.ends_with('/') && path.len() > 1;
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-    let mut s = String::new();
-    if absolute {
-        s.push('/');
-    }
-    s.push_str(&parts.join("/"));
-    if trailing && !s.ends_with('/') {
-        s.push('/');
-    }
-    if s.is_empty() {
-        s.push('.');
-    }
-    s
+    out
 }
 
 /// GHC's `ppr` for a `SrcSpan`, as `showSrcSpan` prints it.

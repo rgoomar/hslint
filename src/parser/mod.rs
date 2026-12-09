@@ -512,7 +512,7 @@ impl<'a> Parser<'a> {
     // -----------------------------------------------------------------
     // Module
 
-    pub fn parse_module(mut self) -> PResult<ParsedModule> {
+    pub fn parse_module(&mut self) -> PResult<ParsedModule> {
         let file_span_start = Span::point(0, Loc::new(1, 1));
         let mut name = None;
         let mut warning = None;
@@ -1142,10 +1142,14 @@ fn fun_has_args(m: &MatchGroup) -> bool {
     m.alts.node.len() == 1 && !m.alts.node[0].node.pats.node.is_empty()
 }
 
-/// Parse a whole module.
-pub fn parse_module(src: &str, file: &str, exts: ExtSet) -> PResult<ParsedModule> {
-    let p = Parser::new(src, file, exts)?;
-    p.parse_module()
+/// Parse a whole module. An error comes with the name of the file its
+/// span is in (a `LINE` pragma can name another file).
+pub fn parse_module(src: &str, file: &str, exts: ExtSet) -> Result<ParsedModule, (ParseError, String)> {
+    let mut p = Parser::new(src, file, exts).map_err(|e| (e, file.to_string()))?;
+    p.parse_module().map_err(|e| {
+        let name = p.lex.files.get(e.span.file as usize).cloned().unwrap_or_else(|| file.to_string());
+        (e, name)
+    })
 }
 
 /// Parse a standalone expression (GHC's `parseExpression`), as HLint does

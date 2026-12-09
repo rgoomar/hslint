@@ -877,7 +877,7 @@ impl<'a> Lexer<'a> {
                 }
                 match self.classify_pragma() {
                     PragKind::Line(end) => {
-                        self.do_line_pragma(end);
+                        self.do_line_pragma(end)?;
                         continue;
                     }
                     PragKind::Column(end, n) if self.top_state() == LexState::Zero => {
@@ -1860,58 +1860,73 @@ impl<'a> Lexer<'a> {
     }
 
     /// Process a `{-# LINE n "file" #-}` pragma; `w1e` is the end of "LINE".
-    fn do_line_pragma(&mut self, w1e: usize) {
-        let mut r = w1e;
-        while let Some(c) = self.char_at(r) {
-            if is_whitechar(c) {
-                r += c.len_utf8()
-            } else {
-                break;
+    /// GHC's `line_prag2` state reads `@decimal $white_no_nl+ "file"`, then
+    /// `line_prag2a` wants only `#-}` (or `-}`) after whitespace and
+    /// comments.
+    fn do_line_pragma(&mut self, w1e: usize) -> Result<(), LexError> {
+        self.bump_n(w1e - self.pos);
+        self.skip_pragma_white()?;
+        // `@decimal $white_no_nl+ \" [$graphic \ ]* \"`, stuck at the first
+        // character that does not fit
+        let start = self.loc();
+        let sp = self.pos;
+        let mut r = self.pos;
+        let stuck = 'scan: {
+            if !self.byte_at(r).is_ascii_digit() {
+                break 'scan Some(r);
             }
-        }
-        let ds = r;
-        while self.byte_at(r).is_ascii_digit() {
-            r += 1;
-        }
-        let n: u32 = self.src[ds..r].parse().unwrap_or(1);
-        while let Some(c) = self.char_at(r) {
-            if c == ' ' || c == '\t' {
-                r += 1
-            } else {
-                break;
-            }
-        }
-        let mut fname = String::new();
-        if self.byte_at(r) == b'"' {
-            r += 1;
-            let fs = r;
-            // the file name runs to the last quote on the line
-            let line_end = self.src[fs..].find('\n').map(|k| fs + k).unwrap_or(self.src.len());
-            match self.src[fs..line_end].rfind('"') {
-                Some(k) => {
-                    fname = decode_line_file(&self.src[fs..fs + k]);
-                    r = fs + k + 1;
+            while self.byte_at(r).is_ascii_digit() || (self.byte_at(r) == b'_' && {
+                let mut q = r;
+                while self.byte_at(q) == b'_' {
+                    q += 1;
                 }
-                None => {
-                    fname = self.src[fs..line_end].to_string();
-                    r = line_end;
+                self.byte_at(q).is_ascii_digit()
+            }) {
+                r += 1;
+            }
+            let ws = r;
+            while let Some(c) = self.char_at(r).filter(|c| is_white_no_nl(*c)) {
+                r += c.len_utf8();
+            }
+            if r == ws || self.byte_at(r) != b'"' {
+                break 'scan Some(r);
+            }
+            // the file name runs to the last quote that only graphic
+            // characters and spaces lead to
+            let fs = r + 1;
+            let mut q = fs;
+            let mut last = None;
+            while let Some(c) = self.char_at(q) {
+                if c == '"' {
+                    last = Some(q);
+                } else if !(is_graphic(c) || c == ' ') {
+                    break;
                 }
+                q += c.len_utf8();
             }
-        }
-        while let Some(c) = self.char_at(r) {
-            if is_whitechar(c) && c != '\n' {
-                r += c.len_utf8()
-            } else {
-                break;
+            match last {
+                Some(e) => {
+                    r = e + 1;
+                    None
+                }
+                None => Some(q),
             }
+        };
+        if let Some(at) = stuck {
+            self.advance_to(at);
+            let here = self.loc();
+            return match self.char_at(at) {
+                None => self.err_code(start, here, 21231, "lexical error at end of input"),
+                Some(c) => self.err_code(start, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+            };
         }
-        if self.src[r..].starts_with("#-}") {
-            r += 3;
-        } else if self.src[r..].starts_with("-}") {
-            r += 2;
-        }
-        self.bump_n(r - self.pos);
-        let fname = if fname.is_empty() { self.files[self.file as usize].clone() } else { fname };
+        let text = &self.src[sp..r];
+        let digits: String = text.chars().take_while(|c| c.is_ascii_digit() || *c == '_').filter(|c| *c != '_').collect();
+        let n: u32 = digits.parse().unwrap_or(u32::MAX);
+        let q1 = text.find('"').unwrap();
+        let fname = decode_line_file(&text[q1 + 1..text.len() - 1]);
+        self.advance_to(r);
+        // `setLineAndFile`
         let idx = match self.files.iter().position(|f| *f == fname) {
             Some(i) => i,
             None => {
@@ -1920,8 +1935,35 @@ impl<'a> Lexer<'a> {
             }
         };
         self.file = idx as u32;
-        // the line number refers to the following line
         self.line = n.wrapping_sub(1);
+        self.skip_pragma_white()?;
+        if self.src[self.pos..].starts_with("#-}") {
+            self.bump_n(3);
+        } else if self.src[self.pos..].starts_with("-}") {
+            self.bump_n(2);
+        } else {
+            let here = self.loc();
+            return match self.char_at(self.pos) {
+                None => self.err_code(here, here, 21231, "lexical error at end of input"),
+                Some(c) => self.err_code(here, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+            };
+        }
+        Ok(())
+    }
+
+    /// The rules of every lexer state that skip: whitespace other than
+    /// newlines, tabs and comments.
+    fn skip_pragma_white(&mut self) -> Result<(), LexError> {
+        loop {
+            match self.char_at(self.pos) {
+                Some(c) if c == '\t' || is_white_no_nl(c) => {
+                    self.bump();
+                }
+                Some('-') if self.byte_at(self.pos + 1) == b'-' && self.is_line_comment() => self.lex_line_comment(),
+                Some('{') if self.byte_at(self.pos + 1) == b'-' && self.byte_at(self.pos + 2) != b'#' => self.lex_nested_comment(2)?,
+                _ => return Ok(()),
+            }
+        }
     }
 
     fn lex_ident(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
