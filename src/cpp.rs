@@ -1308,6 +1308,39 @@ struct Pass2 {
     crash: Option<&'static str>,
     /// A macro definition did not end.
     incomplete: bool,
+    /// The source position of each line of the input, for `__LINE__` and
+    /// `__FILE__`, and the number of input newlines read so far.
+    lines: Vec<Posn>,
+    newlines: usize,
+}
+
+impl Pass2 {
+    /// The source position of the current input token.
+    fn posn(&self) -> Option<&Posn> {
+        self.newlines.checked_sub(1).and_then(|k| self.lines.get(k))
+    }
+}
+
+/// cpphs's `__DATE__` and `__TIME__`: the current UTC time, formatted
+/// `"%d %b %Y"` or `"%H:%M:%S"` and quoted.
+fn now_utc(date: bool) -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    if !date {
+        return format!("\"{:02}:{:02}:{:02}\"", rem / 3600, rem % 3600 / 60, rem % 60);
+    }
+    // days since 1970-01-01 to a civil date (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    format!("\"{:02} {} {}\"", d, MONTHS[(m - 1) as usize], y)
 }
 
 /// Expansion stops this deep, so that a recursive macro cannot loop.
@@ -1317,6 +1350,14 @@ impl Pass2 {
     fn process(&mut self, ws: Vec<WordStyle>, base: u32, out: &mut String) {
         let mut queue: std::collections::VecDeque<(WordStyle, u32)> = ws.into_iter().map(|w| (w, base)).collect();
         while let Some((w, d)) = queue.pop_front() {
+            // input tokens move the line `__LINE__` gives
+            if d == 0 {
+                self.newlines += match &w {
+                    WordStyle::Other(x) | WordStyle::Ident(x) => x.matches('\n').count(),
+                    WordStyle::Cmd(Some(hd)) => 1 + hd.linebreaks(),
+                    WordStyle::Cmd(None) => 1,
+                };
+            }
             match w {
                 WordStyle::Other(x) => out.push_str(&x),
                 WordStyle::Cmd(None) => out.push('\n'),
@@ -1348,9 +1389,21 @@ impl Pass2 {
                     }
                 }
                 WordStyle::Ident(x) => {
-                    if x == "__FILE__" {
-                        out.push_str(&hs_show_string(&self.file));
-                        continue;
+                    match x.as_str() {
+                        "__FILE__" => {
+                            let f = self.posn().map_or(self.file.clone(), |p| p.file.clone());
+                            out.push_str(&hs_show_string(&f));
+                            continue;
+                        }
+                        "__LINE__" => {
+                            out.push_str(&self.posn().map_or(1, |p| p.line).to_string());
+                            continue;
+                        }
+                        "__DATE__" | "__TIME__" => {
+                            out.push_str(&now_utc(x == "__DATE__"));
+                            continue;
+                        }
+                        _ => {}
                     }
                     let hd = match self.st.get(&x) {
                         None => {
@@ -1444,7 +1497,8 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
         let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
         st.insert(n, hd);
     }
-    let mut p2 = Pass2 { st, file: clean_path(file), crash: None, incomplete: false };
+    let lines = p1.out.iter().map(|(p, _)| p.clone()).collect();
+    let mut p2 = Pass2 { st, file: clean_path(file), crash: None, incomplete: false, lines, newlines: 0 };
     let mut out = String::with_capacity(text.len());
     p2.process(toks, 0, &mut out);
     if let Some(msg) = p2.crash {

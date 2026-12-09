@@ -60,6 +60,8 @@ Known differences:
   working.
 - Where HLint crashes (for example on two files in GHC's testsuite, which
   break GHC's lexer), hslint-rs reports the hints for the file.
+- Where HLint never finishes, because a CPP macro expands to itself
+  (`#define A A`), hslint-rs stops expanding the macro and goes on.
 
 ## Building
 
