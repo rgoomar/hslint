@@ -407,6 +407,23 @@ fn hs_is_alphanum(c: char) -> bool {
     }
 }
 
+/// `setLineAndFile`: the file name of a line pragma, with each backslash
+/// escaping the following character.
+fn decode_line_file(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cs = s.chars();
+    while let Some(c) = cs.next() {
+        if c == '\\' {
+            if let Some(d) = cs.next() {
+                out.push(d);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// GHC's `advanceSrcLoc`.
 fn advance_loc(l: Loc, c: char) -> Loc {
     if c == '\n' {
@@ -963,10 +980,10 @@ impl<'a> Lexer<'a> {
             let digits: String = after_trim.chars().take_while(|c| c.is_ascii_digit()).collect();
             let rest2 = after_trim[digits.len()..].trim_start_matches([' ', '\t']);
             if rest2.starts_with('"') {
-                if let Some(endq) = rest2[1..].find('"') {
+                if let Some(endq) = rest2[1..].rfind('"') {
                     let fname = &rest2[1..1 + endq];
                     let n: u32 = digits.parse().unwrap_or(1);
-                    let fname = fname.to_string();
+                    let fname = decode_line_file(fname);
                     // consume the whole line including newline
                     if line_end < self.src.len() {
                         self.bump_n(line_end + 1 - self.pos);
@@ -1861,12 +1878,17 @@ impl<'a> Lexer<'a> {
         if self.byte_at(r) == b'"' {
             r += 1;
             let fs = r;
-            while r < self.bytes.len() && self.bytes[r] != b'"' && self.bytes[r] != b'\n' {
-                r += 1;
-            }
-            fname = self.src[fs..r].to_string();
-            if self.byte_at(r) == b'"' {
-                r += 1;
+            // the file name runs to the last quote on the line
+            let line_end = self.src[fs..].find('\n').map(|k| fs + k).unwrap_or(self.src.len());
+            match self.src[fs..line_end].rfind('"') {
+                Some(k) => {
+                    fname = decode_line_file(&self.src[fs..fs + k]);
+                    r = fs + k + 1;
+                }
+                None => {
+                    fname = self.src[fs..line_end].to_string();
+                    r = line_end;
+                }
             }
         }
         while let Some(c) = self.char_at(r) {
