@@ -574,7 +574,8 @@ impl<'a> Lexer<'a> {
             ctx: Vec::new(),
             exts,
             last_tok_lam: false,
-            last_tok_span: Span::default(),
+            // GHC's initial previous-token span is a point at (1,1)
+            last_tok_span: Span::point(0, Loc::new(1, 1)),
             comments: Vec::new(),
             nonfatal: Vec::new(),
             in_rule_prag: false,

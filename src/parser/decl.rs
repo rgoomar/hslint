@@ -73,7 +73,7 @@ impl<'a> Parser<'a> {
             | Tok::CompletePrag(_)
             | Tok::SccPrag(_) => self.sig_pragma()?,
             _ => {
-                if !self.starts_aexp() && !matches!(self.t(), Tok::Minus | Tok::Percent) {
+                if !self.starts_aexp() && !matches!(self.t(), Tok::Minus | Tok::Percent | Tok::Static) {
                     return Ok(None);
                 }
                 self.value_decl(ctx)?
