@@ -87,10 +87,12 @@ pub fn ctor_index(e: &Expr) -> u8 {
         Expr::PView(..) => 42,
         Expr::POr(_) => 43,
         Expr::PTypeAbs(_) => 44,
+        Expr::PArrApp(..) => 45,
+        Expr::PArrForm(..) => 46,
     }
 }
 
-const NUM_TAGS: usize = 45;
+const NUM_TAGS: usize = 47;
 const APP_TAG: u8 = 7;
 const OP_TAG: u8 = 9;
 

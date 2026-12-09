@@ -413,6 +413,22 @@ pub fn ppr_expr(e: &Expr) -> Doc {
         Expr::PBang(x) => bs(char('!'), ppr_lexpr(x)),
         Expr::PView(a, b) => hcat(vec![ppr_lexpr(a), t(" -> "), ppr_lexpr(b)]),
         Expr::POr(xs) => fsep(punctuate(char(';'), xs.iter().map(ppr_lexpr).collect())),
+        Expr::PArrApp(f, a, ho, ltr) => {
+            let (l, r) = if *ltr { (f, a) } else { (a, f) };
+            let op = match (ho, ltr) {
+                (false, true) => "-<",
+                (false, false) => ">-",
+                (true, true) => "-<<",
+                (true, false) => ">>-",
+            };
+            hsep(vec![ppr_lexpr(l), t(op), ppr_lexpr(r)])
+        }
+        Expr::PArrForm(op, xs) => {
+            let mut v = vec![t("(|"), ppr_lexpr(op)];
+            v.extend(xs.iter().map(ppr_lexpr));
+            v.push(t("|)"));
+            hsep(v)
+        }
         Expr::PTypeAbs(ty) => bs(char('@'), ppr_ltype(ty)),
     }
 }
@@ -661,6 +677,25 @@ fn ppr_comp(stmts: &[LStmt]) -> Doc {
     interpp_sp_comma(stmts.iter().map(ppr_stmt).collect())
 }
 
+fn ppr_cmd_match(herald: Doc, m: &Located<CmdMatch>) -> Doc {
+    let mut hd = vec![herald];
+    hd.extend(m.node.pats.iter().map(|p| ppr_parend_lpat(APP_PREC, p)));
+    let rhs: Vec<Doc> = m
+        .node
+        .grhss
+        .iter()
+        .map(|g| {
+            let (guards, c) = &g.node;
+            if guards.is_empty() {
+                sp(arrow(), ppr_cmd(c))
+            } else {
+                sep(vec![sp(vbar(), interpp_sp_comma(guards.iter().map(ppr_stmt).collect())), sp(arrow(), ppr_cmd(c))])
+            }
+        })
+        .collect();
+    sep(vec![hsep(hd), nest(2, vcat(rhs))])
+}
+
 fn ppr_cmd(c: &LCmd) -> Doc {
     match &c.node {
         Cmd::Par(c) => parens(ppr_cmd(c)),
@@ -692,7 +727,23 @@ fn ppr_cmd(c: &LCmd) -> Doc {
         ),
         Cmd::If(e, a, b) => sep(vec![hsep(vec![t("if"), nest(2, ppr_lexpr(e)), t("then")]), nest(4, ppr_cmd(a)), t("else"), nest(4, ppr_cmd(b))]),
         Cmd::Let(b, c) => sep(vec![hang(t("let"), 2, ppr_local_binds(b)), hang(t("in"), 2, ppr_cmd(c))]),
-        Cmd::Lam(..) | Cmd::Case(..) | Cmd::ArrForm(..) => t("<cmd>"),
+        Cmd::ArrForm(op, infix, cs) => {
+            let infix_ok = match &op.node {
+                Expr::Var(v) => cs.len() == 2 && (*infix || is_sym_rdr(&v.node)),
+                _ => false,
+            };
+            if let (true, Expr::Var(v)) = (infix_ok, &op.node) {
+                hang(ppr_cmd(&cs[0].node), 4, sep(vec![ppr_infix_occ(&v.node), ppr_cmd(&cs[1].node)]))
+            } else {
+                hang(sp(t("(|"), ppr_lexpr(op)), 4, sp(sep(cs.iter().map(|c| ppr_cmd(&c.node)).collect()), t("|)")))
+            }
+        }
+        Cmd::Lam(_, mg) => vcat(mg.alts.node.iter().map(|m| ppr_cmd_match(char('\\'), m)).collect()),
+        Cmd::Case(e, mg) => hang(
+            hsep(vec![t("case"), ppr_lexpr(e), t("of")]),
+            2,
+            vcat(mg.alts.node.iter().map(|m| ppr_cmd_match(empty(), m)).collect()),
+        ),
     }
 }
 

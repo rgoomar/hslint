@@ -1193,9 +1193,13 @@ fn gather_defined(p: &Posn, st: &SymTab, inp: &str) -> Result<bool, CppError> {
 // Pass 2: macro expansion
 
 fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
-    let mut i = 0;
-    let skip = |ws: &[WordStyle], mut i: usize| -> usize {
-        while let Some(WordStyle::Other(x)) = ws.get(i) {
+    parse_macro_call_at(&|i| ws.get(i))
+}
+
+/// cpphs's `parseMacroCall`, over any sequence of words.
+fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Option<(Vec<Vec<WordStyle>>, usize)> {
+    let skip = |mut i: usize| -> usize {
+        while let Some(WordStyle::Other(x)) = ws(i) {
             if x.chars().all(|c| c.is_whitespace()) {
                 i += 1;
             } else {
@@ -1204,13 +1208,13 @@ fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
         }
         i
     };
-    i = skip(ws, i);
-    match ws.get(i) {
+    let mut i = skip(0);
+    match ws(i) {
         Some(WordStyle::Other(x)) if x == "(" => {}
         _ => return None,
     }
     i += 1;
-    i = skip(ws, i);
+    i = skip(i);
     let mut args: Vec<Vec<WordStyle>> = Vec::new();
     let mut w: Vec<WordStyle> = Vec::new();
     let mut depth = 0;
@@ -1226,7 +1230,8 @@ fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
         w
     };
     loop {
-        match ws.get(i)? {
+        let cur = ws(i)?;
+        match cur {
             WordStyle::Other(x) if x == ")" && depth == 0 => {
                 args.push(trim(w));
                 return Some((args, i + 1));
@@ -1234,18 +1239,18 @@ fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
             WordStyle::Other(x) if x == "," && depth == 0 => {
                 args.push(trim(std::mem::take(&mut w)));
                 i += 1;
-                i = skip(ws, i);
+                i = skip(i);
                 continue;
             }
             WordStyle::Other(x) if x == "(" => {
                 depth += 1;
-                w.push(ws[i].clone());
+                w.push(cur.clone());
             }
             WordStyle::Other(x) if x == ")" => {
                 depth -= 1;
-                w.push(ws[i].clone());
+                w.push(cur.clone());
             }
-            WordStyle::Ident(_) | WordStyle::Other(_) => w.push(ws[i].clone()),
+            WordStyle::Ident(_) | WordStyle::Other(_) => w.push(cur.clone()),
             WordStyle::Cmd(_) => return None,
         }
         i += 1;
@@ -1255,13 +1260,15 @@ fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
 struct Pass2 {
     st: SymTab,
     file: String,
-    depth: usize,
 }
 
+/// Expansion stops this deep, so that a recursive macro cannot loop.
+const MAX_EXPANSION_DEPTH: u32 = 200;
+
 impl Pass2 {
-    fn process(&mut self, ws: Vec<WordStyle>, out: &mut String) {
-        let mut queue: std::collections::VecDeque<WordStyle> = ws.into();
-        while let Some(w) = queue.pop_front() {
+    fn process(&mut self, ws: Vec<WordStyle>, base: u32, out: &mut String) {
+        let mut queue: std::collections::VecDeque<(WordStyle, u32)> = ws.into_iter().map(|w| (w, base)).collect();
+        while let Some((w, d)) = queue.pop_front() {
             match w {
                 WordStyle::Other(x) => out.push_str(&x),
                 WordStyle::Cmd(None) => out.push('\n'),
@@ -1293,7 +1300,7 @@ impl Pass2 {
                         }
                         Some(hd) => hd.clone(),
                     };
-                    if self.depth > 1000 {
+                    if d > MAX_EXPANSION_DEPTH {
                         out.push_str(&x);
                         continue;
                     }
@@ -1301,20 +1308,18 @@ impl Pass2 {
                         HashDefine::SymbolReplacement { replacement, .. } => {
                             let r: String = replacement.chars().filter(|c| *c != '\n').collect();
                             let toks = tokenise(true, true, false, &r);
-                            self.depth += 1;
                             for t in toks.into_iter().rev() {
-                                queue.push_front(t);
+                                queue.push_front((t, d + 1));
                             }
                         }
                         HashDefine::MacroExpansion { arguments, expansion, .. } => {
-                            let rest: Vec<WordStyle> = queue.iter().cloned().collect();
-                            match parse_macro_call(&rest) {
+                            let call = parse_macro_call_at(&|i| queue.get(i).map(|x| &x.0));
+                            match call {
                                 Some((args, used)) if args.len() == arguments.len() => {
                                     let mut args2 = Vec::new();
                                     for a in args {
                                         let mut s = String::new();
-                                        self.depth += 1;
-                                        self.process(a, &mut s);
+                                        self.process(a, d + 1, &mut s);
                                         args2.push(s);
                                     }
                                     for _ in 0..used {
@@ -1322,9 +1327,8 @@ impl Pass2 {
                                     }
                                     let e = expand_macro(&arguments, &expansion, &args2, false);
                                     let toks = tokenise(true, true, false, &e);
-                                    self.depth += 1;
                                     for t in toks.into_iter().rev() {
-                                        queue.push_front(t);
+                                        queue.push_front((t, d + 1));
                                     }
                                 }
                                 _ => out.push_str(&x),
@@ -1381,9 +1385,9 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
         let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
         st.insert(n, hd);
     }
-    let mut p2 = Pass2 { st, file: clean_path(file), depth: 0 };
+    let mut p2 = Pass2 { st, file: clean_path(file) };
     let mut out = String::with_capacity(text.len());
-    p2.process(toks, &mut out);
+    p2.process(toks, 0, &mut out);
     // safetail: drop the leading "\n"
     let out = if let Some(s) = out.strip_prefix('\n') { s.to_string() } else { out };
     // dropLine: drop the first line if it is a LINE pragma

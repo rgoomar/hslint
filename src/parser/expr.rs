@@ -103,6 +103,19 @@ impl<'a> Parser<'a> {
         }
         let e = if infix2 { self.infixexp2()? } else { self.infixexp(false)? };
         match self.t() {
+            Tok::LArrowTail | Tok::RArrowTail | Tok::LLArrowTail | Tok::RRArrowTail => {
+                let (ho, ltr) = match self.t() {
+                    Tok::LArrowTail => (false, true),
+                    Tok::RArrowTail => (false, false),
+                    Tok::LLArrowTail => (true, true),
+                    _ => (true, false),
+                };
+                self.advance()?;
+                let r = self.exp()?;
+                let span = self.span_from(start);
+                let (f, a) = if ltr { (e, r) } else { (r, e) };
+                Ok(Located::new(span, Expr::PArrApp(bx(f), bx(a), ho, ltr)))
+            }
             Tok::DColon => {
                 self.advance()?;
                 let t = self.ctype()?;
@@ -734,6 +747,17 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(t.span, Expr::Var(Located::new(t.span, n))))
             }
             Tok::OParen => self.paren_expr(),
+            Tok::OParenBar => {
+                // `(| aexp cmdargs |)`
+                self.advance()?;
+                let op = self.aexp()?;
+                let mut args = Vec::new();
+                while *self.t() != Tok::CParenBar {
+                    args.push(self.aexp()?);
+                }
+                self.advance()?;
+                Ok(Located::new(self.span_from(start), Expr::PArrForm(bx(op), args)))
+            }
             Tok::OBrack => self.list_expr(),
             Tok::OUbxParen => self.unboxed_expr(),
             Tok::Underscore => {

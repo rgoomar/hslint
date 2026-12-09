@@ -166,7 +166,19 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
         };
         ff = read_pragmas(&flags.base, file, &text)?;
     }
-    let text = if file.ends_with(".lhs") { crate::unlit::unlit(file, &text) } else { text };
+    // `takeExtension file == ".lhs"`; the error context shows the text
+    // before unlit
+    let pre = text;
+    let text = if file.ends_with(".lhs") {
+        match crate::unlit::unlit(file, &pre) {
+            Ok(t) => t,
+            Err(msg) => {
+                return Err(ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), context: error_context(1, &pre), msg })
+            }
+        }
+    } else {
+        pre.clone()
+    };
     match parser::parse_module(&text, file, ff.exts) {
         Ok(pm) => {
             let mut module = pm.module;
@@ -188,7 +200,7 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
         Err(e) => {
             let line = e.span.sl;
             let msg = ghc_error(file, e.span.sl, e.span.sc, e.code, &e.msg);
-            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &text), msg })
+            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &pre), msg })
         }
     }
 }

@@ -245,26 +245,58 @@ pub fn is_fun_lhs(e: &LExpr) -> Option<FunLhs> {
 
 pub fn expr_to_cmd(e: LExpr) -> PResult<LCmd> {
     let span = e.span;
+    let top = |c: LExpr| -> PResult<LCmdTop> {
+        let s = c.span;
+        Ok(Located::new(s, bx(expr_to_cmd(c)?)))
+    };
     let node = match e.node {
+        Expr::PArrApp(f, a, ho, ltr) => Cmd::ArrApp(f, a, ho, ltr),
+        Expr::PArrForm(op, args) => {
+            let mut cs = Vec::new();
+            for a in args {
+                cs.push(top(a)?);
+            }
+            Cmd::ArrForm(op, false, cs)
+        }
+        Expr::OpApp(l, op, r) => Cmd::ArrForm(op, true, vec![top(*l)?, top(*r)?]),
         Expr::App(f, a) => Cmd::App(bx(expr_to_cmd(*f)?), a),
         Expr::Par(inner) => Cmd::Par(bx(expr_to_cmd(*inner)?)),
         Expr::If(c, t, f) => Cmd::If(c, bx(expr_to_cmd(*t)?), bx(expr_to_cmd(*f)?)),
         Expr::Let(b, body) => Cmd::Let(b, bx(expr_to_cmd(*body)?)),
-        Expr::Do(_, stmts, _) => {
-            let mut v = Vec::new();
-            for s in stmts.node {
-                let sspan = s.span;
-                let c = match s.node {
-                    Stmt::Body(e) => CmdStmt::Body(expr_to_cmd(e)?),
-                    Stmt::Bind(p, e) => CmdStmt::Bind(p, expr_to_cmd(e)?),
-                    Stmt::Let(b) => CmdStmt::Let(b),
-                    _ => return pat_err(sspan, "parse error in command"),
-                };
-                v.push(Located::new(sspan, c));
-            }
-            Cmd::Do(Located::new(stmts.span, v))
-        }
+        Expr::Lam(v, mg) => Cmd::Lam(v, cmd_mg(mg)?),
+        Expr::Case(scrut, mg) => Cmd::Case(scrut, cmd_mg(mg)?),
+        Expr::Do(_, stmts, _) => Cmd::Do(Located::new(stmts.span, cmd_stmts(stmts.node)?)),
         _ => return pat_err(span, "parse error in command"),
     };
     Ok(Located::new(span, node))
+}
+
+fn cmd_stmts(stmts: Vec<LStmt>) -> PResult<Vec<LCmdStmt>> {
+    let mut v = Vec::new();
+    for s in stmts {
+        let sspan = s.span;
+        let c = match s.node {
+            Stmt::Body(e) | Stmt::Last(e) => CmdStmt::Body(expr_to_cmd(e)?),
+            Stmt::Bind(p, e) => CmdStmt::Bind(p, expr_to_cmd(e)?),
+            Stmt::Let(b) => CmdStmt::Let(b),
+            Stmt::Rec(ss) => CmdStmt::Rec(cmd_stmts(ss.node)?),
+            _ => return pat_err(sspan, "parse error in command"),
+        };
+        v.push(Located::new(sspan, c));
+    }
+    Ok(v)
+}
+
+fn cmd_mg(mg: MatchGroup) -> PResult<CmdMatchGroup> {
+    let mut alts = Vec::new();
+    for m in mg.alts.node {
+        let mspan = m.span;
+        let mut grhss = Vec::new();
+        for g in m.node.grhss.grhss {
+            let gspan = g.span;
+            grhss.push(Located::new(gspan, (g.node.guards, expr_to_cmd(g.node.body)?)));
+        }
+        alts.push(Located::new(mspan, CmdMatch { pats: m.node.pats.node, grhss, binds: m.node.grhss.binds }));
+    }
+    Ok(CmdMatchGroup { alts: Located::new(mg.alts.span, alts) })
 }

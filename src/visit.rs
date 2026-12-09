@@ -320,6 +320,16 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: &'a LExpr) {
             }
         }
         Expr::PTypeAbs(t) => v.visit_type(t),
+        Expr::PArrApp(a, b, _, _) => {
+            v.visit_expr(a);
+            v.visit_expr(b);
+        }
+        Expr::PArrForm(a, xs) => {
+            v.visit_expr(a);
+            for x in xs {
+                v.visit_expr(x);
+            }
+        }
     }
 }
 
@@ -329,7 +339,7 @@ pub fn walk_cmd<'a, V: Visitor<'a>>(v: &mut V, c: &'a LCmd) {
             v.visit_expr(a);
             v.visit_expr(b);
         }
-        Cmd::ArrForm(e, cs) => {
+        Cmd::ArrForm(e, _, cs) => {
             v.visit_expr(e);
             for c in cs {
                 walk_cmd(v, &c.node);
@@ -350,6 +360,7 @@ pub fn walk_cmd<'a, V: Visitor<'a>>(v: &mut V, c: &'a LCmd) {
                     }
                     walk_cmd(v, &g.node.1);
                 }
+                v.visit_local_binds(&m.node.binds);
             }
         }
         Cmd::Par(c) => walk_cmd(v, c),
@@ -365,6 +376,7 @@ pub fn walk_cmd<'a, V: Visitor<'a>>(v: &mut V, c: &'a LCmd) {
                     }
                     walk_cmd(v, &g.node.1);
                 }
+                v.visit_local_binds(&m.node.binds);
             }
         }
         Cmd::If(e, a, b) => {
@@ -376,18 +388,20 @@ pub fn walk_cmd<'a, V: Visitor<'a>>(v: &mut V, c: &'a LCmd) {
             v.visit_local_binds(b);
             walk_cmd(v, c);
         }
-        Cmd::Do(stmts) => {
-            for s in &stmts.node {
-                match &s.node {
-                    CmdStmt::Bind(p, c) => {
-                        v.visit_pat(p);
-                        walk_cmd(v, c);
-                    }
-                    CmdStmt::Body(c) => walk_cmd(v, c),
-                    CmdStmt::Let(b) => v.visit_local_binds(b),
-                    CmdStmt::Rec(_) => {}
-                }
+        Cmd::Do(stmts) => walk_cmd_stmts(v, &stmts.node),
+    }
+}
+
+fn walk_cmd_stmts<'a, V: Visitor<'a>>(v: &mut V, stmts: &'a [LCmdStmt]) {
+    for s in stmts {
+        match &s.node {
+            CmdStmt::Bind(p, c) => {
+                v.visit_pat(p);
+                walk_cmd(v, c);
             }
+            CmdStmt::Body(c) => walk_cmd(v, c),
+            CmdStmt::Let(b) => v.visit_local_binds(b),
+            CmdStmt::Rec(ss) => walk_cmd_stmts(v, ss),
         }
     }
 }
@@ -990,7 +1004,7 @@ fn cmd_mut<V: MutVisitor>(v: &mut V, c: &mut LCmd) {
             v.visit_expr(a);
             v.visit_expr(b);
         }
-        Cmd::ArrForm(e, cs) => {
+        Cmd::ArrForm(e, _, cs) => {
             v.visit_expr(e);
             for c in cs.iter_mut() {
                 cmd_mut(v, &mut c.node);
@@ -1168,6 +1182,16 @@ pub fn walk_expr_mut<V: MutVisitor>(v: &mut V, e: &mut LExpr) {
         }
         Expr::PAs(_, x) | Expr::PLazy(x) | Expr::PBang(x) => v.visit_expr(x),
         Expr::POr(xs) => {
+            for x in xs.iter_mut() {
+                v.visit_expr(x);
+            }
+        }
+        Expr::PArrApp(a, b, _, _) => {
+            v.visit_expr(a);
+            v.visit_expr(b);
+        }
+        Expr::PArrForm(a, xs) => {
+            v.visit_expr(a);
             for x in xs.iter_mut() {
                 v.visit_expr(x);
             }

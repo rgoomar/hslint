@@ -266,6 +266,11 @@ pub enum Expr {
     PView(Box<LExpr>, Box<LExpr>),
     POr(Vec<LExpr>),
     PTypeAbs(LType),
+    /// An arrow application `f -< x` (function, argument, higher order,
+    /// left to right), valid only as a command.
+    PArrApp(Box<LExpr>, Box<LExpr>, bool, bool),
+    /// A banana bracket `(| e cmd ... |)`, valid only as a command.
+    PArrForm(Box<LExpr>, Vec<LExpr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -326,7 +331,8 @@ pub type LCmd = Located<Cmd>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     ArrApp(Box<LExpr>, Box<LExpr>, bool, bool), // f -< arg; higher order?; left to right?
-    ArrForm(Box<LExpr>, Vec<LCmdTop>),
+    /// The operator or function, whether it was infix, and the commands.
+    ArrForm(Box<LExpr>, bool, Vec<LCmdTop>),
     App(Box<LCmd>, Box<LExpr>),
     Lam(LamVariant, CmdMatchGroup),
     Par(Box<LCmd>),

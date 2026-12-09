@@ -111,6 +111,7 @@ const BOOL_FLAGS: &[(&str, Option<char>)] = &[
     ("refactor", None),
     ("help", Some('?')),
     ("version", Some('V')),
+    ("dump-cpp", None),
     ("quiet", Some('q')),
     ("verbose", Some('v')),
 ];
@@ -580,6 +581,19 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if let Some(f) = args.iter().position(|a| a == "--dump-cpp").and_then(|k| args.get(k + 1)) {
+        let src = std::fs::read_to_string(f).unwrap_or_default();
+        let opts = CppOptions {
+            defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), "908".into())],
+            includes: vec![],
+            ansi: false,
+        };
+        match crate::cpp::run_cpp(&opts, f, &src) {
+            Ok(r) => print!("{}", r.text),
+            Err(e) => eprintln!("{:?}", e.msg),
+        }
+        return 0;
+    }
     if cmd.help {
         print!("{}", HELP);
         return 0;
@@ -632,7 +646,7 @@ pub fn run(args: Vec<String>) -> i32 {
         vec![Severity::Ignore]
     };
     let keep = |i: &Idea| !filtered.contains(&i.severity) && (cmd.only.is_empty() || cmd.only.contains(&i.hint));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(64 * 1024 * 1024).build().expect("thread pool");
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(1024 * 1024 * 1024).build().expect("thread pool");
     let results: Vec<Vec<Idea>> = pool.install(|| {
         use rayon::prelude::*;
         let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();

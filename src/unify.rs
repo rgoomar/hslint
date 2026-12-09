@@ -366,6 +366,16 @@ impl Flat for Expr {
                 b.flat(o)
             }
             Expr::POr(xs) => xs.flat(o),
+            Expr::PArrApp(a, b, h, l) => {
+                a.flat(o);
+                b.flat(o);
+                h.flat(o);
+                l.flat(o)
+            }
+            Expr::PArrForm(a, xs) => {
+                a.flat(o);
+                xs.flat(o)
+            }
         }
     }
 }
