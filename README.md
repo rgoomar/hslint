@@ -6,26 +6,73 @@ replacement for it: it reads the same `.hlint.yaml` files, takes the same
 command-line flags, and prints the same hints, byte for byte, in every
 output format.
 
+The HLint that hslint-rs matches is the
+[rgoomar fork](https://github.com/rgoomar/hlint) of HLint 3.10. The fork
+is HLint's `master` branch at commit `1cc19085` (28 commits after the 3.10
+release) with performance work, crash fixes and some hint fixes. Compared
+with the 3.10 release on Hackage, the fork and hslint-rs have the newer
+"Redundant module qualifier" hint and the changes to "Avoid lambda",
+"Use unless", "Eta reduce" and "Functor law". On GHC's `compiler/`, the
+3.10 release reports 9,074 ideas and hslint-rs 9,332, of which 9,064 are
+the same.
+
 ## Speed
 
-Wall-clock times on an Apple M5 Max (18 cores). Each pair of runs produces
-identical output.
+Wall-clock times on an Apple M5 Max (18 cores) for three linters: the HLint
+3.10 release from Hackage, the rgoomar fork, and hslint-rs. The fork and
+hslint-rs produce identical output. The release lints the same files but
+reports slightly different ideas, as described above. Most times are the
+median of three runs. Runs that take more than 40 seconds were run once.
 
-| Code base | Files | HLint 3.10 | hslint-rs | Speed-up |
-|---|---:|---:|---:|---:|
-| GHC `compiler/`, one thread (`-j1`) | 863 | 18.2 s | 2.3 s | 8x |
-| GHC `compiler/`, `-j10` | 863 | 3.3 s | 0.5 s | 6x |
-| GHC `testsuite/`, `-j10` | 11,851 | 80 s | 1.6 s | 50x |
-| A 46,000-file production code base, default threads | 46,321 | 63 s | 4.6 s | 14x |
+| Code base | Files | HLint 3.10 release | rgoomar fork | hslint-rs | Speed-up on the release | Speed-up on the fork |
+|---|---:|---:|---:|---:|---:|---:|
+| GHC `compiler/`, one thread (`-j1`) | 863 | 147 s | 18.5 s | 2.1 s | 69x | 9x |
+| GHC `compiler/`, `-j10` | 863 | 25.8 s | 3.5 s | 0.56 s | 46x | 6x |
+| GHC `testsuite/`, `-j10` | 11,851 | 159 s (1) | 77 s | 1.7 s | 96x | 47x |
+| A production code base, `-j10` | 46,321 | 460 s | 48 s | 7.4 s | 62x | 6.5x |
+| A production code base, default threads (2) | 46,321 | | 64 s | 7.0 s | | 9x |
 
-Peak memory on GHC `compiler/` with `-j10` is 212 MB, against 958 MB for
-HLint.
+(1) Without the 25 files that stop the release with an exception: 19 files
+that are not UTF-8 and 6 files that reach an `#error` directive. The fork
+and hslint-rs report these files as parse errors.
 
-## Compatibility
+(2) The fork and hslint-rs use one thread for each processor by default.
+The release uses one thread by default, as in the first row.
 
-The output is checked against HLint 3.10 (the
-[rgoomar fork](https://github.com/rgoomar/hlint)) on these inputs. Each one
-is byte-identical, including the exit code:
+Peak memory:
+
+| Code base | HLint 3.10 release | rgoomar fork | hslint-rs |
+|---|---:|---:|---:|
+| GHC `compiler/`, `-j10` | 1,698 MB | 1,004 MB | 226 MB |
+| GHC `testsuite/`, `-j10` | 2,781 MB | 1,463 MB | 1,252 MB |
+| A production code base, `-j10` | 2,340 MB | 1,359 MB | 320 MB |
+
+The binaries were the Nix builds of HLint 3.10 (GHC 9.10.1,
+`ghc-lib-parser` 9.12.1.20250105), run without the wrapper script, and
+hslint-rs built with `cargo build --release`. The production code base was
+linted with its own `.hlint.yaml` and 40 extra hint files.
+
+## GHC versions
+
+Like HLint, hslint-rs does not use your GHC. It parses with its own port
+of GHC 9.12.1's parser, the one in HLint 3.10, so the GHC version only
+matters for the syntax that your code uses.
+[GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md) explains this in detail.
+
+| GHC | hslint-rs | HLint 3.10 |
+|---|---|---|
+| 9.10 | Supported | Supported |
+| 9.12 | Supported | Supported |
+| 9.14 | Code that uses syntax new in GHC 9.14 is a parse error (for example `import splice M`) | The same parsing, but HLint 3.10 cannot be built with GHC 9.14 |
+
+hslint-rs has no dependency on a GHC installation, so one binary works
+with every GHC version. CPP sees `__GLASGOW_HASKELL__` as `910`, as in the
+HLint 3.10 builds.
+
+## Compatibility with HLint
+
+The output is checked against the rgoomar fork of HLint 3.10 on these
+inputs. Each one is byte-identical, including the exit code:
 
 - All of GHC's source tree: `compiler/`, `libraries/`, `utils/`,
   `hadrian/`, `nofib/` and `testsuite/` (about 17,500 files, including
@@ -59,8 +106,19 @@ Known differences:
 - `--version` names hslint-rs. `--numeric-version` prints the HLint
   version that is implemented, `3.10`, so that tools that check it keep
   working.
-- Where HLint crashes (for example on two files in GHC's testsuite, which
-  break GHC's lexer), hslint-rs reports the hints for the file.
+- HLint 3.10 stops the whole run with an exception on two kinds of string
+  that GHC 9.12.1's lexer cannot handle. GHC 9.12.3 fixed both, and
+  hslint-rs lints these files as GHC 9.12.3 would. Other files are not
+  affected. GHC's testsuite has one file of each kind:
+  - `parser/should_run/T25609.hs` has multiline strings in which `{-`
+    comes right after a quote, as in `"""{-"""`. HLint fails with
+    `alex rule requiring context was invoked by alexScan`
+    ([GHC #25609](https://gitlab.haskell.org/ghc/ghc/-/issues/25609)).
+  - `parser/should_run/T25937.hs` has the escape `\^\` followed by a
+    space, as in `"\^\ "`. HLint panics with `gap unexpectedly ended`
+    ([GHC #25937](https://gitlab.haskell.org/ghc/ghc/-/issues/25937)).
+
+  [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-912) gives the causes.
 - Where HLint never finishes, because a CPP macro expands to itself
   (`#define A A`), hslint-rs stops expanding the macro and goes on.
 
@@ -136,7 +194,7 @@ linting files in parallel.
 mise exec -- cargo test --release
 ```
 
-runs three test suites that need nothing but this repository:
+runs four test suites that need nothing but this repository:
 
 - `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
   copied from HLint) and checks the output against HLint's expectations.
@@ -147,6 +205,9 @@ runs three test suites that need nothing but this repository:
   `scripts/mk_parse_error_cases.py`) and compares the JSON output with
   HLint's. It covers which error GHC reports first, the error positions
   and the message layout.
+- `tests/lexer_crashes.rs` lints the two kinds of file on which HLint 3.10
+  crashes (`tests/lexer_crashes/inputs/`). HLint has no output for these,
+  so the expected output was checked by hand.
 
 The `scripts/` directory has the comparison tools used during
 development. They expect a reference HLint 3.10 binary (the path is set
