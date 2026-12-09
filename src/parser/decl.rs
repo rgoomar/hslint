@@ -1201,7 +1201,7 @@ impl<'a> Parser<'a> {
             if *self.t() == Tok::Where {
                 self.advance()?;
                 let (cs, _) = self.block(|p| {
-                    if matches!(p.t(), Tok::ConId(_) | Tok::OParen | Tok::QConId(..)) { p.gadt_constr().map(Some) } else { Ok(None) }
+                    if matches!(p.t(), Tok::ConId(_) | Tok::OParen | Tok::QConId(..) | Tok::OBrack | Tok::OUbxParen) { p.gadt_constr().map(Some) } else { Ok(None) }
                 })?;
                 cons = cs;
             }
@@ -1577,11 +1577,42 @@ impl<'a> Parser<'a> {
                 let n = match self.t().clone() {
                     Tok::ConSym(s) => RdrName::unqual(&s, NameSpace::Data),
                     Tok::Colon => RdrName::exact(":", NameSpace::Data),
+                    Tok::CParen => {
+                        self.advance()?;
+                        return Ok(Located::new(self.span_from(start), RdrName::exact("()", NameSpace::Data)));
+                    }
+                    // `sysdcon_nolist`: `(,,)`
+                    Tok::Comma => {
+                        let mut n = 0;
+                        while *self.t() == Tok::Comma {
+                            self.advance()?;
+                            n += 1;
+                        }
+                        self.expect(Tok::CParen)?;
+                        return Ok(Located::new(self.span_from(start), RdrName::exact(&format!("({})", ",".repeat(n)), NameSpace::Data)));
+                    }
                     _ => return self.parse_error_here(),
                 };
                 self.advance()?;
                 self.expect(Tok::CParen)?;
                 Ok(Located::new(self.span_from(start), n))
+            }
+            // `sysdcon`: `[]` and unboxed tuple constructors
+            Tok::OBrack => {
+                self.advance()?;
+                self.expect(Tok::CBrack)?;
+                Ok(Located::new(self.span_from(start), RdrName::exact("[]", NameSpace::Data)))
+            }
+            Tok::OUbxParen => {
+                self.advance()?;
+                let mut n = 0;
+                while *self.t() == Tok::Comma {
+                    self.advance()?;
+                    n += 1;
+                }
+                self.expect(Tok::CUbxParen)?;
+                let name = if n == 0 { "(##)".to_string() } else { format!("(#{}#)", ",".repeat(n)) };
+                Ok(Located::new(self.span_from(start), RdrName::exact(&name, NameSpace::Data)))
             }
             _ => self.parse_error_here(),
         }

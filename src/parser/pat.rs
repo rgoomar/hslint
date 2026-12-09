@@ -354,7 +354,7 @@ fn pat_build(e: &LExpr, b: &mut B) -> PResult<()> {
                 None => text("%1 ->"),
                 Some(m) => beside_sp(beside(text("%"), ppr_lexpr(m)), text("->")),
             };
-            err(span, 32181, type_syntax_in_pat("function arrow", beside_sp(beside_sp(ppr_lexpr(a), arr), ppr_lexpr(b))))
+            err(span, 32181, type_syntax_in_pat("function arrow", beside_sp(beside_sp(ppr_pat_builder(a), arr), ppr_pat_builder(b))))
         }
         Expr::ForAll(tele, body) => {
             let d = crate::pretty::doc::beside_sp(crate::pretty::ppr::ppr_forall_tele(tele), crate::pretty::ppr::ppr_lexpr(body));
