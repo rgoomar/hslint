@@ -22,6 +22,7 @@ pub mod pretty;
 pub mod report;
 pub mod scope;
 pub mod span;
+pub mod summary;
 pub mod unify;
 pub mod unlit;
 pub mod visit;

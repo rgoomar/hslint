@@ -97,12 +97,6 @@ fn count_unqual_occ(e: &LExpr, x: &str) -> usize {
                 self.1 += 1;
             }
         }
-        fn visit_expr(&mut self, e: &'a LExpr) {
-            if let Expr::Var(n) = &e.node {
-                self.visit_name(n);
-            }
-            crate::visit::walk_expr(self, e)
-        }
     }
     let mut c = C(x, 0);
     crate::visit::Visitor::visit_expr(&mut c, e);

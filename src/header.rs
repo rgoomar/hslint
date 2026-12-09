@@ -9,6 +9,15 @@ pub fn header_flags(src: &str) -> Vec<String> {
     header_flags_at(src).into_iter().map(|x| x.0).collect()
 }
 
+/// A header flag: the flag, the byte offset GHC reports it at, and whether
+/// it came from a `LANGUAGE` pragma (rather than `OPTIONS_GHC`).
+pub type HeaderFlag = (String, usize, bool);
+
+/// Drop the origin of header flags.
+fn untag(xs: Vec<HeaderFlag>) -> Vec<(String, usize)> {
+    xs.into_iter().map(|(a, b, _)| (a, b)).collect()
+}
+
 /// An error reading a header pragma: the GHC code, the message and the
 /// byte offset it is reported at.
 pub struct HeaderError {
@@ -19,11 +28,11 @@ pub struct HeaderError {
 
 /// The header flags, each with the byte offset GHC reports it at.
 pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
-    header_flags_checked(src).0
+    untag(header_flags_checked(src).0)
 }
 
 /// The header flags up to the first pragma GHC cannot read, and that error.
-pub fn header_flags_checked(src: &str) -> (Vec<(String, usize)>, Option<HeaderError>) {
+pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>) {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -97,7 +106,7 @@ pub fn header_flags_checked(src: &str) -> (Vec<(String, usize)>, Option<HeaderEr
         match name.as_str() {
             "options_ghc" | "options" => {
                 match to_args(body) {
-                    Some(args) => out.extend(args.into_iter().map(|a| (a, i))),
+                    Some(args) => out.extend(args.into_iter().map(|a| (a, i, false))),
                     None => {
                         let msg = format!(
                             "Error while parsing OPTIONS_GHC pragma.\nExpecting whitespace-separated list of GHC options.\n  E.g. {{-# OPTIONS_GHC -Wall -O2 #-}}\nInput was: {}",
@@ -131,7 +140,7 @@ pub fn header_flags_checked(src: &str) -> (Vec<(String, usize)>, Option<HeaderEr
 /// The items of a LANGUAGE pragma whose name ends at `j` (the pragma starts
 /// at `start`), and the offset after it; or the offset of the token GHC
 /// fails at.
-fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<(String, usize)>, usize), usize> {
+fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>, usize), usize> {
     let b = src.as_bytes();
     let mut p = j;
     let mut last_tok = start;
@@ -190,7 +199,7 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<(String, usi
                 if !is_conid {
                     return Err(p);
                 }
-                items.push((format!("-X{}", word), p));
+                items.push((format!("-X{}", word), p, true));
                 last_tok = p;
                 p = q;
             }
@@ -347,7 +356,7 @@ pub struct FileFlags {
 /// Apply the header flags of a file on top of the base flags. Returns an
 /// error message for an unsupported extension.
 pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, String> {
-    let at: Vec<(String, usize)> = header.iter().map(|h| (h.clone(), 0)).collect();
+    let at: Vec<HeaderFlag> = header.iter().map(|h| (h.clone(), 0, true)).collect();
     file_flags_at(base, &at).map_err(|e| match e {
         FlagError::Unsupported(m, _) => m,
         FlagError::Safe(xs) => xs.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("\n"),
@@ -364,12 +373,12 @@ pub enum FlagError {
 }
 
 /// As `file_flags`, with the offset of a bad flag.
-pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<FileFlags, FlagError> {
+pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlags, FlagError> {
     let mut flags = base.initial();
     // `combineSafeFlags`
     let mut safe_mode: Option<&str> = None;
     let mut safe_errs = Vec::new();
-    for (arg, off) in header {
+    for (arg, off, from_language) in header {
         if let Some(x) = arg.strip_prefix("-X") {
             if let Some(l) = Language::read(x) {
                 flags.language = Some(l);
@@ -377,8 +386,8 @@ pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<Fil
             }
             if let Some(e) = read_extension(x) {
                 // JavaScriptFFI is only supported on the JavaScript and
-                // Wasm backends
-                if e == Ext::JavaScriptFFI {
+                // Wasm backends (`checkExtension` on LANGUAGE pragmas)
+                if e == Ext::JavaScriptFFI && *from_language {
                     return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
                 }
                 set_ext(&mut flags, e);
@@ -398,7 +407,10 @@ pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<Fil
                 }
                 continue;
             }
-            return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
+            // an unknown flag in OPTIONS_GHC is left over and ignored
+            if *from_language {
+                return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
+            }
         } else if arg == "-cpp" {
             set_ext(&mut flags, Ext::Cpp);
         } else if arg == "-fglasgow-exts" {

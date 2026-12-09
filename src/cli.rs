@@ -48,6 +48,9 @@ pub struct Cmd {
     pub quiet: bool,
     pub cross: bool,
     pub find: Vec<String>,
+    pub generate_md: Vec<String>,
+    pub generate_json: Vec<String>,
+    pub generate_config: Vec<String>,
 }
 
 const HELP: &str = "hslint-rs: a fast HLint-compatible Haskell linter
@@ -86,6 +89,9 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
      --timing               Display timing information
      --ignore-glob=GLOB     Ignore paths matching glob pattern
   -c --colour[=always/never/auto]  Color output
+     --generate-summary[=FILE]  Generate a summary of available hints, in Markdown format
+     --generate-summary-json[=FILE]  Generate a summary of available hints, in JSON format
+     --generate-config[=LEVEL]  Generate a .hlint.yaml config file with all hints set to the specified severity level (default level: warn, alternatives: ignore, suggest, error)
   -? --help                 Display help message
   -V --version              Print version information
   -q --quiet                Print nothing except the output
@@ -111,7 +117,15 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
 ];
 
 /// Flags that take an optional value.
-const OPT_FLAGS: &[(&str, Option<char>)] = &[("threads", Some('j')), ("colour", Some('c')), ("color", None), ("report", Some('r'))];
+const OPT_FLAGS: &[(&str, Option<char>)] = &[
+    ("threads", Some('j')),
+    ("colour", Some('c')),
+    ("color", None),
+    ("report", Some('r')),
+    ("generate-summary", None),
+    ("generate-summary-json", None),
+    ("generate-config", None),
+];
 
 /// Flags without a value.
 const BOOL_FLAGS: &[(&str, Option<char>)] = &[
@@ -156,6 +170,9 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
         "colour" | "color" => cmd.color = Some(if v.is_empty() { "always".to_string() } else { v }),
         "report" => cmd.reports.push(if v.is_empty() { "report.html".to_string() } else { v }),
         "find" => cmd.find.push(v),
+        "generate-summary" => cmd.generate_md.push(if v.is_empty() { "hints.md".to_string() } else { v }),
+        "generate-summary-json" => cmd.generate_json.push(if v.is_empty() { "hints.json".to_string() } else { v }),
+        "generate-config" => cmd.generate_config.push(if v.is_empty() { "warning".to_string() } else { v }),
         "refactor-options" => cmd.refactor_options = v,
         "with-refactor" => cmd.with_refactor = v,
         _ => {}
@@ -372,7 +389,9 @@ fn hint_files(cmd: &Cmd) -> Result<Vec<(String, Option<String>)>, String> {
         return Err(msg);
     }
     let mut out = vec![("data/hlint.yaml".to_string(), Some(HLINT_YAML.to_string()))];
-    if cmd.hints.is_empty() {
+    // explicit hint files, or generating a summary, ignore the local ones
+    let generating = !cmd.generate_md.is_empty() || !cmd.generate_json.is_empty() || !cmd.generate_config.is_empty();
+    if cmd.hints.is_empty() && !generating {
         let cur = std::env::current_dir().map_err(|e| e.to_string())?;
         let mut candidates: Vec<PathBuf> = cur.ancestors().map(|p| p.join(".hlint.yaml")).collect();
         if let Some(h) = std::env::var_os("HOME") {
@@ -676,6 +695,9 @@ pub fn run(args: Vec<String>) -> i32 {
     if cmd.default {
         return print_default(&args, cmd);
     }
+    if !cmd.generate_md.is_empty() || !cmd.generate_json.is_empty() || !cmd.generate_config.is_empty() {
+        return generate(&args, cmd);
+    }
     if cmd.files.is_empty() && !cmd.find.is_empty() {
         return print_found_hints(&cmd);
     }
@@ -831,6 +853,51 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
         results.into_iter().flat_map(|r| r.0).collect()
     };
     Ok((cmd, ideas))
+}
+
+/// `--generate-summary`, `--generate-summary-json` and `--generate-config`.
+fn generate(args: &[String], cmd: Cmd) -> i32 {
+    let run = || -> Result<(), String> {
+        let (cmd, settings) = read_all_settings(args, cmd)?;
+        let flags = parse_flags(&cmd, &[])?;
+        let write = |file: &str, s: String| std::fs::write(file, s).map_err(|e| format!("{}: {}", file, e));
+        if !cmd.generate_md.is_empty() {
+            for f in &cmd.generate_md {
+                if !cmd.quiet {
+                    println!("Writing Markdown summary to {} ...", f);
+                }
+                write(f, crate::summary::md_summary(&flags, &settings))?;
+            }
+        } else if !cmd.generate_json.is_empty() {
+            for f in &cmd.generate_json {
+                if !cmd.quiet {
+                    println!("Writing JSON summary to {} ...", f);
+                }
+                write(f, crate::summary::json_summary(&flags, &settings))?;
+            }
+        } else {
+            for level in &cmd.generate_config {
+                let l = level.to_ascii_lowercase();
+                let severity = [Severity::Ignore, Severity::Suggestion, Severity::Warning, Severity::Error]
+                    .into_iter()
+                    .find(|s| s.to_string().to_ascii_lowercase().starts_with(&l))
+                    .ok_or_else(|| format!("Could not read {:?} as one of: ignore suggestion warning error", level))?;
+                let file = format!("{}-all.yaml", severity);
+                if !cmd.quiet {
+                    println!("Writing {}-all list to {} ...", severity, file);
+                }
+                write(&file, crate::summary::exhaustive_config(&flags, &settings, severity))?;
+            }
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("hslint-rs: {}", e);
+            1
+        }
+    }
 }
 
 /// `--find` without files: print the hints found in each file.
