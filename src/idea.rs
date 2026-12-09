@@ -187,6 +187,16 @@ pub fn show_src_span(s: &ISpan) -> String {
 impl Idea {
     /// HLint's `Show Idea`.
     pub fn show_text(&self) -> String {
+        self.show_ex(|s| s.to_string())
+    }
+
+    /// `showIdeaANSI`: the code coloured with ANSI escapes.
+    pub fn show_ansi(&self) -> String {
+        self.show_ex(crate::hscolour::hscolour)
+    }
+
+    /// `showEx`: show with a function applied to the code.
+    fn show_ex(&self, tt: impl Fn(&str) -> String) -> String {
         let mut lines: Vec<String> = Vec::new();
         let head = if self.hint.is_empty() {
             format!("{}: ", show_src_span(&self.span))
@@ -196,7 +206,8 @@ impl Idea {
         lines.push(head);
         let mut f = |msg: &str, x: Option<&String>| {
             if let Some(x) = x {
-                let xs: Vec<&str> = haskell_lines(x);
+                let x = tt(x);
+                let xs: Vec<&str> = haskell_lines(&x);
                 if xs.is_empty() {
                     lines.push(format!("{} you should remove it.", msg));
                 } else {

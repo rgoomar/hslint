@@ -327,6 +327,11 @@ pub struct Lexer<'a> {
     alr: Option<Box<Alr>>,
 }
 
+/// Whether a non-ASCII character is a symbol in GHC's lexer.
+pub fn is_symbol(c: char) -> bool {
+    !c.is_ascii() && uni_class(c) == UniClass::Symbol
+}
+
 #[inline]
 fn is_symbol_char(c: char) -> bool {
     if c.is_ascii() {

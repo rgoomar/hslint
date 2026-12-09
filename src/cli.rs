@@ -513,6 +513,21 @@ fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
 // Running
 
 /// `adjustMessage`
+/// `cmdUseColour`: `auto` (the default) colours when stdout is a terminal
+/// that is not `dumb` and `NO_COLOR` is unset.
+fn use_colour(mode: Option<&str>) -> bool {
+    use std::io::IsTerminal;
+    let no_color = std::env::var_os("NO_COLOR").is_some();
+    match mode.map(|m| m.to_ascii_lowercase()) {
+        Some(m) if m == "always" => true,
+        Some(m) if m == "never" => false,
+        _ => {
+            let dumb = std::env::var("TERM").is_ok_and(|t| t == "dumb");
+            std::io::stdout().is_terminal() && !dumb && !no_color
+        }
+    }
+}
+
 fn adjust_message(x: &str) -> String {
     let body = match x.find("parse error ") {
         Some(k) => &x[k + "parse error ".len()..],
@@ -672,9 +687,10 @@ pub fn run(args: Vec<String>) -> i32 {
             .collect();
         println!("[{}]", parts.join(","));
     } else {
+        let colour = use_colour(cmd.color.as_deref());
         let mut out = String::new();
         for i in &ideas {
-            out.push_str(&i.show_text());
+            out.push_str(&if colour { i.show_ansi() } else { i.show_text() });
             out.push('\n');
         }
         if !cmd.no_summary {
