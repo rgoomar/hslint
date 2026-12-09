@@ -39,6 +39,8 @@ pub struct Cmd {
     pub color: Option<String>,
     pub help: bool,
     pub version: bool,
+    pub numeric_version: bool,
+    pub test: bool,
     pub reports: Vec<String>,
     pub git: bool,
     pub default: bool,
@@ -53,48 +55,79 @@ pub struct Cmd {
     pub generate_config: Vec<String>,
 }
 
-const HELP: &str = "hslint-rs: a fast HLint-compatible Haskell linter
+const HELP: &str = "hslint-rs: a fast, HLint-compatible Haskell linter (implements HLint v3.10)
 
-Usage: hslint-rs [OPTIONS] FILE/DIR...
+hslint-rs [OPTIONS] [FILE/DIR]
 
-  -h --hint=FILE            Hint/ignore file to use
-     --with-group=GROUP     Extra hint groups to use
-  -j --threads[=INT]        Number of threads to use (default: one for each processor)
-  -i --ignore=HINT          Ignore a particular hint
-  -s --show                 Show all ignored ideas
-     --ignore-suggestions   Ignore suggestions, only show warnings and errors
-  -e --extension=EXT        File extensions to search (default hs/lhs)
-  -X --language=EXTENSION   Language extensions (Arrows, NoCPP)
-  -p --path=ITEM            Directory in which to search for files
-     --cpp-define=NAME[=VALUE]  CPP #define
-     --cpp-include=DIR      CPP include path
-     --cpp-file=FILE        CPP pre-include file
-     --cpp-simple           Use a simple CPP (strip # lines)
-     --cpp-ansi             Use CPP in ANSI compatibility mode
-     --json                 Display hint data as JSON
-     --cc                   Display hint data as Code Climate Issues
-     --sarif                Display hint data as SARIF
-  -r --report[=FILE]        Generate a report in HTML
-  -g --git                  Run on files tracked by git
-     --cross                Work between modules
-  -f --find=FILE            Find hints in a Haskell file
-  -d --default              Print a default file to stdout
-     --serialise            Serialise hint data for consumption by apply-refact
-     --refactor             Automatically invoke `refactor` to apply hints
-     --refactor-options=OPTIONS  Options to pass to the `refactor` executable
-     --with-refactor=ITEM   Give the path to refactor
-     --no-summary           Do not show summary information
-  -o --only=HINT            Specify which hints explicitly
-     --no-exit-code         Do not give a negative exit if hints
-     --timing               Display timing information
-     --ignore-glob=GLOB     Ignore paths matching glob pattern
-  -c --colour[=always/never/auto]  Color output
-     --generate-summary[=FILE]  Generate a summary of available hints, in Markdown format
-     --generate-summary-json[=FILE]  Generate a summary of available hints, in JSON format
-     --generate-config[=LEVEL]  Generate a .hlint.yaml config file with all hints set to the specified severity level (default level: warn, alternatives: ignore, suggest, error)
-  -? --help                 Display help message
-  -V --version              Print version information
-  -q --quiet                Print nothing except the output
+Common flags:
+  -r --report[=FILE]                       Generate a report in HTML
+  -h --hint=FILE                           Hint/ignore file to use
+     --with-group=GROUP                    Extra hint groups to use
+  -g --git                                 Run on files tracked by git
+  -c --color[=always/never/auto] --colour  Color output (requires an ANSI
+                                           terminal; 'auto' means on if the
+                                           standard output channel can support
+                                           ANSI; by itself, selects 'always')
+  -j --threads[=INT] --cmdthreads          Number of threads to use (default:
+                                           one for each processor, -j1 for one)
+  -i --ignore=HINT                         Ignore a particular hint
+  -s --show                                Show all ignored ideas
+     --ignore-suggestions                  Ignore suggestions, only show
+                                           warnings and errors
+  -e --extension=EXT                       File extensions to search (default
+                                           hs/lhs)
+  -X --language=EXTENSION                  Language extensions (Arrows,
+                                           NoCPP)
+     --cross                               Work between modules
+  -f --find=FILE                           Find hints in a Haskell file
+     --datadir=DIR                         Override the data directory
+                                           (ignored: the data is built in)
+  -d --default                             Print a default file to stdout
+  -p --path=ITEM                           Directory in which to search for
+                                           files
+     --cpp-define=NAME[=VALUE]             CPP #define
+     --cpp-include=DIR                     CPP include path
+     --cpp-file=FILE                       CPP pre-include file
+     --cpp-simple                          Use a simple CPP (strip # lines)
+     --cpp-ansi                            Use CPP in ANSI compatibility mode
+     --json                                Display hint data as JSON
+     --cc                                  Display hint data as Code Climate
+                                           Issues
+     --sarif                               Display hint data as SARIF
+     --no-summary                          Do not show summary information
+  -o --only=HINT                           Specify which hints explicitly
+     --no-exit-code                        Do not give a negative exit if
+                                           hints
+     --timing                              Display timing information
+     --serialise                           Serialise hint data for
+                                           consumption by apply-refact
+     --refactor                            Automatically invoke `refactor` to
+                                           apply hints
+     --refactor-options=OPTIONS            Options to pass to the `refactor`
+                                           executable
+     --with-refactor=ITEM                  Give the path to refactor
+     --ignore-glob=ITEM                    Ignore paths matching glob pattern
+                                           (e.g. foo/bar/*.hs)
+     --generate-summary[=ITEM]             Generate a summary of available
+                                           hints, in Markdown format
+     --generate-summary-json[=ITEM]        Generate a summary of available
+                                           hints, in JSON format
+     --generate-config[=LEVEL]             Generate a .hlint.yaml config file
+                                           with all hints set to the specified
+                                           severity level (default level: warn,
+                                           alternatives: ignore, suggest,
+                                           error)
+  -? --help                                Display help message
+  -V --version                             Print version information
+     --numeric-version                     Print just the version number of
+                                           HLint that is implemented
+  -v --verbose                             Loud verbosity
+  -q --quiet                               Quiet verbosity
+
+hslint-rs gives hints on how to improve Haskell code, as HLint does.
+
+To check all Haskell files in 'src' and generate a report type:
+  hslint-rs src --report
 ";
 
 /// Flags that take a value, with their short names.
@@ -119,6 +152,7 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
 /// Flags that take an optional value.
 const OPT_FLAGS: &[(&str, Option<char>)] = &[
     ("threads", Some('j')),
+    ("cmdthreads", None),
     ("colour", Some('c')),
     ("color", None),
     ("report", Some('r')),
@@ -146,6 +180,8 @@ const BOOL_FLAGS: &[(&str, Option<char>)] = &[
     ("refactor", None),
     ("help", Some('?')),
     ("version", Some('V')),
+    ("numeric-version", None),
+    ("test", None),
     ("dump-cpp", None),
     ("quiet", Some('q')),
     ("verbose", Some('v')),
@@ -164,10 +200,19 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
         "cpp-file" => cmd.cpp_file.push(v),
         "only" => cmd.only.push(v),
         "ignore-glob" => cmd.ignore_glob.push(v),
-        "threads" => {
+        "threads" | "cmdthreads" => {
             cmd.threads = if v.is_empty() { 0 } else { v.parse().map_err(|_| format!("Could not read as type Int: {:?}", v))? }
         }
-        "colour" | "color" => cmd.color = Some(if v.is_empty() { "always".to_string() } else { v }),
+        "colour" | "color" => {
+            // cmdargs reads an enumeration by a case-insensitive prefix
+            let l = v.to_ascii_lowercase();
+            let modes = ["never", "always", "auto"];
+            let found: Vec<&str> = if l.is_empty() { vec!["always"] } else { modes.iter().copied().filter(|m| m.starts_with(&l)).collect() };
+            match found.as_slice() {
+                [m] => cmd.color = Some(m.to_string()),
+                _ => return Err(format!("Could not read {:?}, expected one of: never always auto", v)),
+            }
+        }
         "report" => cmd.reports.push(if v.is_empty() { "report.html".to_string() } else { v }),
         "find" => cmd.find.push(v),
         "generate-summary" => cmd.generate_md.push(if v.is_empty() { "hints.md".to_string() } else { v }),
@@ -195,6 +240,8 @@ fn set_bool(cmd: &mut Cmd, name: &str) {
         "timing" => cmd.timing = true,
         "help" => cmd.help = true,
         "version" => cmd.version = true,
+        "numeric-version" => cmd.numeric_version = true,
+        "test" => cmd.test = true,
         "git" => cmd.git = true,
         "default" => cmd.default = true,
         "refactor" => cmd.refactor = true,
@@ -682,8 +729,16 @@ pub fn run(args: Vec<String>) -> i32 {
         return 0;
     }
     if cmd.version {
-        println!("hslint-rs v{}, compatible with HLint v3.10", env!("CARGO_PKG_VERSION"));
+        println!("hslint-rs v{}, implementing HLint v{}", env!("CARGO_PKG_VERSION"), crate::output::HLINT_VERSION);
         return 0;
+    }
+    if cmd.numeric_version {
+        println!("{}", crate::output::HLINT_VERSION);
+        return 0;
+    }
+    if cmd.test {
+        eprintln!("hslint-rs: --test (HLint's own test suite) is not supported");
+        return 1;
     }
     let cmd = match add_git_files(cmd) {
         Ok(c) => c,

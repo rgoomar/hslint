@@ -4,10 +4,11 @@ use crate::ast::*;
 use crate::hs::noloc;
 use crate::span::Str;
 
-/// A scope is a list of import declarations.
+/// A scope is a list of import declarations, shared because every hint
+/// rule from a configuration package carries the package's imports.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
-    pub imports: Vec<ImportDecl>,
+    pub imports: std::sync::Arc<Vec<ImportDecl>>,
 }
 
 fn simple_import(m: &str) -> ImportDecl {
@@ -33,15 +34,15 @@ impl Scope {
             out.push(simple_import("Prelude"));
         }
         out.extend(res);
-        Scope { imports: out }
+        Scope { imports: std::sync::Arc::new(out) }
     }
 
     pub fn from_decls(imports: Vec<ImportDecl>) -> Scope {
-        Scope { imports }
+        Scope { imports: std::sync::Arc::new(imports) }
     }
 
     pub fn append(&mut self, o: &Scope) {
-        self.imports.extend(o.imports.iter().cloned());
+        std::sync::Arc::make_mut(&mut self.imports).extend(o.imports.iter().cloned());
     }
 }
 

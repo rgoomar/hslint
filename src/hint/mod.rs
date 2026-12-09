@@ -225,12 +225,15 @@ impl Hints {
                 _ => None,
             })
             .collect();
+        let matcher = matching::Matcher::new(&rules);
+        let rebindable_matcher = matching::Matcher::new(&rebindable);
+        let restrictions = restrict::Restrictions::new(settings);
         Hints {
-            matcher: matching::Matcher::new(&rules),
-            rebindable_matcher: matching::Matcher::new(&rebindable),
+            matcher,
+            rebindable_matcher,
             classifiers,
             builtin,
-            restrictions: restrict::Restrictions::new(settings),
+            restrictions,
             filter: Filter::default(),
             fixities: fixities::fixity_map(settings),
             smells: smell::smells(settings),
