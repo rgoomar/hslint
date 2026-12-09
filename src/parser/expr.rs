@@ -1120,7 +1120,9 @@ impl<'a> Parser<'a> {
                 after += 1;
             }
             self.expect(Tok::CParen)?;
-            return Ok(Located::new(self.span_from(start), Expr::PBoxedSum(before + 1, before + after + 1, bx(e))));
+            let r = Located::new(self.span_from(start), Expr::PBoxedSum(before + 1, before + after + 1, bx(e)));
+            self.pend_boxed_sum(&r);
+            return Ok(r);
         }
         // (,,) or tuple sections starting with commas
         if *self.t() == Tok::Comma {
@@ -1193,6 +1195,15 @@ impl<'a> Parser<'a> {
         self.paren_after_texp(start, e)
     }
 
+    /// `PsErrUnsupportedBoxedSumExpr`, a fatal error once the expression is
+    /// built as an expression.
+    fn pend_boxed_sum(&mut self, e: &LExpr) {
+        use crate::pretty::doc::{hang, text};
+        let msg = crate::pretty::ppr::show_msg(hang(text("Boxed sums not supported:"), 2, crate::pretty::ppr::ppr_lexpr(e)));
+        let s = e.span;
+        self.lex.pending.push(crate::lexer::LexError { loc: s.start(), end: s.end(), file: s.file, msg, code: 9550 });
+    }
+
     fn paren_after_texp(&mut self, start: Span, e: LExpr) -> PResult<LExpr> {
         match self.t() {
             Tok::CParen => {
@@ -1207,7 +1218,9 @@ impl<'a> Parser<'a> {
                     after += 1;
                 }
                 self.expect(Tok::CParen)?;
-                Ok(Located::new(self.span_from(start), Expr::PBoxedSum(1, after + 1, bx(e))))
+                let r = Located::new(self.span_from(start), Expr::PBoxedSum(1, after + 1, bx(e)));
+                self.pend_boxed_sum(&r);
+                Ok(r)
             }
             Tok::Comma => {
                 let first = Located::new(e.span, TupArg::Present(e));

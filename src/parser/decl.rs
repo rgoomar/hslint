@@ -288,7 +288,8 @@ impl<'a> Parser<'a> {
                 while *self.t() == Tok::Semi {
                     self.advance()?;
                 }
-                r = matches!(self.t(), Tok::DupIpVarId(_));
+                // `dbind`: `?x =`; otherwise `?x` starts an expression
+                r = matches!(self.t(), Tok::DupIpVarId(_)) && self.peek2()?.tok == Tok::Equal;
             }
             self.restore(s);
             r
@@ -1142,7 +1143,6 @@ impl<'a> Parser<'a> {
             // data family
             self.advance()?;
             let hdr = self.type_()?;
-            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let rs = self.start();
             let result = if *self.t() == Tok::DColon {
                 self.advance()?;
@@ -1151,6 +1151,8 @@ impl<'a> Parser<'a> {
             } else {
                 Located::new(NO_SPAN, FamilyResultSig::NoSig)
             };
+            // `mkFamDecl` checks the head once the declaration is parsed
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let span = self.span_from(start);
             return Ok(Located::new(
                 span,
@@ -1848,8 +1850,9 @@ impl<'a> Parser<'a> {
             self.expect_dot()?;
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
-        let (tycon, pats, infix) = split_fam_head(&hdr)?;
         let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        // `mkDataFamInst` checks the head once the declaration is parsed
+        let (tycon, pats, infix) = split_fam_head(&hdr)?;
         self.check_data_defn(is_newtype, &mut defn, start, &tycon.node)?;
         defn.ctype = ctype;
         Ok(DataFamInstDecl { tycon, bndrs, pats, infix, defn })
@@ -1861,8 +1864,9 @@ impl<'a> Parser<'a> {
             self.advance()?;
             self.eat(&Tok::Family)?;
             let hdr = self.type_()?;
-            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let (result, _) = self.fam_result_sig(false, true)?;
+            // `mkFamDecl` checks the head once the declaration is parsed
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data family", "")?;
             let span = self.span_from(start);
             return Ok(Located::new(
                 span,
@@ -1896,8 +1900,8 @@ impl<'a> Parser<'a> {
                 _ => {
                     self.restore(s2);
                     let hdr = self.type_()?;
-                    let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
                     let (result, injectivity) = self.fam_result_sig(true, true)?;
+                    let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
                     let span = self.span_from(start);
                     return Ok(Located::new(
                         span,
@@ -1906,8 +1910,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
         let (result, injectivity) = self.fam_result_sig(true, true)?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
         let span = self.span_from(start);
         Ok(Located::new(
             span,

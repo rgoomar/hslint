@@ -455,6 +455,11 @@ fn is_gap_white(c: char) -> bool {
     c != '\t' && is_whitechar(c)
 }
 
+/// GHC's `$whitechar`, with tabs: Unicode spaces count.
+pub fn is_white(c: char) -> bool {
+    is_whitechar(c)
+}
+
 fn is_whitechar(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\r' | '\x0c' | '\x0b' | '\t') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
 }

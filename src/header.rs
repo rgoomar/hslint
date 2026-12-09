@@ -46,8 +46,8 @@ pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>)
     loop {
         // skip whitespace and comments
         loop {
-            while i < b.len() && (b[i] as char).is_ascii_whitespace() {
-                i += 1;
+            while let Some(c) = src[i..].chars().next().filter(|c| crate::lexer::is_white(*c)) {
+                i += c.len_utf8();
             }
             if b[i..].starts_with(b"--") {
                 // a line comment only if not followed by a symbol
@@ -83,8 +83,8 @@ pub fn header_flags_checked(src: &str) -> (Vec<HeaderFlag>, Option<HeaderError>)
         }
         // pragma name
         let mut j = i + 3;
-        while j < b.len() && (b[j] as char).is_ascii_whitespace() {
-            j += 1;
+        while let Some(c) = src[j..].chars().next().filter(|c| crate::lexer::is_white(*c)) {
+            j += c.len_utf8();
         }
         let ns = j;
         while j < b.len() && ((b[j] as char).is_ascii_alphanumeric() || b[j] == b'_') {
@@ -154,8 +154,8 @@ fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<HeaderFlag>,
     let mut items = Vec::new();
     let skip = |mut p: usize| -> usize {
         loop {
-            while p < b.len() && (b[p] as char).is_ascii_whitespace() {
-                p += 1;
+            while let Some(c) = src[p..].chars().next().filter(|c| crate::lexer::is_white(*c)) {
+                p += c.len_utf8();
             }
             if b[p..].starts_with(b"--") && !b[p..].starts_with(b"--}") {
                 let mut q = p + 2;

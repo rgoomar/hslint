@@ -59,6 +59,9 @@ add("{-# LANGUAGE RecordWildCards, PatternSynonyms #-}\n", ['x = R { a = 1, }', 
 add("", ['{-# LINE 8 "a.hs"[| #-}\nx = 1', '{-# LINE 8 "a.hs" #-}\nx = )', '{-# LINE x "a.hs" #-}\nx = 1', '{-# LINE 8"a.hs" #-}\nx = 1',
   '{-# LINE 8 "a.hs" -- c\nx = 1', '{-# LINE 8 "a.hs" "b.hs" #-}\nx = )', '{-# LINE 8 "" #-}\nx = )', '{-# LINE 8 "." #-}\nx = (1)', '{-# LINE 8 "./a//b.hs" #-}\nx = (1)'])
 add("{-# LANGUAGE TypeFamilies, TypeFamilyDependencies #-}\n", ['class C a where\n  type Plugh a |c b', 'class C a where\n  type F a :: Type | a -> b', 'type family F a | a -> b'])
+add("{-# LANGUAGE TypeFamilies, ImplicitParams #-}\n", ['data instance frob x = Mod173_Aux.nub (x::[Int])', 'data family a b :: )', 'class C a where\n  data a b :: )',
+  'f g True = let ?x  ?x + 1\n           in f g g False', 'f = let ?x in 1', 'x = (1 | ) where y = )', 'x = (1 |)\ny = )', 'x = [(1 | ), (|2)]'])
+cases.append('{-# LANGUAGE DataKi\u00a0nds #-}\nmodule M where\n')
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):
