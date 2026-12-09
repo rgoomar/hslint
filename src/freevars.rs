@@ -64,12 +64,9 @@ pub fn free_vars_expr(e: &LExpr) -> VarSet {
             let mut acc_bound = VarSet::new();
             let mut acc_free = VarSet::new();
             for s in &stmts.node {
-                let new_bound = match &s.node {
-                    Stmt::Bind(p, _) => all_vars_pat(p).bound,
-                    Stmt::Let(b) => all_vars_local_binds(b).bound,
-                    _ => VarSet::new(),
-                };
-                let f = minus(&all_vars_stmt(s).free, &acc_bound);
+                let sv = all_vars_stmt(s);
+                let new_bound = sv.bound;
+                let f = minus(&sv.free, &acc_bound);
                 acc_free.extend(f);
                 acc_bound.extend(new_bound);
             }

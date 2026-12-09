@@ -4,6 +4,7 @@ pub mod bracket;
 pub mod extensions;
 pub mod lambda;
 pub mod matching;
+pub mod monad;
 pub mod naming;
 pub mod numliteral;
 pub mod pattern;
@@ -596,6 +597,7 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::Lambda => out.extend(lambda::lambda_hint(ctx, d)),
             Builtin::Stutter => out.extend(stutter::stutter_hint(ctx, d)),
             Builtin::Pattern => out.extend(pattern::pattern_hint(ctx, d)),
+            Builtin::Monad if !env.rebindable => out.extend(monad::monad_hint(ctx, d)),
             Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
         }
