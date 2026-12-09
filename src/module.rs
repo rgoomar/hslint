@@ -95,17 +95,18 @@ pub fn error_context(line: u32, src: &str) -> String {
     s
 }
 
-/// Decode a file as UTF-8, reporting the first bad byte as GHC does.
+/// HLint's `decodeSource`: decode a file as UTF-8, reporting the first bad
+/// byte (as `invalidUtf8Offset` finds it) when it is not valid.
 pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Ok(s.to_string()),
-        Err(e) => {
-            let offset = e.valid_up_to();
+        Err(_) => {
+            let offset = invalid_utf8_offset(bytes);
             let before = &bytes[..offset];
             let line = before.iter().filter(|b| **b == b'\n').count() as u32 + 1;
             let line_start = before.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-            let col = String::from_utf8_lossy(&bytes[line_start..offset]).chars().count() as u32 + 1;
-            let lenient = String::from_utf8_lossy(bytes).into_owned();
+            let col = lenient_decode(&bytes[line_start..offset]).chars().count() as u32 + 1;
+            let lenient = lenient_decode(bytes);
             let msg = match bytes.get(offset) {
                 Some(b) => format!("invalid UTF-8: cannot decode byte 0x{:02x}", b),
                 None => "invalid UTF-8".to_string(),
@@ -113,6 +114,49 @@ pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
             Err(ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient), fatal: false })
         }
     }
+}
+
+/// HLint's `invalidUtf8Offset`: the first byte that does not start a
+/// well-formed sequence (overlong forms and surrogates pass), or the length.
+fn invalid_utf8_offset(bytes: &[u8]) -> usize {
+    let n = bytes.len();
+    let mut i = 0;
+    while i < n {
+        let len = match bytes[i] {
+            0x00..=0x7F => 1,
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return i,
+        };
+        if i + len > n || !bytes[i + 1..i + len].iter().all(|b| (0x80..0xC0).contains(b)) {
+            return i;
+        }
+        i += len;
+    }
+    n
+}
+
+/// `decodeUtf8With lenientDecode`: each byte of a bad sequence becomes
+/// U+FFFD.
+fn lenient_decode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                out.push_str(s);
+                break;
+            }
+            Err(e) => {
+                let ok = e.valid_up_to();
+                out.push_str(std::str::from_utf8(&rest[..ok]).unwrap());
+                out.push('\u{FFFD}');
+                rest = &rest[ok + 1..];
+            }
+        }
+    }
+    out
 }
 
 fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header::FileFlags, ParseFailure> {

@@ -67,3 +67,12 @@ for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):
     open(os.path.join(d, f'E{i:03d}.hs'), 'w').write(c)
 print(len(cases))
+bin_cases = [
+    b'module M where\nx = 1\x00\n',
+    b'module M where\nx = "\xed\xa0\x80"\n',
+    b'module M where\nx = 9d\xf0\xa3\x8aq\xba\xedkx\n',
+    b'\xef\xbb\xbfmodule M where\nx = (1)\n',
+    b'module M where\r\nx = (1)\r\ny = 2\r\n',
+]
+for i, c in enumerate(bin_cases):
+    open(os.path.join(d, f'B{i:03d}.hs'), 'wb').write(c)

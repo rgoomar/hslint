@@ -704,6 +704,15 @@ impl<'a> Lexer<'a> {
         Err(LexError { loc, end: loc, file: self.file, msg: msg.into(), code: 21231 })
     }
 
+    /// GHC's `reportLexError` at a character: from `loc` to `end`, where
+    /// the lexer got stuck on `c`. A NUL is how GHC sees bad UTF-8.
+    fn char_err<T>(&self, loc: Loc, end: Loc, c: char) -> Result<T, LexError> {
+        if c == '\0' {
+            return self.err_code(end, end, 21231, "lexical error (UTF-8 decoding error)");
+        }
+        self.err_code(loc, end, 21231, format!("lexical error at character {}", hs_show_char(c)))
+    }
+
     fn err_code<T>(&self, loc: Loc, end: Loc, code: u32, msg: impl Into<String>) -> Result<T, LexError> {
         Err(LexError { loc, end, file: self.file, msg: msg.into(), code })
     }
@@ -734,7 +743,7 @@ impl<'a> Lexer<'a> {
         let here = self.loc();
         match self.char_at(self.pos) {
             None => self.err_code(start, here, 21231, "lexical error at end of input"),
-            Some(c) => self.err_code(start, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+            Some(c) => self.char_err(start, here, c),
         }
     }
 
@@ -1602,7 +1611,7 @@ impl<'a> Lexer<'a> {
         if is_smart_quote(c) {
             return self.smart_quote_error(c, start);
         }
-        self.err(start, format!("lexical error at character {}", hs_show_char(c)))
+        self.char_err(start, start, c)
     }
 
     /// Whether a string that does not lex matches GHC's smart quote rules:
@@ -1922,7 +1931,7 @@ impl<'a> Lexer<'a> {
             let here = self.loc();
             return match self.char_at(at) {
                 None => self.err_code(start, here, 21231, "lexical error at end of input"),
-                Some(c) => self.err_code(start, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+                Some(c) => self.char_err(start, here, c),
             };
         }
         let text = &self.src[sp..r];
@@ -1950,7 +1959,7 @@ impl<'a> Lexer<'a> {
             let here = self.loc();
             return match self.char_at(self.pos) {
                 None => self.err_code(here, here, 21231, "lexical error at end of input"),
-                Some(c) => self.err_code(here, here, 21231, format!("lexical error at character {}", hs_show_char(c))),
+                Some(c) => self.char_err(here, here, c),
             };
         }
         Ok(())
@@ -2933,7 +2942,7 @@ impl<'a> Lexer<'a> {
                 }
                 match self.char_at(stuck) {
                     None => self.err_code(start, l, 21231, "lexical error at end of input"),
-                    Some(c) => self.err_code(start, l, 21231, format!("lexical error at character {}", hs_show_char(c))),
+                    Some(c) => self.char_err(start, l, c),
                 }
             }
         }
