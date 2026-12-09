@@ -951,14 +951,14 @@ impl<'a> Parser<'a> {
             Tok::SimpleQuote => {
                 self.advance()?;
                 let n = if *self.t() == Tok::OParen || *self.t() == Tok::OBrack {
-                    // 'qvar with parens, or 'qcon like '() '[] '(,)
-                    let s = self.snapshot();
-                    match self.qvar() {
-                        Ok(n) => n,
-                        Err(_) => {
-                            self.restore(s);
-                            self.qcon()?
-                        }
+                    // 'qvar with parens (a variable operator commits to it),
+                    // or 'qcon like '() '[] '(,)
+                    let nx = self.peek2()?;
+                    let var_op = *self.t() == Tok::OParen && (Self::varsym_text(&nx.tok, true).is_some() || matches!(nx.tok, Tok::QVarSym(..)));
+                    if var_op {
+                        self.qvar()?
+                    } else {
+                        self.qcon()?
                     }
                 } else if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..) | Tok::OUbxParen) {
                     self.qcon()?

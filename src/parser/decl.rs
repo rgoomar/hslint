@@ -806,14 +806,6 @@ impl<'a> Parser<'a> {
         };
         let entity = if let Tok::String(s, v) = self.t().clone() {
             let t = self.advance()?;
-            // `mkImport`: the entity string of a C import
-            if is_import && matches!(cconv, "ccall" | "capi" | "stdcall") {
-                match c_import_entity(&v, cconv == "capi") {
-                    None => return Err(ParseError::new(t.span, 26204, "Malformed entity string")),
-                    Some(true) if cconv == "capi" => return Err(ParseError::new(t.span, 72744, "Wrapper stubs can't be used with CApiFFI.")),
-                    _ => {}
-                }
-            }
             Some(Located::new(t.span, (s, v)))
         } else {
             None
@@ -821,6 +813,15 @@ impl<'a> Parser<'a> {
         let name = self.var()?;
         self.expect(Tok::DColon)?;
         let ty = self.sigtype()?;
+        // `mkImport`, once the declaration is parsed: the entity string of a
+        // C import
+        if let (true, Some(e)) = (is_import && matches!(cconv, "ccall" | "capi" | "stdcall"), &entity) {
+            match c_import_entity(&e.node.1, cconv == "capi") {
+                None => return Err(ParseError::new(e.span, 26204, "Malformed entity string")),
+                Some(true) if cconv == "capi" => return Err(ParseError::new(e.span, 72744, "Wrapper stubs can't be used with CApiFFI.")),
+                _ => {}
+            }
+        }
         let d = if is_import {
             ForeignDecl::Import { name, ty, cconv: Str::from(cconv), safety, entity }
         } else {
@@ -1893,14 +1894,27 @@ impl<'a> Parser<'a> {
             // sig `type F a = (r :: K) | r -> a`. Try the equation.
             self.restore(s);
             let s2 = self.snapshot();
-            match self.ty_fam_inst_eqn() {
+            let eqn_err = match self.ty_fam_inst_eqn() {
                 Ok(eqn) if !matches!(self.t(), Tok::Vbar) => {
                     return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
                 }
-                _ => {
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
+            {
+                {
                     self.restore(s2);
-                    let hdr = self.type_()?;
-                    let (result, injectivity) = self.fam_result_sig(true, true)?;
+                    // GHC's parser gives up where neither form can go on
+                    let family = (|| -> PResult<_> {
+                        let hdr = self.type_()?;
+                        let r = self.fam_result_sig(true, true)?;
+                        Ok((hdr, r))
+                    })();
+                    let (hdr, (result, injectivity)) = match (family, eqn_err) {
+                        (Ok(f), _) => f,
+                        (Err(fe), Some(ee)) => return Err(if (ee.span.sl, ee.span.sc) > (fe.span.sl, fe.span.sc) { ee } else { fe }),
+                        (Err(fe), None) => return Err(fe),
+                    };
                     let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "type family", "")?;
                     let span = self.span_from(start);
                     return Ok(Located::new(

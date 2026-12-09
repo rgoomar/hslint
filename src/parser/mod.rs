@@ -687,7 +687,8 @@ impl<'a> Parser<'a> {
             let w = Located::new(wspan, IEWrappedName::Pattern(Anno(ps), n));
             return Ok(Located::new(self.span_from(start), IE::Var(w)));
         }
-        if *self.t() == Tok::Default {
+        // `default C` is an export only
+        if is_export && *self.t() == Tok::Default {
             let ps = self.start();
             self.advance()?;
             let n = self.qtycon()?;

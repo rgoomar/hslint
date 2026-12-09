@@ -412,7 +412,7 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
                 None => defines.push((d.clone(), String::new())),
             }
         }
-        defines.push(("__GLASGOW_HASKELL__".to_string(), "908".to_string()));
+        defines.push(("__GLASGOW_HASKELL__".to_string(), "910".to_string()));
         CppMode::Cpphs(CppOptions { defines, includes: cmd.cpp_include.clone(), ansi: cmd.cpp_ansi })
     };
     let mut fixities: Vec<_> = settings
@@ -742,7 +742,7 @@ pub fn run(args: Vec<String>) -> i32 {
     if let Some(f) = args.iter().position(|a| a == "--dump-cpp").and_then(|k| args.get(k + 1)) {
         let src = std::fs::read_to_string(f).unwrap_or_default();
         let opts = CppOptions {
-            defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), "908".into())],
+            defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), "910".into())],
             includes: vec![],
             ansi: false,
         };

@@ -76,14 +76,12 @@ impl<'a> Parser<'a> {
             let body = self.ctype()?;
             return Ok(Located::new(self.span_from(start), Type::ForAll(bx(tele.node), bx(body))));
         }
+        // `ipvar '::' ctype`: nothing else in a type starts with `?x`
         if let Tok::DupIpVarId(s) = self.t().clone() {
-            let nx = self.peek2()?;
-            if nx.tok == Tok::DColon {
-                let it = self.advance()?;
-                self.advance()?;
-                let t = self.ctype()?;
-                return Ok(Located::new(self.span_from(start), Type::IParam(Located::new(it.span, s), bx(t))));
-            }
+            let it = self.advance()?;
+            self.expect(Tok::DColon)?;
+            let t = self.ctype()?;
+            return Ok(Located::new(self.span_from(start), Type::IParam(Located::new(it.span, s), bx(t))));
         }
         let b = self.btype()?;
         if *self.t() == Tok::DArrow {

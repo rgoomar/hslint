@@ -62,6 +62,9 @@ add("{-# LANGUAGE TypeFamilies, TypeFamilyDependencies #-}\n", ['class C a where
 add("{-# LANGUAGE TypeFamilies, ImplicitParams #-}\n", ['data instance frob x = Mod173_Aux.nub (x::[Int])', 'data family a b :: )', 'class C a where\n  data a b :: )',
   'f g True = let ?x  ?x + 1\n           in f g g False', 'f = let ?x in 1', 'x = (1 | ) where y = )', 'x = (1 |)\ny = )', 'x = [(1 | ), (|2)]'])
 cases.append('{-# LANGUAGE DataKi\u00a0nds #-}\nmodule M where\n')
+add("{-# LANGUAGE CPP, TypeFamilies, CApiFFI, ImplicitParams #-}\n", ['x = (__GLASGOW_HASKELL__)', "d4 = '(#,,#)", "d4 = '(+,)", "d4 = '(M.+)",
+  'class QA a where\n   type QRep a = QRep (Maybe\nx = 1', 'class C a where\n  type F a = r |', 'foreign import capi "wrapper"::\n  )',
+  'foreign import capi "wrapper" f :: Int\nx = )', 'import M ( default:T )', 'f3 :: ((?lo=c :: CallStack) => () -> IO ()) -> IO f3', 'f :: [?x]'])
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):
