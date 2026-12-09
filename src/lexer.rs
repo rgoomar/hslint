@@ -627,11 +627,6 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
-    fn peek_char(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
-    }
-
-    #[inline]
     fn char_at(&self, pos: usize) -> Option<char> {
         if pos >= self.bytes.len() {
             return None;
@@ -697,14 +692,6 @@ impl<'a> Lexer<'a> {
         self.err_code(at, at, 31623, msg)
     }
 
-    /// The location at the end of the input.
-    fn eof_loc(&self) -> Loc {
-        let mut l = self.loc();
-        for c in self.src[self.pos..].chars() {
-            l = advance_loc(l, c);
-        }
-        l
-    }
 
     /// GHC's `reportLexError` for a token that does not lex: from the start
     /// of the token to where lexing failed, naming the character there.

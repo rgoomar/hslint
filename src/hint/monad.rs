@@ -18,8 +18,6 @@ const UNIT_FUNCS: [&str; 3] = ["when", "unless", "void"];
 enum Frame {
     /// `nlHsPar`: brackets with no location
     NoLocPar,
-    /// `L l . HsPar`
-    Par(Span),
     /// `\x -> L l (HsApp x y)`
     AppFun(Span, LExpr),
     /// `\x -> L l (OpApp x op y)`
@@ -34,7 +32,6 @@ fn rewrap(frames: &[Frame], x: LExpr) -> LExpr {
     for f in frames.iter() {
         cur = match f {
             Frame::NoLocPar => add_paren(cur),
-            Frame::Par(l) => Located::new(*l, Expr::Par(bx(cur))),
             Frame::AppFun(l, y) => Located::new(*l, Expr::App(bx(cur), bx(y.clone()))),
             Frame::OpLeft(l, op, y) => Located::new(*l, Expr::OpApp(bx(cur), bx(op.clone()), bx(y.clone()))),
             Frame::OpRight(l, x, op) => Located::new(*l, Expr::OpApp(bx(x.clone()), bx(op.clone()), bx(cur))),

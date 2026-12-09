@@ -9,8 +9,21 @@ pub fn header_flags(src: &str) -> Vec<String> {
     header_flags_at(src).into_iter().map(|x| x.0).collect()
 }
 
+/// An error reading a header pragma: the GHC code, the message and the
+/// byte offset it is reported at.
+pub struct HeaderError {
+    pub code: u32,
+    pub msg: String,
+    pub off: usize,
+}
+
 /// The header flags, each with the byte offset GHC reports it at.
 pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
+    header_flags_checked(src).0
+}
+
+/// The header flags up to the first pragma GHC cannot read, and that error.
+pub fn header_flags_checked(src: &str) -> (Vec<(String, usize)>, Option<HeaderError>) {
     let b = src.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -50,7 +63,7 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
             break;
         }
         if !b[i..].starts_with(b"{-#") {
-            return out;
+            return (out, None);
         }
         // pragma name
         let mut j = i + 3;
@@ -62,27 +75,37 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
             j += 1;
         }
         let name = src[ns..j].to_ascii_lowercase();
+        if name == "language" {
+            // `parseLanguage`: constructor names separated by commas
+            match language_items(src, i, j) {
+                Ok((items, after)) => {
+                    out.extend(items);
+                    i = after;
+                    continue;
+                }
+                Err(off) => {
+                    let msg = "Cannot parse LANGUAGE pragma\nExpecting comma-separated list of language options,\neach starting with a capital letter\n  E.g. {-# LANGUAGE TemplateHaskell, GADTs #-}";
+                    return (out, Some(HeaderError { code: 68686, msg: msg.to_string(), off }));
+                }
+            }
+        }
         let end = match src[j..].find("#-}") {
             Some(e) => j + e,
-            None => return out,
+            None => return (out, None),
         };
         let body = &src[j..end];
         match name.as_str() {
-            "language" => {
-                let body = blank_comments(body);
-                let mut off = j;
-                for e in body.split(',') {
-                    let lead = e.len() - e.trim_start().len();
-                    let e2 = e.trim();
-                    if !e2.is_empty() {
-                        out.push((format!("-X{}", e2), off + lead));
-                    }
-                    off += e.len() + 1;
-                }
-                i = end + 3;
-            }
             "options_ghc" | "options" => {
-                out.extend(to_args(body).into_iter().map(|a| (a, i)));
+                match to_args(body) {
+                    Some(args) => out.extend(args.into_iter().map(|a| (a, i))),
+                    None => {
+                        let msg = format!(
+                            "Error while parsing OPTIONS_GHC pragma.\nExpecting whitespace-separated list of GHC options.\n  E.g. {{-# OPTIONS_GHC -Wall -O2 #-}}\nInput was: {}",
+                            crate::pretty::ppr::show_string(body)
+                        );
+                        return (out, Some(HeaderError { code: 24342, msg, off: j }));
+                    }
+                }
                 i = end + 3;
             }
             "include" | "options_haddock" => {
@@ -97,7 +120,7 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
                     "overlaps", "overlappable", "overlapping", "incoherent", "ctype", "complete", "column", "line",
                 ];
                 if TOKENS.contains(&name.as_str()) {
-                    return out;
+                    return (out, None);
                 }
                 i = skip_nested(b, i);
             }
@@ -105,44 +128,89 @@ pub fn header_flags_at(src: &str) -> Vec<(String, usize)> {
     }
 }
 
-/// Replace the comments in a pragma body with spaces, keeping offsets.
-fn blank_comments(body: &str) -> String {
-    let b = body.as_bytes();
-    let mut out = body.as_bytes().to_vec();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i..].starts_with(b"--") {
-            let mut j = i + 2;
-            while j < b.len() && b[j] == b'-' {
-                j += 1;
+/// The items of a LANGUAGE pragma whose name ends at `j` (the pragma starts
+/// at `start`), and the offset after it; or the offset of the token GHC
+/// fails at.
+fn language_items(src: &str, start: usize, j: usize) -> Result<(Vec<(String, usize)>, usize), usize> {
+    let b = src.as_bytes();
+    let mut p = j;
+    let mut last_tok = start;
+    let mut items = Vec::new();
+    let skip = |mut p: usize| -> usize {
+        loop {
+            while p < b.len() && (b[p] as char).is_ascii_whitespace() {
+                p += 1;
             }
-            let is_comment = j >= b.len() || {
-                let c = body[j..].chars().next().unwrap_or('\n');
-                c == '\n' || !"!#$%&*+./<=>?@\\^|-~:".contains(c)
-            };
-            if is_comment {
-                while i < b.len() && b[i] != b'\n' {
-                    out[i] = b' ';
-                    i += 1;
+            if b[p..].starts_with(b"--") && !b[p..].starts_with(b"--}") {
+                let mut q = p + 2;
+                while q < b.len() && b[q] == b'-' {
+                    q += 1;
                 }
+                let c = src[q..].chars().next().unwrap_or('\n');
+                if c == '\n' || !"!#$%&*+./<=>?@\\^|-~:".contains(c) {
+                    while p < b.len() && b[p] != b'\n' {
+                        p += 1;
+                    }
+                    continue;
+                }
+            }
+            if b[p..].starts_with(b"{-") && !b[p..].starts_with(b"{-#") {
+                p = skip_nested(b, p);
                 continue;
             }
+            return p;
         }
-        if b[i..].starts_with(b"{-") {
-            let e = skip_nested(b, i).min(b.len());
-            for x in &mut out[i..e] {
-                if *x != b'\n' {
-                    *x = b' ';
-                }
+    };
+    // the offset of an identifier or special token GHC's `option_prags`
+    // state can lex here, or `None`
+    let ident_end = |p: usize| -> Option<usize> {
+        let mut q = p;
+        let mut it = src[p..].chars();
+        let c = it.next()?;
+        if !(c.is_alphabetic() || c == '_') {
+            return None;
+        }
+        q += c.len_utf8();
+        for c in it {
+            if c.is_alphanumeric() || c == '_' || c == '\'' || c == '.' {
+                q += c.len_utf8();
+            } else {
+                break;
             }
-            i = e;
+        }
+        Some(q)
+    };
+    loop {
+        p = skip(p);
+        // a constructor name
+        match ident_end(p) {
+            Some(q) => {
+                let word = &src[p..q];
+                let is_conid = word.chars().next().is_some_and(|c| c.is_uppercase()) && !word.contains('.');
+                if !is_conid {
+                    return Err(p);
+                }
+                items.push((format!("-X{}", word), p));
+                last_tok = p;
+                p = q;
+            }
+            None => {
+                let lexable = b[p..].starts_with(b"#-}") || b[p..].starts_with(b"{-#") || p < b.len() && b"()[],;`{}".contains(&b[p]);
+                return Err(if lexable { p } else { last_tok });
+            }
+        }
+        p = skip(p);
+        if b[p..].starts_with(b"#-}") {
+            return Ok((items, p + 3));
+        }
+        if p < b.len() && b[p] == b',' {
+            last_tok = p;
+            p += 1;
             continue;
         }
-        i += 1;
+        let lexable = ident_end(p).is_some() || b[p..].starts_with(b"{-#") || p < b.len() && b"()[];`{}".contains(&b[p]);
+        return Err(if lexable { p } else { last_tok });
     }
-    // only ASCII bytes were replaced, so the result is valid UTF-8 again
-    // once multi-byte characters inside comments are fully blanked
-    String::from_utf8(out).unwrap_or_else(|_| body.to_string())
 }
 
 fn skip_nested(b: &[u8], mut i: usize) -> usize {
@@ -165,7 +233,9 @@ fn skip_nested(b: &[u8], mut i: usize) -> usize {
 }
 
 /// GHC's `toArgs`: split an OPTIONS string into arguments.
-fn to_args(s: &str) -> Vec<String> {
+/// GHC's `toArgs`: `None` for an unterminated string or a string not
+/// followed by a space.
+fn to_args(s: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quote = false;
@@ -194,10 +264,13 @@ fn to_args(s: &str) -> Vec<String> {
             cur.push(c);
         }
     }
+    if in_quote {
+        return None;
+    }
     if has || !cur.is_empty() {
         out.push(cur);
     }
-    out
+    Some(out)
 }
 
 /// The extension settings HLint parses with before reading the file.
@@ -275,12 +348,27 @@ pub struct FileFlags {
 /// error message for an unsupported extension.
 pub fn file_flags(base: &BaseFlags, header: &[String]) -> Result<FileFlags, String> {
     let at: Vec<(String, usize)> = header.iter().map(|h| (h.clone(), 0)).collect();
-    file_flags_at(base, &at).map_err(|e| e.0)
+    file_flags_at(base, &at).map_err(|e| match e {
+        FlagError::Unsupported(m, _) => m,
+        FlagError::Safe(xs) => xs.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join("\n"),
+    })
+}
+
+/// An error in the header flags.
+pub enum FlagError {
+    /// An unsupported extension, at an offset.
+    Unsupported(String, usize),
+    /// Incompatible Safe Haskell flags: each message, with the offset and
+    /// length of the flag.
+    Safe(Vec<(String, usize, usize)>),
 }
 
 /// As `file_flags`, with the offset of a bad flag.
-pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<FileFlags, (String, usize)> {
+pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<FileFlags, FlagError> {
     let mut flags = base.initial();
+    // `combineSafeFlags`
+    let mut safe_mode: Option<&str> = None;
+    let mut safe_errs = Vec::new();
     for (arg, off) in header {
         if let Some(x) = arg.strip_prefix("-X") {
             if let Some(l) = Language::read(x) {
@@ -291,7 +379,7 @@ pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<Fil
                 // JavaScriptFFI is only supported on the JavaScript and
                 // Wasm backends
                 if e == Ext::JavaScriptFFI {
-                    return Err((format!("Unsupported extension: {}", x), *off));
+                    return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
                 }
                 set_ext(&mut flags, e);
                 continue;
@@ -303,9 +391,14 @@ pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<Fil
                 }
             }
             if matches!(x, "Safe" | "Trustworthy" | "Unsafe") {
+                match safe_mode {
+                    None => safe_mode = Some(x),
+                    Some(a) if a == x => {}
+                    Some(a) => safe_errs.push((format!("Incompatible Safe Haskell flags! ({}, {})", a, x), *off, x.len())),
+                }
                 continue;
             }
-            return Err((format!("Unsupported extension: {}", x), *off));
+            return Err(FlagError::Unsupported(format!("Unsupported extension: {}", x), *off));
         } else if arg == "-cpp" {
             set_ext(&mut flags, Ext::Cpp);
         } else if arg == "-fglasgow-exts" {
@@ -317,6 +410,9 @@ pub fn file_flags_at(base: &BaseFlags, header: &[(String, usize)]) -> Result<Fil
                 flags.mods.push((false, *e));
             }
         }
+    }
+    if !safe_errs.is_empty() {
+        return Err(FlagError::Safe(safe_errs));
     }
     // lang_set to the command line's language
     flags.language = base.language;

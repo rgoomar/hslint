@@ -629,7 +629,7 @@ impl<'a> Pass1<'a> {
                         let sym = line.first().copied().unwrap_or("");
                         let rest: Vec<&str> = line.iter().skip(1).copied().collect();
                         let nl = 1 + l.matches('\n').count();
-                        let mut skipn = |out: &mut Vec<(Posn, String)>, p: &mut Posn, retain: bool| {
+                        let skipn = |out: &mut Vec<(Posn, String)>, p: &mut Posn, retain: bool| {
                             if retain {
                                 out.push((p.clone(), reslash(&l)));
                             } else {
@@ -1192,9 +1192,6 @@ fn gather_defined(p: &Posn, st: &SymTab, inp: &str) -> Result<bool, CppError> {
 // ---------------------------------------------------------------------
 // Pass 2: macro expansion
 
-fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
-    parse_macro_call_at(&|i| ws.get(i))
-}
 
 /// cpphs's `parseMacroCall`, over any sequence of words.
 fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Option<(Vec<Vec<WordStyle>>, usize)> {

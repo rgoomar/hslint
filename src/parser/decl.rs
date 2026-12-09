@@ -1,6 +1,6 @@
 //! Declarations, bindings and their helpers.
 
-use super::expr::{bx, list_span, sig_type_from};
+use super::expr::{bx, list_span};
 use super::pat::{is_data_con, is_fun_lhs};
 use super::ty::check_context;
 use super::{getmonobind_decls, PResult, ParseError, Parser};

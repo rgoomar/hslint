@@ -717,13 +717,6 @@ impl<'a> Parser<'a> {
         Ok(Located::new(n.span, IEWrappedName::Name(n)))
     }
 
-    fn qvarcon_any(&mut self) -> PResult<LName> {
-        if let Some(n) = self.qvarid_or_qconid() {
-            let t = self.advance()?;
-            return Ok(Located::new(t.span, n));
-        }
-        self.parse_error_here()
-    }
 
     /// `qcname`: qvar | oqtycon_no_varcon
     fn qcname(&mut self) -> PResult<LName> {

@@ -5,7 +5,7 @@ use crate::ast::Module;
 use crate::cpp::{run_cpp, CppOptions};
 use crate::exts::{Ext, ExtFlags, ExtSet};
 use crate::fixity::{apply_fixities_module, fixities_from_module, Fixity, FixityTable};
-use crate::header::{file_flags_at, header_flags_at, BaseFlags};
+use crate::header::{file_flags_at, BaseFlags};
 use crate::lexer::Comment;
 use crate::parser;
 use crate::span::{Loc, Span};
@@ -114,16 +114,40 @@ pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
 }
 
 fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header::FileFlags, ParseFailure> {
-    let h = header_flags_at(src);
-    file_flags_at(base, &h).map_err(|(msg, off)| {
-        let (line, col) = offset_loc(src, off);
-        ParseFailure {
+    let (h, herr) = crate::header::header_flags_checked(src);
+    let r = file_flags_at(base, &h);
+    if let (Ok(_), Some(e)) = (&r, herr) {
+        let (line, col) = offset_loc(src, e.off);
+        return Err(ParseFailure {
             file: file.to_string(),
             loc: Loc::new(1, 1),
             end: Loc::new(1, 1),
-            msg: ghc_error(file, line, col, 46537, &msg),
+            msg: ghc_error(file, line, col, e.code, &e.msg),
             context: src.to_string(),
-        }
+        });
+    }
+    r.map_err(|e| {
+        let msg = match e {
+            crate::header::FlagError::Unsupported(msg, off) => {
+                let (line, col) = offset_loc(src, off);
+                ghc_error(file, line, col, 46537, &msg)
+            }
+            crate::header::FlagError::Safe(errs) => {
+                // GHC's `UsageError`: each error at its source span, then
+                // the short usage
+                let mut lines: Vec<String> = errs
+                    .iter()
+                    .map(|(msg, off, len)| {
+                        let (line, col) = offset_loc(src, *off);
+                        let span = if *len > 1 { format!("{}-{}", col, col + *len as u32 - 1) } else { col.to_string() };
+                        format!("{}:{}:{}: {}", file, line, span, msg)
+                    })
+                    .collect();
+                lines.push("Usage: For basic information, try the `--help' option.".to_string());
+                lines.join("\n")
+            }
+        };
+        ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), msg, context: src.to_string() }
     })
 }
 
