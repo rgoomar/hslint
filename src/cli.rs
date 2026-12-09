@@ -46,6 +46,7 @@ pub struct Cmd {
     pub refactor_options: String,
     pub with_refactor: String,
     pub quiet: bool,
+    pub cross: bool,
 }
 
 const HELP: &str = "hslint-rs: a fast HLint-compatible Haskell linter
@@ -71,6 +72,7 @@ Usage: hslint-rs [OPTIONS] FILE/DIR...
      --sarif                Display hint data as SARIF
   -r --report[=FILE]        Generate a report in HTML
   -g --git                  Run on files tracked by git
+     --cross                Work between modules
   -d --default              Print a default file to stdout
      --serialise            Serialise hint data for consumption by apply-refact
      --refactor             Automatically invoke `refactor` to apply hints
@@ -177,6 +179,7 @@ fn set_bool(cmd: &mut Cmd, name: &str) {
         "default" => cmd.default = true,
         "refactor" => cmd.refactor = true,
         "quiet" => cmd.quiet = true,
+        "cross" => cmd.cross = true,
         _ => {}
     }
 }
@@ -595,7 +598,8 @@ fn parse_failure_idea(e: ParseFailure, cls: &[Classify]) -> Idea {
 }
 
 /// Lint one file.
-pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: &str) -> Vec<Idea> {
+/// Lint a file: its ideas, and whether it failed to parse.
+pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: &str) -> (Vec<Idea>, bool) {
     let bytes = if file == "-" {
         let mut v = Vec::new();
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut v);
@@ -611,11 +615,15 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
     };
     let src = match decode_source(file, &bytes) {
         Ok(s) => s,
-        Err(e) => return vec![parse_failure_idea(e, &hints.classifiers)],
+        Err(e) => return (vec![parse_failure_idea(e, &hints.classifiers)], true),
     };
     match parse_module_ex(flags, file, &src) {
-        Ok(m) => apply_hints(hints, settings, &m),
-        Err(e) => vec![parse_failure_idea(e, &hints.classifiers)],
+        Ok(m) => (apply_hints(hints, settings, &m), false),
+        Err(e) if e.fatal => {
+            eprintln!("hslint-rs: {}", e.msg);
+            std::process::exit(1)
+        }
+        Err(e) => (vec![parse_failure_idea(e, &hints.classifiers)], true),
     }
 }
 
@@ -784,24 +792,33 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
     };
     let keep = |i: &Idea| !filtered.contains(&i.severity) && (cmd.only.is_empty() || cmd.only.contains(&i.hint));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(1024 * 1024 * 1024).build().expect("thread pool");
-    let results: Vec<Vec<Idea>> = pool.install(|| {
+    let results: Vec<(Vec<Idea>, bool)> = pool.install(|| {
         use rayon::prelude::*;
         let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();
         files
             .par_iter()
             .map(|f| {
                 let t = std::time::Instant::now();
-                let r: Vec<Idea> = lint_file(&flags, &settings, &hints, f).into_iter().filter(|i| keep(i)).collect();
+                let (r, failed) = lint_file(&flags, &settings, &hints, f);
+                let r: Vec<Idea> = r.into_iter().filter(|i| keep(i)).collect();
                 if timing {
                     eprintln!("TIMING {:.3} {}", t.elapsed().as_secs_f64(), f);
                 }
-                r
+                (r, failed)
             })
             .collect()
     });
     let mut cmd = cmd;
     cmd.files = files;
-    Ok((cmd, results.into_iter().flatten().collect()))
+    // `--cross` lints the modules together, after reporting every file
+    // that failed to parse
+    let ideas = if cmd.cross {
+        let (failed, parsed): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| r.1);
+        failed.into_iter().chain(parsed).flat_map(|r| r.0).collect()
+    } else {
+        results.into_iter().flat_map(|r| r.0).collect()
+    };
+    Ok((cmd, ideas))
 }
 
 /// The default configuration file, `data/default.yaml`.

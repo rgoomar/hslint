@@ -62,6 +62,8 @@ pub struct ParseFailure {
     pub msg: String,
     /// Several lines of context with a `>` marker.
     pub context: String,
+    /// The error aborts the whole run, as an unlit error does in HLint.
+    pub fatal: bool,
 }
 
 /// HLint's `context`: up to five lines around the error line.
@@ -108,7 +110,7 @@ pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
                 Some(b) => format!("invalid UTF-8: cannot decode byte 0x{:02x}", b),
                 None => "invalid UTF-8".to_string(),
             };
-            Err(ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient) })
+            Err(ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient), fatal: false })
         }
     }
 }
@@ -124,6 +126,7 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
             end: Loc::new(1, 1),
             msg: ghc_error(file, line, col, e.code, &e.msg),
             context: src.to_string(),
+            fatal: false,
         });
     }
     r.map_err(|e| {
@@ -147,7 +150,7 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
                 lines.join("\n")
             }
         };
-        ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), msg, context: src.to_string() }
+        ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), msg, context: src.to_string(), fatal: false }
     })
 }
 
@@ -184,6 +187,7 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
                         end: Loc::new(e.line, e.col),
                         context: error_context(e.line, src),
                         msg: e.msg,
+                        fatal: false,
                     })
                 }
             },
@@ -197,7 +201,14 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
         match crate::unlit::unlit(file, &pre) {
             Ok(t) => t,
             Err(msg) => {
-                return Err(ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), context: error_context(1, &pre), msg })
+                return Err(ParseFailure {
+                    file: file.to_string(),
+                    loc: Loc::new(1, 1),
+                    end: Loc::new(1, 1),
+                    context: error_context(1, &pre),
+                    msg,
+                    fatal: true,
+                });
             }
         }
     } else {
@@ -224,7 +235,7 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
         Err(e) => {
             let line = e.span.sl;
             let msg = ghc_error(file, e.span.sl, e.span.sc, e.code, &e.msg);
-            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &pre), msg })
+            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &pre), msg, fatal: false })
         }
     }
 }
