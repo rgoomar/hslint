@@ -15,8 +15,11 @@ fn get_names(d: &LDecl) -> Vec<String> {
     if let Decl::TyCl(TyClDecl::Data { defn, .. }) = &d.node {
         for c in defn.cons.cons() {
             match &c.node {
-                ConDecl::H98 { name, .. } => out.push(name.node.occ.to_string()),
-                ConDecl::GADT { names, .. } => out.extend(names.iter().map(|n| n.node.occ.to_string())),
+                // `unsafePrettyPrint`, which shows a qualifier
+                ConDecl::H98 { name, .. } => out.push(crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&name.node))),
+                ConDecl::GADT { names, .. } => {
+                    out.extend(names.iter().map(|n| crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node))))
+                }
             }
         }
     }

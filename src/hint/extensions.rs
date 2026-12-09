@@ -141,7 +141,8 @@ impl Facts {
         if is_prim_lit(l) {
             self.prim_lit = true;
         }
-        if matches!(l, Lit::String(..)) {
+        // a multiline string is GHC's `HsMultilineString`, not `HsString`
+        if matches!(l, Lit::String(src, _) if !src.starts_with("\"\"\"")) {
             self.string_lit = true;
         }
     }
@@ -284,7 +285,9 @@ impl<'a> Visitor<'a> for Facts {
             Expr::ExplicitList(_) | Expr::ArithSeq(_) => self.list_syntax = true,
             Expr::OverLabel(..) => self.over_label = true,
             Expr::Proc(..) => self.proc_ = true,
+            // `DotFieldOcc` also occurs in the fields of an overloaded update
             Expr::GetField(..) | Expr::Projection(_) => self.dot_field = true,
+            Expr::RecordUpd(_, RecUpdFields::Overloaded(fs)) if !fs.is_empty() => self.dot_field = true,
             Expr::OverLit(OverLit { val: OverLitVal::Fractional(f) }) => {
                 if is_whole_frac(&f.src) {
                     self.whole_frac = true;

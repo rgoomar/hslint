@@ -688,6 +688,8 @@ pub enum BndrFlag {
     Specified,
     Inferred,
     Required,
+    /// An invisible binder of a declaration head: `@k`.
+    Invisible,
 }
 
 #[derive(Clone, Debug, PartialEq)]

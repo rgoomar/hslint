@@ -669,8 +669,27 @@ impl<'a> Parser<'a> {
                 return Ok(Located::new(span, Expr::RecordCon(n.clone(), RecFields { fields, dotdot })));
             }
         }
+        // mkRdrRecordUpd
+        if self.lex.exts.has(Ext::OverloadedRecordUpdate) {
+            if let Some(q) = fields.iter().find(|f| f.node.lhs.node.qual.is_some()) {
+                return Err(super::ParseError::new(q.node.lhs.span, 94863, "Fields cannot be qualified when OverloadedRecordUpdate is enabled"));
+            }
+            // `toProjUpdates`, keeping the order the fields were written in
+            let mut all: Vec<Located<RecProjField>> = fields
+                .into_iter()
+                .map(|f| {
+                    let l = f.node.lhs;
+                    let path = vec![Located::new(l.span, l.node.occ.clone())];
+                    let rhs = if f.node.pun { Located::new(NO_SPAN, Expr::Var(Located::new(NO_SPAN, RdrName::var(&l.node.occ)))) } else { f.node.rhs };
+                    Located::new(f.span, RecProjField { lhs: Located::new(l.span, path), rhs, pun: f.node.pun })
+                })
+                .collect();
+            all.extend(proj_fields);
+            all.sort_by_key(|f| (f.span.sl, f.span.sc));
+            return Ok(Located::new(span, Expr::RecordUpd(bx(e), RecUpdFields::Overloaded(all))));
+        }
         if !proj_fields.is_empty() {
-            return Ok(Located::new(span, Expr::RecordUpd(bx(e), RecUpdFields::Overloaded(proj_fields))));
+            return Err(super::ParseError::new(e.span, 82135, "Illegal overloaded record update"));
         }
         Ok(Located::new(span, Expr::RecordUpd(bx(e), RecUpdFields::Regular(fields))))
     }

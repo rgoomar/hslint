@@ -926,7 +926,11 @@ impl<'a> Parser<'a> {
                     go(f, acc)
                 }
                 Type::AppKind(f, k) => {
-                    acc.insert(0, Located::new(k.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: Some((**k).clone()) }));
+                    let mut b = to_bndr(k)?;
+                    b.node.flag = BndrFlag::Invisible;
+                    // the binder includes the `@`, which is prefix
+                    b.span.sc -= 1;
+                    acc.insert(0, b);
                     go(f, acc)
                 }
                 Type::Par(inner) => go(inner, acc),
@@ -1261,31 +1265,32 @@ impl<'a> Parser<'a> {
                 unreachable!()
             }
         }
-        // Split the arguments from the result type
+        // `mkGadtDecl`: a record argument, or `splitHsFunType`, which looks
+        // through parentheses
+        if let Type::Fun(_, a, _) = &body.node {
+            if let Type::Record(_) = &a.node {
+                let Type::Fun(_, a, r) = body.node else { unreachable!() };
+                let Type::Record(fields) = a.node else { unreachable!() };
+                let gargs = GADTDetails::Rec(Located::new(a.span, fields));
+                return Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: gargs, res_ty: *r }));
+            }
+        }
         let mut args = Vec::new();
-        let mut rec = None;
         let mut cur = body;
         loop {
             match cur.node {
+                Type::Par(inner) => cur = *inner,
                 Type::Fun(arrow, a, r) => {
-                    if let Type::Record(fields) = &a.node {
-                        if args.is_empty() && rec.is_none() {
-                            rec = Some(Located::new(a.span, fields.clone()));
-                            cur = *r;
-                            continue;
-                        }
-                    }
                     args.push(ScaledType { mult: arrow, ty: *a });
                     cur = *r;
                 }
-                _ => break,
+                node => {
+                    cur = Located::new(cur.span, node);
+                    break;
+                }
             }
         }
-        let gargs = match rec {
-            Some(f) => GADTDetails::Rec(f),
-            None => GADTDetails::Prefix(args),
-        };
-        Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: gargs, res_ty: cur }))
+        Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: GADTDetails::Prefix(args), res_ty: cur }))
     }
 
     fn con_name(&mut self) -> PResult<LName> {

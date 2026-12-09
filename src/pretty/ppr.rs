@@ -998,14 +998,16 @@ pub fn ppr_pat(p: &Pat) -> Doc {
             tuple_parens(*bx == Boxity::Unboxed, ppr_with_commas(ps.iter().map(ppr_lpat).collect()))
         }
         Pat::Sum(x, alt, arity) => {
-            let bars = |n: u32| hcat((0..n).map(|_| vbar()).collect());
-            let d = hsep(vec![bars(alt - 1), ppr_lpat(x), bars(arity - alt)]);
-            sp(sp(t("(#"), d), t("#)"))
+            // `sumParens (pprAlternative ppr pat alt arity)`
+            let mut v: Vec<Doc> = (1..*alt).map(|_| vbar()).collect();
+            v.push(ppr_lpat(x));
+            v.extend((*alt..*arity).map(|_| vbar()));
+            sp(sp(t("(#"), fsep(v)), t("#)"))
         }
         Pat::Con(c, details) => match details {
             ConPatDetails::Infix(a, b) => sp(sp(ppr_lpat(a), ppr_infix_occ(&c.node)), ppr_lpat(b)),
             ConPatDetails::Prefix(tys, args) => {
-                let mut v = vec![fsep(tys.iter().map(ppr_ltype).collect())];
+                let mut v = vec![fsep(tys.iter().map(|ty| bs(char('@'), ppr_ltype(ty))).collect())];
                 v.extend(args.iter().map(|a| ppr_parend_lpat(APP_PREC, a)));
                 sp(ppr_prefix_occ(&c.node), fsep(v))
             }
@@ -1046,6 +1048,7 @@ pub fn ppr_tv_bndr(b: &TyVarBndr) -> Doc {
     };
     match b.flag {
         BndrFlag::Inferred => braces(d),
+        BndrFlag::Invisible => beside(char('@'), if b.kind.is_some() { parens(d) } else { d }),
         _ => {
             if b.kind.is_some() {
                 parens(d)

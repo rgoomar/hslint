@@ -944,6 +944,19 @@ pub fn bind_mut<V: MutVisitor>(v: &mut V, b: &mut Bind) {
     }
 }
 
+fn tyfam_eqn_mut<V: MutVisitor>(v: &mut V, e: &mut TyFamInstEqn) {
+    if let Some(b) = &mut e.bndrs {
+        bndrs_mut(v, b);
+    }
+    for a in e.pats.iter_mut() {
+        match a {
+            TypeArg::Val(t) | TypeArg::Ty(_, t) => v.visit_type(t),
+            TypeArg::Arg(_) => {}
+        }
+    }
+    v.visit_type(&mut e.rhs);
+}
+
 fn sig_type_mut<V: MutVisitor>(v: &mut V, s: &mut LSigType) {
     if let Some(bs) = &mut s.node.bndrs {
         bndrs_mut(v, bs);
@@ -1347,17 +1360,30 @@ pub fn walk_decl_mut<V: MutVisitor>(v: &mut V, d: &mut LDecl) {
         Decl::Val(b) => bind_mut(v, b),
         Decl::Sig(s) => sig_mut(v, s),
         Decl::Inst(InstDecl::ClsInst(c)) => {
+            sig_type_mut(v, &mut c.poly_ty);
             for b in c.binds.iter_mut() {
                 bind_mut(v, &mut b.node);
             }
             for s in c.sigs.iter_mut() {
                 sig_mut(v, &mut s.node);
             }
+            for t in c.tyfam_insts.iter_mut() {
+                tyfam_eqn_mut(v, &mut t.node.eqn);
+            }
             for t in c.datafam_insts.iter_mut() {
                 data_defn_mut(v, &mut t.node.defn);
             }
         }
         Decl::Inst(InstDecl::DataFamInst(dfi)) => data_defn_mut(v, &mut dfi.defn),
+        Decl::Inst(InstDecl::TyFamInst(t)) => tyfam_eqn_mut(v, &mut t.eqn),
+        Decl::Deriv(dd) => sig_type_mut(v, &mut dd.ty),
+        Decl::KindSig(k) => sig_type_mut(v, &mut k.kind),
+        Decl::Default(dd) => {
+            for t in dd.tys.iter_mut() {
+                v.visit_type(t);
+            }
+        }
+        Decl::Foreign(ForeignDecl::Import { ty, .. } | ForeignDecl::Export { ty, .. }) => sig_type_mut(v, ty),
         Decl::TyCl(TyClDecl::Class { sigs, meths, .. }) => {
             for s in sigs.iter_mut() {
                 sig_mut(v, &mut s.node);

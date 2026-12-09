@@ -1444,6 +1444,29 @@ impl<'a> Lexer<'a> {
             _ => {}
         }
 
+        // A floating literal may start with numeric spacers (`@numspc
+        // @decimal ...`), which wins over an identifier when longer.
+        if c == '_' {
+            if let Some(end) = self.leading_numspc_float(self.pos) {
+                let mut q = self.pos + 1;
+                while let Some(ch) = self.char_at(q) {
+                    if is_idchar(ch) {
+                        q += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if end > q {
+                    let src = Str::from(&self.src[self.pos..end]);
+                    self.bump_n(end - self.pos);
+                    if !exts.has(Ext::NumericUnderscores) {
+                        return self.err_code(start, self.loc(), 62330, "Illegal underscores in floating literals");
+                    }
+                    return Ok(self.make(Tok::Rational(src), start, sb));
+                }
+            }
+        }
+
         // Identifiers (possibly qualified)
         if is_large(c) || is_small(c) {
             return self.lex_ident(start, sb);
@@ -1980,6 +2003,47 @@ impl<'a> Lexer<'a> {
         Ok(self.make(tok, start, sb))
     }
 
+    /// The end of `@numspc @decimal \. @decimal @exponent? | @numspc
+    /// @decimal @exponent` starting at `p`.
+    fn leading_numspc_float(&self, p: usize) -> Option<usize> {
+        let mut q = p;
+        while self.byte_at(q) == b'_' {
+            q += 1;
+        }
+        let de = self.scan_digits(q, 10);
+        if de == q {
+            return None;
+        }
+        let mut end = de;
+        let mut frac = false;
+        if self.byte_at(end) == b'.' {
+            let fe = self.scan_digits(end + 1, 10);
+            if fe > end + 1 {
+                end = fe;
+                frac = true;
+            }
+        }
+        let mut es = end;
+        while self.byte_at(es) == b'_' {
+            es += 1;
+        }
+        if matches!(self.byte_at(es), b'e' | b'E') {
+            let mut r = es + 1;
+            if matches!(self.byte_at(r), b'+' | b'-') {
+                r += 1;
+            }
+            let ee = self.scan_digits(r, 10);
+            if ee > r {
+                return Some(ee);
+            }
+        }
+        if frac {
+            Some(end)
+        } else {
+            None
+        }
+    }
+
     fn scan_digits(&self, mut p: usize, radix: u32) -> usize {
         // $digit (@numspc $digit)*
         let isd = |c: u8| (c as char).is_digit(radix);
@@ -2136,6 +2200,7 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+        let underscores = !exts.has(Ext::NumericUnderscores) && self.src[self.pos..end].contains('_');
         if is_frac {
             let src = Str::from(&self.src[self.pos..end]);
             let tok = match hashes {
@@ -2144,6 +2209,9 @@ impl<'a> Lexer<'a> {
                 _ => Tok::PrimDouble(src),
             };
             self.bump_n(end + hashes - self.pos);
+            if underscores {
+                return self.err_code(start, self.loc(), 62330, "Illegal underscores in floating literals");
+            }
             return Ok(self.make(tok, start, sb));
         }
         let val = parse_int(&self.src[digits_start..end], radix, negative);
@@ -2165,6 +2233,9 @@ impl<'a> Lexer<'a> {
             _ => end,
         };
         self.bump_n(consumed - self.pos);
+        if underscores {
+            return self.err_code(start, self.loc(), 62330, "Illegal underscores in integer literals");
+        }
         Ok(self.make(tok, start, sb))
     }
 
@@ -2430,7 +2501,8 @@ fn parse_int(digits: &str, radix: u32, negative: bool) -> Integer {
             continue;
         }
         if let Some(d) = c.to_digit(radix) {
-            v = v.wrapping_mul(radix as i128).wrapping_add(d as i128);
+            // Haskell literals are unbounded; saturate to keep the sign right
+            v = v.saturating_mul(radix as i128).saturating_add(d as i128);
         }
     }
     if negative { -v } else { v }
