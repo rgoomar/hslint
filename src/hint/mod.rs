@@ -8,6 +8,8 @@ pub mod listrec;
 pub mod matching;
 pub mod monad;
 pub mod naming;
+pub mod negation;
+pub mod newtype;
 pub mod numliteral;
 pub mod pattern;
 pub mod stutter;
@@ -574,6 +576,7 @@ pub struct ModEnv {
     pub rebindable: bool,
     pub numeric_underscores: bool,
     pub overloaded_lists: bool,
+    pub strict_data: bool,
 }
 
 impl ModEnv {
@@ -586,6 +589,12 @@ impl ModEnv {
             rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
             numeric_underscores: has(crate::exts::Ext::NumericUnderscores),
             overloaded_lists: crate::pragmas::language_pragma_names(ctx.m).iter().any(|x| x == "OverloadedLists"),
+            strict_data: crate::pragmas::language_pragma_names(ctx.m)
+                .iter()
+                .filter(|x| ["StrictData", "NoStrictData", "Strict"].contains(&x.as_str()))
+                .last()
+                .map(|x| x != "NoStrictData")
+                .unwrap_or(false),
         }
     }
 }
@@ -604,6 +613,8 @@ fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
             Builtin::Monad if !env.rebindable => out.extend(monad::monad_hint(ctx, d)),
             Builtin::List => out.extend(list::list_hint(ctx, env.overloaded_lists, d)),
             Builtin::ListRec => out.extend(listrec::list_rec_hint(ctx, d)),
+            Builtin::NewType => out.extend(newtype::newtype_hint(ctx, env.strict_data, d)),
+            Builtin::Negation => out.extend(negation::negation_hint(ctx, d)),
             Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
             _ => {}
         }
