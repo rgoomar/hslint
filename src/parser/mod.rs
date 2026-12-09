@@ -1,0 +1,1035 @@
+//! A recursive-descent parser for Haskell following GHC's `Parser.y`. Node
+//! spans follow GHC: from the first token of a construct to its last real
+//! (non-virtual) token.
+
+mod decl;
+mod expr;
+mod pat;
+mod ty;
+
+use crate::ast::*;
+use crate::exts::ExtSet;
+use crate::lexer::{Comment, LexError, Lexer, LexerSnapshot, Tok, Token};
+use crate::span::{Loc, Span, Str};
+
+#[derive(Clone, Debug)]
+pub struct ParseError {
+    pub span: Span,
+    pub msg: String,
+}
+
+impl From<LexError> for ParseError {
+    fn from(e: LexError) -> ParseError {
+        ParseError { span: Span::point(e.file, e.loc), msg: e.msg }
+    }
+}
+
+pub type PResult<T> = Result<T, ParseError>;
+
+pub struct Parser<'a> {
+    pub lex: Lexer<'a>,
+    pub tok: Token,
+    /// End of the last real token consumed.
+    prev_end: Loc,
+    prev_file: u32,
+    /// Start of the last real token consumed.
+    prev_start: Loc,
+}
+
+#[derive(Clone)]
+pub struct ParserSnapshot {
+    lex: LexerSnapshot,
+    tok: Token,
+    prev_end: Loc,
+    prev_file: u32,
+    prev_start: Loc,
+}
+
+/// The result of parsing a module.
+pub struct ParsedModule {
+    pub module: Module,
+    pub comments: Vec<Comment>,
+    pub files: Vec<String>,
+}
+
+pub fn is_virtual(t: &Token) -> bool {
+    t.span.sl == t.span.el && t.span.sc == t.span.ec && t.start == t.end
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(src: &'a str, file: &str, exts: ExtSet) -> PResult<Parser<'a>> {
+        let mut lex = Lexer::new(src, file, exts);
+        let tok = lex.next_token()?;
+        Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1) })
+    }
+
+    pub fn snapshot(&self) -> ParserSnapshot {
+        ParserSnapshot {
+            lex: self.lex.snapshot(),
+            tok: self.tok.clone(),
+            prev_end: self.prev_end,
+            prev_file: self.prev_file,
+            prev_start: self.prev_start,
+        }
+    }
+
+    pub fn restore(&mut self, s: ParserSnapshot) {
+        self.lex.restore(s.lex);
+        self.tok = s.tok;
+        self.prev_end = s.prev_end;
+        self.prev_file = s.prev_file;
+        self.prev_start = s.prev_start;
+    }
+
+    #[inline]
+    pub fn t(&self) -> &Tok {
+        &self.tok.tok
+    }
+
+    pub fn advance(&mut self) -> PResult<Token> {
+        let next = self.lex.next_token()?;
+        let old = std::mem::replace(&mut self.tok, next);
+        if !is_virtual(&old) {
+            self.prev_end = old.span.end();
+            self.prev_start = old.span.start();
+            self.prev_file = old.span.file;
+        }
+        Ok(old)
+    }
+
+    /// Start a span at the current token.
+    #[inline]
+    pub fn start(&self) -> Span {
+        self.tok.span
+    }
+
+    /// The span from `start` to the end of the last real token.
+    #[inline]
+    pub fn span_from(&self, start: Span) -> Span {
+        let s = Span { sl: start.sl, sc: start.sc, el: self.prev_end.line, ec: self.prev_end.col, file: start.file };
+        if (s.el, s.ec) < (s.sl, s.sc) {
+            Span { el: s.sl, ec: s.sc, ..s }
+        } else {
+            s
+        }
+    }
+
+    pub fn err<T>(&self, msg: impl Into<String>) -> PResult<T> {
+        Err(ParseError { span: self.tok.span, msg: msg.into() })
+    }
+
+    pub fn parse_error_here<T>(&self) -> PResult<T> {
+        let text = &self.lex.src[self.tok.start as usize..self.tok.end as usize];
+        if text.is_empty() {
+            return Err(ParseError {
+                span: self.tok.span,
+                msg: "parse error (possibly incorrect indentation or mismatched brackets)".to_string(),
+            });
+        }
+        Err(ParseError { span: self.tok.span, msg: format!("parse error on input \u{2018}{}\u{2019}", text) })
+    }
+
+    pub fn expect(&mut self, t: Tok) -> PResult<Token> {
+        if *self.t() == t {
+            self.advance()
+        } else {
+            self.parse_error_here()
+        }
+    }
+
+    pub fn eat(&mut self, t: &Tok) -> PResult<bool> {
+        if self.t() == t {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn is(&self, t: &Tok) -> bool {
+        self.t() == t
+    }
+
+    /// Peek at the token after the current one.
+    pub fn peek2(&mut self) -> PResult<Token> {
+        let s = self.snapshot();
+        self.advance()?;
+        let t = self.tok.clone();
+        self.restore(s);
+        Ok(t)
+    }
+
+    /// GHC's `close`: a virtual close brace, or the error rule that pops the
+    /// layout context.
+    pub fn close_layout(&mut self) -> PResult<()> {
+        if *self.t() == Tok::VCCurly {
+            self.advance()?;
+            Ok(())
+        } else {
+            if !self.lex.pop_context() {
+                return self.parse_error_here();
+            }
+            Ok(())
+        }
+    }
+
+    /// Parse a block: `{ items }` or a layout block. `item` parses one item
+    /// and returns None if the current token cannot start an item.
+    pub fn block<T>(&mut self, mut item: impl FnMut(&mut Self) -> PResult<Option<T>>) -> PResult<(Vec<T>, Span)> {
+        let start = self.start();
+        if *self.t() == Tok::OCurly {
+            self.advance()?;
+            let mut items = Vec::new();
+            loop {
+                while *self.t() == Tok::Semi {
+                    self.advance()?;
+                }
+                if *self.t() == Tok::CCurly {
+                    break;
+                }
+                match item(self)? {
+                    Some(x) => items.push(x),
+                    None => return self.parse_error_here(),
+                }
+                if *self.t() == Tok::Semi {
+                    continue;
+                }
+                if *self.t() == Tok::CCurly {
+                    break;
+                }
+                return self.parse_error_here();
+            }
+            self.expect(Tok::CCurly)?;
+            Ok((items, self.span_from(start)))
+        } else if *self.t() == Tok::VOCurly {
+            self.advance()?;
+            let mut items = Vec::new();
+            let mut first: Option<Span> = None;
+            let mut last_end: Option<(Loc, u32)> = None;
+            loop {
+                while *self.t() == Tok::Semi {
+                    self.advance()?;
+                }
+                if matches!(self.t(), Tok::VCCurly | Tok::Eof) {
+                    break;
+                }
+                let s = self.start();
+                match item(self)? {
+                    Some(x) => {
+                        if first.is_none() {
+                            first = Some(s);
+                        }
+                        last_end = Some((self.prev_end, self.prev_file));
+                        items.push(x)
+                    }
+                    None => break,
+                }
+                if *self.t() == Tok::Semi {
+                    continue;
+                }
+                break;
+            }
+            self.close_layout()?;
+            let span = match (first, last_end) {
+                (Some(f), Some((e, _))) => Span { sl: f.sl, sc: f.sc, el: e.line, ec: e.col, file: f.file },
+                _ => crate::span::NO_SPAN,
+            };
+            Ok((items, span))
+        } else {
+            self.parse_error_here()
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Names
+
+    pub fn is_varid_tok(t: &Tok) -> bool {
+        matches!(
+            t,
+            Tok::VarId(_)
+                | Tok::As
+                | Tok::Qualified
+                | Tok::Hiding
+                | Tok::Export
+                | Tok::Label
+                | Tok::Dynamic
+                | Tok::StdCallConv
+                | Tok::CCallConv
+                | Tok::CApiConv
+                | Tok::PrimCallConv
+                | Tok::JavaScriptCallConv
+                | Tok::Group
+                | Tok::Stock
+                | Tok::Anyclass
+                | Tok::Via
+                | Tok::Unit
+                | Tok::Dependency
+                | Tok::Signature
+                | Tok::Unsafe
+                | Tok::Safe
+                | Tok::Interruptible
+                | Tok::Family
+                | Tok::Role
+        )
+    }
+
+    pub fn varid_text(t: &Tok) -> Option<&str> {
+        Some(match t {
+            Tok::VarId(s) => s.as_str(),
+            Tok::As => "as",
+            Tok::Qualified => "qualified",
+            Tok::Hiding => "hiding",
+            Tok::Export => "export",
+            Tok::Label => "label",
+            Tok::Dynamic => "dynamic",
+            Tok::StdCallConv => "stdcall",
+            Tok::CCallConv => "ccall",
+            Tok::CApiConv => "capi",
+            Tok::PrimCallConv => "prim",
+            Tok::JavaScriptCallConv => "javascript",
+            Tok::Group => "group",
+            Tok::Stock => "stock",
+            Tok::Anyclass => "anyclass",
+            Tok::Via => "via",
+            Tok::Unit => "unit",
+            Tok::Dependency => "dependency",
+            Tok::Signature => "signature",
+            Tok::Unsafe => "unsafe",
+            Tok::Safe => "safe",
+            Tok::Interruptible => "interruptible",
+            Tok::Family => "family",
+            Tok::Role => "role",
+            _ => return None,
+        })
+    }
+
+    /// `varid`: an unqualified variable identifier.
+    pub fn varid(&mut self, ns: NameSpace) -> PResult<LName> {
+        if let Some(s) = Self::varid_text(self.t()) {
+            let s = Str::from(s);
+            let t = self.advance()?;
+            Ok(Located::new(t.span, RdrName { qual: None, occ: s, ns, exact: false }))
+        } else {
+            self.parse_error_here()
+        }
+    }
+
+    /// Variable symbol tokens (`varsym`), including `-`, `.` and `*`.
+    pub fn varsym_text(t: &Tok, allow_minus: bool) -> Option<Str> {
+        match t {
+            Tok::VarSym(s) => Some(s.clone()),
+            Tok::Minus if allow_minus => Some(Str::from("-")),
+            Tok::Dot => Some(Str::from(".")),
+            Tok::Star(u) => Some(Str::from(if *u { "★" } else { "*" })),
+            _ => None,
+        }
+    }
+
+    pub fn is_qvarsym(t: &Tok) -> bool {
+        Self::varsym_text(t, true).is_some() || matches!(t, Tok::QVarSym(..))
+    }
+
+    pub fn is_qconsym(t: &Tok) -> bool {
+        matches!(t, Tok::ConSym(_) | Tok::QConSym(..) | Tok::Colon)
+    }
+
+    /// Consume a qvarsym/qconsym token and return its name.
+    pub fn sym_name(&mut self, allow_minus: bool) -> PResult<RdrName> {
+        let n = match self.t() {
+            Tok::QVarSym(q, s) => RdrName::qual(q, s, NameSpace::Var),
+            Tok::QConSym(q, s) => RdrName::qual(q, s, NameSpace::Data),
+            Tok::ConSym(s) => RdrName::unqual(s, NameSpace::Data),
+            Tok::Colon => RdrName::exact(":", NameSpace::Data),
+            t => match Self::varsym_text(t, allow_minus) {
+                Some(s) => RdrName::unqual(&s, NameSpace::Var),
+                None => return self.parse_error_here(),
+            },
+        };
+        self.advance()?;
+        Ok(n)
+    }
+
+    /// `qvar` or `qcon` in expressions, not parenthesised forms.
+    pub fn qvarid_or_qconid(&mut self) -> Option<RdrName> {
+        match self.t() {
+            Tok::QVarId(q, s) => Some(RdrName::qual(q, s, NameSpace::Var)),
+            Tok::QConId(q, s) => Some(RdrName::qual(q, s, NameSpace::Data)),
+            Tok::ConId(s) => Some(RdrName::unqual(s, NameSpace::Data)),
+            t => Self::varid_text(t).map(|s| RdrName::unqual(s, NameSpace::Var)),
+        }
+    }
+
+    /// `modid`
+    pub fn modid(&mut self) -> PResult<Located<Str>> {
+        let s = match self.t() {
+            Tok::ConId(s) => s.clone(),
+            Tok::QConId(q, s) => Str::from(format!("{}.{}", q, s)),
+            _ => return self.parse_error_here(),
+        };
+        let t = self.advance()?;
+        Ok(Located::new(t.span, s))
+    }
+
+    /// Operators in expressions: `qop`. Returns the operator as an
+    /// expression (a variable, or a hole for `` `_` ``).
+    pub fn is_qop_start(&self) -> bool {
+        let t = self.t();
+        Self::is_qvarsym(t) || Self::is_qconsym(t) || *t == Tok::Backquote
+    }
+
+    pub fn qop(&mut self, allow_minus: bool) -> PResult<LExpr> {
+        let start = self.start();
+        if *self.t() == Tok::Backquote {
+            self.advance()?;
+            let e = if *self.t() == Tok::Underscore {
+                self.advance()?;
+                Expr::UnboundVar(RdrName::var("_"))
+            } else {
+                let n = match self.qvarid_or_qconid() {
+                    Some(n) => n,
+                    None => return self.parse_error_here(),
+                };
+                let nt = self.advance()?;
+                Expr::Var(Located::new(nt.span, n))
+            };
+            self.expect(Tok::Backquote)?;
+            let span = self.span_from(start);
+            let e = match e {
+                Expr::Var(n) => Expr::Var(Located::new(span, n.node)),
+                e => e,
+            };
+            return Ok(Located::new(span, e));
+        }
+        let n = self.sym_name(allow_minus)?;
+        let span = self.span_from(start);
+        Ok(Located::new(span, Expr::Var(Located::new(span, n))))
+    }
+
+    // -----------------------------------------------------------------
+    // Module
+
+    pub fn parse_module(mut self) -> PResult<ParsedModule> {
+        let file_span_start = Span::point(0, Loc::new(1, 1));
+        let mut name = None;
+        let mut warning = None;
+        let mut exports = None;
+        let mut header_span = None;
+        let (imports, decls);
+        if *self.t() == Tok::Module {
+            let hstart = self.start();
+            self.advance()?;
+            name = Some(self.modid()?);
+            warning = self.maybe_warning_pragma()?;
+            if *self.t() == Tok::OParen {
+                exports = Some(self.export_list()?);
+            }
+            self.expect(Tok::Where)?;
+            header_span = Some(self.span_from(hstart));
+            let (i, d) = self.body()?;
+            imports = i;
+            decls = d;
+        } else {
+            // missing_module_keyword: push a layout context at the column
+            // of the first token.
+            if *self.t() == Tok::OCurly {
+                let (i, d) = self.body()?;
+                imports = i;
+                decls = d;
+            } else {
+                let col = self.tok.span.sc;
+                self.lex.push_ctx(crate::lexer::Ctx::Layout(col, true));
+                let (i, d) = self.top()?;
+                self.close_layout_eof()?;
+                imports = i;
+                decls = d;
+            }
+        }
+        if *self.t() != Tok::Eof {
+            return self.parse_error_here();
+        }
+        let end = self.tok.span;
+        let span = Span { sl: 1, sc: 1, el: end.el, ec: end.ec, file: file_span_start.file };
+        let decls = getmonobind_decls(decls);
+        let module = Module { name, warning, exports, imports, decls, span, header_span };
+        let comments = std::mem::take(&mut self.lex.comments);
+        let files = std::mem::take(&mut self.lex.files);
+        Ok(ParsedModule { module, comments, files })
+    }
+
+    fn close_layout_eof(&mut self) -> PResult<()> {
+        // Close whatever layout is left, as GHC's error rule does at EOF.
+        while matches!(self.t(), Tok::VCCurly | Tok::Semi) {
+            self.advance()?;
+        }
+        if *self.t() == Tok::Eof {
+            self.lex.pop_context();
+            Ok(())
+        } else {
+            self.parse_error_here()
+        }
+    }
+
+    fn body(&mut self) -> PResult<(Vec<LImportDecl>, Vec<LDecl>)> {
+        if *self.t() == Tok::OCurly {
+            self.advance()?;
+            let r = self.top()?;
+            self.expect(Tok::CCurly)?;
+            Ok(r)
+        } else if *self.t() == Tok::VOCurly {
+            self.advance()?;
+            let r = self.top()?;
+            // close
+            while *self.t() == Tok::Semi {
+                self.advance()?;
+            }
+            self.close_layout()?;
+            Ok(r)
+        } else {
+            self.parse_error_here()
+        }
+    }
+
+    /// `top`: semis, imports, then top declarations.
+    fn top(&mut self) -> PResult<(Vec<LImportDecl>, Vec<LDecl>)> {
+        let mut imports = Vec::new();
+        let mut decls = Vec::new();
+        loop {
+            while *self.t() == Tok::Semi {
+                self.advance()?;
+            }
+            if *self.t() == Tok::Import {
+                imports.push(self.importdecl()?);
+                if *self.t() == Tok::Semi {
+                    continue;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        loop {
+            while *self.t() == Tok::Semi {
+                self.advance()?;
+            }
+            if matches!(self.t(), Tok::VCCurly | Tok::CCurly | Tok::Eof) {
+                break;
+            }
+            match self.topdecl()? {
+                Some(d) => decls.push(d),
+                None => break,
+            }
+            if *self.t() == Tok::Semi {
+                continue;
+            }
+            break;
+        }
+        Ok((imports, decls))
+    }
+
+    fn export_list(&mut self) -> PResult<Located<Vec<LIE>>> {
+        let start = self.start();
+        self.expect(Tok::OParen)?;
+        let mut items = Vec::new();
+        loop {
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+            }
+            if *self.t() == Tok::CParen {
+                break;
+            }
+            items.push(self.export_item(true)?);
+            if *self.t() == Tok::Comma {
+                continue;
+            }
+            break;
+        }
+        self.expect(Tok::CParen)?;
+        Ok(Located::new(self.span_from(start), items))
+    }
+
+    /// An export or import item.
+    fn export_item(&mut self, is_export: bool) -> PResult<LIE> {
+        let start = self.start();
+        if is_export {
+            let _ = self.maybe_warning_pragma()?;
+        }
+        if *self.t() == Tok::Module {
+            self.advance()?;
+            let m = self.modid()?;
+            return Ok(Located::new(self.span_from(start), IE::Module(m)));
+        }
+        if *self.t() == Tok::Pattern {
+            let ps = self.start();
+            self.advance()?;
+            let n = self.qcon()?;
+            let wspan = self.span_from(ps);
+            let w = Located::new(wspan, IEWrappedName::Pattern(Anno(ps), n));
+            return Ok(Located::new(self.span_from(start), IE::Var(w)));
+        }
+        if *self.t() == Tok::Default {
+            let ps = self.start();
+            self.advance()?;
+            let n = self.qtycon()?;
+            let wspan = self.span_from(ps);
+            let w = Located::new(wspan, IEWrappedName::Name(n));
+            return Ok(Located::new(self.span_from(start), IE::ThingAbs(w)));
+        }
+        let w = self.qcname_ext()?;
+        // export_subspec
+        if *self.t() == Tok::OParen {
+            self.advance()?;
+            let mut subs = Vec::new();
+            let mut wildcard = IEWildcard::No;
+            let mut idx = 0;
+            loop {
+                if *self.t() == Tok::CParen {
+                    break;
+                }
+                if *self.t() == Tok::DotDot {
+                    self.advance()?;
+                    wildcard = IEWildcard::Wildcard(idx);
+                } else {
+                    subs.push(self.qcname_ext()?);
+                    idx += 1;
+                }
+                if *self.t() == Tok::Comma {
+                    self.advance()?;
+                    continue;
+                }
+                break;
+            }
+            self.expect(Tok::CParen)?;
+            let span = self.span_from(start);
+            if matches!(wildcard, IEWildcard::Wildcard(_)) && subs.is_empty() {
+                return Ok(Located::new(span, IE::ThingAll(w)));
+            }
+            return Ok(Located::new(span, IE::ThingWith(w, wildcard, subs)));
+        }
+        let span = self.span_from(start);
+        let n = w.node.name();
+        let is_var = !n.node.exact && !matches!(n.node.ns, NameSpace::TcClsName | NameSpace::Data) && matches!(w.node, IEWrappedName::Name(_));
+        if is_var {
+            Ok(Located::new(span, IE::Var(w)))
+        } else {
+            Ok(Located::new(span, IE::ThingAbs(w)))
+        }
+    }
+
+    /// `qcname_ext`: qvar, an "ordinary" tycon, or `type` oqtycon.
+    fn qcname_ext(&mut self) -> PResult<LIEWrappedName> {
+        let start = self.start();
+        if *self.t() == Tok::Type {
+            self.advance()?;
+            let n = self.oqtycon()?;
+            return Ok(Located::new(self.span_from(start), IEWrappedName::Type(Anno(start), n)));
+        }
+        if *self.t() == Tok::Data {
+            self.advance()?;
+            let n = self.qvarcon_any()?;
+            return Ok(Located::new(self.span_from(start), IEWrappedName::Data(Anno(start), n)));
+        }
+        let n = self.qcname()?;
+        Ok(Located::new(n.span, IEWrappedName::Name(n)))
+    }
+
+    fn qvarcon_any(&mut self) -> PResult<LName> {
+        if let Some(n) = self.qvarid_or_qconid() {
+            let t = self.advance()?;
+            return Ok(Located::new(t.span, n));
+        }
+        self.parse_error_here()
+    }
+
+    /// `qcname`: qvar | oqtycon_no_varcon
+    fn qcname(&mut self) -> PResult<LName> {
+        let start = self.start();
+        match self.t().clone() {
+            Tok::QConId(q, s) => {
+                self.advance()?;
+                Ok(Located::new(self.span_from(start), RdrName::qual(&q, &s, NameSpace::TcClsName)))
+            }
+            Tok::ConId(s) => {
+                self.advance()?;
+                Ok(Located::new(self.span_from(start), RdrName::unqual(&s, NameSpace::TcClsName)))
+            }
+            Tok::QVarId(q, s) => {
+                self.advance()?;
+                Ok(Located::new(self.span_from(start), RdrName::qual(&q, &s, NameSpace::Var)))
+            }
+            Tok::OParen => {
+                self.advance()?;
+                let n = match self.t().clone() {
+                    Tok::ConSym(s) => RdrName::unqual(&s, NameSpace::TcClsName),
+                    Tok::QConSym(q, s) => RdrName::qual(&q, &s, NameSpace::TcClsName),
+                    Tok::Colon => RdrName::exact(":", NameSpace::Data),
+                    Tok::QVarSym(q, s) => RdrName::qual(&q, &s, NameSpace::Var),
+                    t => match Self::varsym_text(&t, true) {
+                        Some(s) => RdrName::unqual(&s, NameSpace::Var),
+                        None => return self.parse_error_here(),
+                    },
+                };
+                self.advance()?;
+                self.expect(Tok::CParen)?;
+                Ok(Located::new(self.span_from(start), n))
+            }
+            t => {
+                if let Some(s) = Self::varid_text(&t) {
+                    let s = Str::from(s);
+                    self.advance()?;
+                    Ok(Located::new(self.span_from(start), RdrName::unqual(&s, NameSpace::Var)))
+                } else {
+                    self.parse_error_here()
+                }
+            }
+        }
+    }
+
+    /// `oqtycon`: qtycon | ( qtyconsym )
+    pub fn oqtycon(&mut self) -> PResult<LName> {
+        let start = self.start();
+        if *self.t() == Tok::OParen {
+            self.advance()?;
+            let n = self.qtyconsym()?;
+            self.expect(Tok::CParen)?;
+            return Ok(Located::new(self.span_from(start), n.node));
+        }
+        self.qtycon()
+    }
+
+    pub fn qtycon(&mut self) -> PResult<LName> {
+        let n = match self.t() {
+            Tok::QConId(q, s) => RdrName::qual(q, s, NameSpace::TcClsName),
+            Tok::ConId(s) => RdrName::unqual(s, NameSpace::TcClsName),
+            _ => return self.parse_error_here(),
+        };
+        let t = self.advance()?;
+        Ok(Located::new(t.span, n))
+    }
+
+    pub fn qtyconsym(&mut self) -> PResult<LName> {
+        let n = match self.t() {
+            Tok::QConSym(q, s) => RdrName::qual(q, s, NameSpace::TcClsName),
+            Tok::QVarSym(q, s) => RdrName::qual(q, s, NameSpace::TcClsName),
+            Tok::ConSym(s) => RdrName::unqual(s, NameSpace::TcClsName),
+            Tok::VarSym(s) => RdrName::unqual(s, NameSpace::TcClsName),
+            Tok::Colon => RdrName::exact(":", NameSpace::Data),
+            Tok::Minus => RdrName::unqual("-", NameSpace::TcClsName),
+            Tok::Dot => RdrName::unqual(".", NameSpace::TcClsName),
+            Tok::Star(_) => RdrName::unqual("*", NameSpace::TcClsName),
+            Tok::Tilde => RdrName::unqual("~", NameSpace::TcClsName),
+            _ => return self.parse_error_here(),
+        };
+        let t = self.advance()?;
+        Ok(Located::new(t.span, n))
+    }
+
+    /// `qcon`: qconid | ( qconsym ) | syscon
+    pub fn qcon(&mut self) -> PResult<LName> {
+        let start = self.start();
+        match self.t().clone() {
+            Tok::QConId(q, s) => {
+                self.advance()?;
+                Ok(Located::new(start, RdrName::qual(&q, &s, NameSpace::Data)))
+            }
+            Tok::ConId(s) => {
+                self.advance()?;
+                Ok(Located::new(start, RdrName::unqual(&s, NameSpace::Data)))
+            }
+            Tok::OParen => {
+                self.advance()?;
+                let n = match self.t().clone() {
+                    Tok::ConSym(s) => {
+                        self.advance()?;
+                        RdrName::unqual(&s, NameSpace::Data)
+                    }
+                    Tok::QConSym(q, s) => {
+                        self.advance()?;
+                        RdrName::qual(&q, &s, NameSpace::Data)
+                    }
+                    Tok::Colon => {
+                        self.advance()?;
+                        RdrName::exact(":", NameSpace::Data)
+                    }
+                    Tok::CParen => RdrName::exact("()", NameSpace::Data),
+                    Tok::Comma => {
+                        let mut n = 0;
+                        while *self.t() == Tok::Comma {
+                            self.advance()?;
+                            n += 1;
+                        }
+                        RdrName::exact(&format!("({})", ",".repeat(n)), NameSpace::Data)
+                    }
+                    _ => return self.parse_error_here(),
+                };
+                self.expect(Tok::CParen)?;
+                Ok(Located::new(self.span_from(start), n))
+            }
+            Tok::OBrack => {
+                self.advance()?;
+                self.expect(Tok::CBrack)?;
+                Ok(Located::new(self.span_from(start), RdrName::exact("[]", NameSpace::Data)))
+            }
+            _ => self.parse_error_here(),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Imports
+
+    pub fn importdecl(&mut self) -> PResult<LImportDecl> {
+        let start = self.start();
+        self.expect(Tok::Import)?;
+        let mut source = false;
+        if let Tok::SourcePrag(_) = self.t() {
+            self.advance()?;
+            self.expect(Tok::ClosePrag)?;
+            source = true;
+        }
+        let mut safe = false;
+        if *self.t() == Tok::Safe {
+            self.advance()?;
+            safe = true;
+        }
+        let mut qualified = ImportQualified::Not;
+        if *self.t() == Tok::Qualified {
+            self.advance()?;
+            qualified = ImportQualified::Pre;
+        }
+        let mut pkg_qual = None;
+        if let Tok::String(src, s) = self.t().clone() {
+            self.advance()?;
+            pkg_qual = Some((src, s));
+        }
+        let module = self.modid()?;
+        if *self.t() == Tok::Qualified {
+            self.advance()?;
+            qualified = ImportQualified::Post;
+        }
+        let mut as_ = None;
+        if *self.t() == Tok::As {
+            self.advance()?;
+            as_ = Some(self.modid()?);
+        }
+        let mut list = None;
+        if *self.t() == Tok::OParen || *self.t() == Tok::Hiding {
+            let ls = self.start();
+            let kind = if *self.t() == Tok::Hiding {
+                self.advance()?;
+                ImportListKind::EverythingBut
+            } else {
+                ImportListKind::Exactly
+            };
+            self.expect(Tok::OParen)?;
+            let mut items = Vec::new();
+            loop {
+                while *self.t() == Tok::Comma {
+                    self.advance()?;
+                }
+                if *self.t() == Tok::CParen {
+                    break;
+                }
+                items.push(self.export_item(false)?);
+                if *self.t() == Tok::Comma {
+                    continue;
+                }
+                break;
+            }
+            self.expect(Tok::CParen)?;
+            list = Some((kind, Located::new(self.span_from(ls), items)));
+        }
+        let span = self.span_from(start);
+        Ok(Located::new(span, ImportDecl { module, pkg_qual, source, safe, qualified, as_, list, level: None }))
+    }
+
+    pub fn maybe_warning_pragma(&mut self) -> PResult<Option<Located<WarningTxt>>> {
+        let start = self.start();
+        match self.t().clone() {
+            Tok::DeprecatedPrag(_) => {
+                self.advance()?;
+                let msgs = self.strings()?;
+                self.expect(Tok::ClosePrag)?;
+                Ok(Some(Located::new(self.span_from(start), WarningTxt { deprecated: true, category: None, msgs })))
+            }
+            Tok::WarningPrag(_) => {
+                self.advance()?;
+                let category = self.warning_category()?;
+                let msgs = self.strings()?;
+                self.expect(Tok::ClosePrag)?;
+                Ok(Some(Located::new(self.span_from(start), WarningTxt { deprecated: false, category, msgs })))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn warning_category(&mut self) -> PResult<Option<Located<Str>>> {
+        if *self.t() == Tok::In {
+            let start = self.start();
+            self.advance()?;
+            if let Tok::String(src, _) = self.t().clone() {
+                self.advance()?;
+                return Ok(Some(Located::new(self.span_from(start), src)));
+            }
+            return self.parse_error_here();
+        }
+        Ok(None)
+    }
+
+    pub fn strings(&mut self) -> PResult<Vec<Located<(Str, String)>>> {
+        match self.t().clone() {
+            Tok::String(src, s) => {
+                let t = self.advance()?;
+                Ok(vec![Located::new(t.span, (src, s))])
+            }
+            Tok::OBrack => {
+                self.advance()?;
+                let mut v = Vec::new();
+                loop {
+                    if let Tok::String(src, s) = self.t().clone() {
+                        let t = self.advance()?;
+                        v.push(Located::new(t.span, (src, s)));
+                        if *self.t() == Tok::Comma {
+                            self.advance()?;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                self.expect(Tok::CBrack)?;
+                Ok(v)
+            }
+            _ => self.parse_error_here(),
+        }
+    }
+}
+
+/// A description of a token for error messages, as GHC shows it.
+pub fn token_desc(t: &Token) -> String {
+    match &t.tok {
+        Tok::VCCurly => "virtual }".to_string(),
+        Tok::VOCurly => "virtual {".to_string(),
+        Tok::Eof => "<eof>".to_string(),
+        Tok::Semi if is_virtual(t) => "virtual ;".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// GHC's `getMonoBind`, applied over a list of declarations: merge adjacent
+/// function clauses of the same function.
+pub fn getmonobind_decls(decls: Vec<LDecl>) -> Vec<LDecl> {
+    let mut out: Vec<LDecl> = Vec::with_capacity(decls.len());
+    let mut iter = decls.into_iter().peekable();
+    while let Some(d) = iter.next() {
+        match d.node {
+            Decl::Val(Bind::Fun { id, matches }) if fun_has_args(&matches) => {
+                let mut span = d.span;
+                let mut alts = matches.alts.node;
+                while let Some(next) = iter.peek() {
+                    let same = match &next.node {
+                        Decl::Val(Bind::Fun { id: id2, .. }) => id2.node.occ == id.node.occ && id2.node.qual == id.node.qual,
+                        _ => false,
+                    };
+                    if !same {
+                        break;
+                    }
+                    let next = iter.next().unwrap();
+                    span = span.combine(next.span);
+                    if let Decl::Val(Bind::Fun { matches: m2, .. }) = next.node {
+                        alts.extend(m2.alts.node);
+                    }
+                }
+                let alts_span = alts.iter().fold(crate::span::NO_SPAN, |s, m| s.combine(m.span));
+                out.push(Located::new(
+                    span,
+                    Decl::Val(Bind::Fun { id, matches: MatchGroup { origin: matches.origin, alts: Located::new(alts_span, alts), ann: ListAnn::default() } }),
+                ));
+            }
+            node => out.push(Located::new(d.span, node)),
+        }
+    }
+    out
+}
+
+pub fn getmonobind_binds(binds: Vec<LBind>) -> Vec<LBind> {
+    let mut out: Vec<LBind> = Vec::with_capacity(binds.len());
+    let mut iter = binds.into_iter().peekable();
+    while let Some(d) = iter.next() {
+        match d.node {
+            Bind::Fun { id, matches } if fun_has_args(&matches) => {
+                let mut span = d.span;
+                let mut alts = matches.alts.node;
+                while let Some(next) = iter.peek() {
+                    let same = match &next.node {
+                        Bind::Fun { id: id2, .. } => id2.node.occ == id.node.occ && id2.node.qual == id.node.qual,
+                        _ => false,
+                    };
+                    if !same {
+                        break;
+                    }
+                    let next = iter.next().unwrap();
+                    span = span.combine(next.span);
+                    if let Bind::Fun { matches: m2, .. } = next.node {
+                        alts.extend(m2.alts.node);
+                    }
+                }
+                let alts_span = alts.iter().fold(crate::span::NO_SPAN, |s, m| s.combine(m.span));
+                out.push(Located::new(span, Bind::Fun { id, matches: MatchGroup { origin: matches.origin, alts: Located::new(alts_span, alts), ann: ListAnn::default() } }));
+            }
+            node => out.push(Located::new(d.span, node)),
+        }
+    }
+    out
+}
+
+fn fun_has_args(m: &MatchGroup) -> bool {
+    m.alts.node.len() == 1 && !m.alts.node[0].node.pats.node.is_empty()
+}
+
+/// Parse a whole module.
+pub fn parse_module(src: &str, file: &str, exts: ExtSet) -> PResult<ParsedModule> {
+    let p = Parser::new(src, file, exts)?;
+    p.parse_module()
+}
+
+/// Parse a standalone expression (GHC's `parseExpression`), as HLint does
+/// for the rules in its configuration.
+pub fn parse_expression(src: &str, exts: ExtSet) -> PResult<LExpr> {
+    let mut p = Parser::new(src, "<interactive>", exts)?;
+    // The lexer starts at the beginning of a line with no layout context.
+    let e = p.exp()?;
+    while *p.t() == Tok::Semi {
+        p.advance()?;
+    }
+    if *p.t() != Tok::Eof {
+        return p.parse_error_here();
+    }
+    Ok(e)
+}
+
+/// Parse a single import declaration.
+pub fn parse_import(src: &str, exts: ExtSet) -> PResult<LImportDecl> {
+    let mut p = Parser::new(src, "<interactive>", exts)?;
+    let i = p.importdecl()?;
+    while *p.t() == Tok::Semi {
+        p.advance()?;
+    }
+    if *p.t() != Tok::Eof {
+        return p.parse_error_here();
+    }
+    Ok(i)
+}
+
+/// Parse a single declaration.
+pub fn parse_decl(src: &str, exts: ExtSet) -> PResult<LDecl> {
+    let mut p = Parser::new(src, "<interactive>", exts)?;
+    let d = match p.topdecl()? {
+        Some(d) => d,
+        None => return p.parse_error_here(),
+    };
+    while *p.t() == Tok::Semi {
+        p.advance()?;
+    }
+    if *p.t() != Tok::Eof {
+        return p.parse_error_here();
+    }
+    Ok(d)
+}

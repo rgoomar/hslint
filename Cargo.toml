@@ -1,0 +1,26 @@
+[package]
+name = "hslint-rs"
+version = "0.1.0"
+edition = "2024"
+description = "A fast Rust port of HLint, the Haskell linter"
+license = "BSD-3-Clause"
+
+[[bin]]
+name = "hslint-rs"
+path = "src/main.rs"
+
+[dependencies]
+compact_str = "0.8"
+rayon = "1.10"
+yaml-rust2 = "0.9"
+unicode-general-category = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1

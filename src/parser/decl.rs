@@ -1,0 +1,1612 @@
+//! Declarations, bindings and their helpers.
+
+use super::expr::{bx, list_span, sig_type_from};
+use super::pat::{is_data_con, is_fun_lhs};
+use super::ty::check_context;
+use super::{getmonobind_decls, PResult, ParseError, Parser};
+use crate::ast::*;
+use crate::lexer::{InlineKind, Tok};
+use crate::span::{Span, Str, NO_SPAN};
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub enum DeclCtx {
+    Top,
+    Local,
+    Class,
+    Instance,
+}
+
+impl<'a> Parser<'a> {
+    pub fn topdecl(&mut self) -> PResult<Option<LDecl>> {
+        self.decl_in(DeclCtx::Top)
+    }
+
+    /// Parse one declaration in the given context, or None if the current
+    /// token cannot start one.
+    pub fn decl_in(&mut self, ctx: DeclCtx) -> PResult<Option<LDecl>> {
+        let start = self.start();
+        let d = match self.t().clone() {
+            Tok::Class if ctx == DeclCtx::Top => self.class_decl()?,
+            Tok::Data | Tok::Newtype if ctx == DeclCtx::Top => self.data_decl()?,
+            Tok::Type if ctx == DeclCtx::Top => self.type_decl()?,
+            Tok::Instance if ctx == DeclCtx::Top => self.instance_decl()?,
+            Tok::Deriving if ctx == DeclCtx::Top => self.standalone_deriving()?,
+            Tok::Default if ctx == DeclCtx::Top => self.default_decl()?,
+            Tok::Foreign if ctx == DeclCtx::Top => self.foreign_decl()?,
+            Tok::DeprecatedPrag(src) if ctx == DeclCtx::Top => {
+                self.advance()?;
+                let decls = self.warn_decls(true)?;
+                self.expect(Tok::ClosePrag)?;
+                Located::new(self.span_from(start), Decl::Warning(WarnDecls { src, decls }))
+            }
+            Tok::WarningPrag(src) if ctx == DeclCtx::Top => {
+                self.advance()?;
+                let decls = self.warn_decls(false)?;
+                self.expect(Tok::ClosePrag)?;
+                Located::new(self.span_from(start), Decl::Warning(WarnDecls { src, decls }))
+            }
+            Tok::RulesPrag(src) if ctx == DeclCtx::Top => {
+                self.advance()?;
+                let rules = self.rules()?;
+                self.expect(Tok::ClosePrag)?;
+                Located::new(self.span_from(start), Decl::Rule(RuleDecls { src, rules }))
+            }
+            Tok::AnnPrag(src) if ctx == DeclCtx::Top => self.annotation(src)?,
+            // Class bodies: associated types and default signatures
+            Tok::Data | Tok::Type if ctx == DeclCtx::Class => self.at_decl_cls()?,
+            Tok::Default if ctx == DeclCtx::Class => {
+                self.advance()?;
+                let e = self.infixexp(false)?;
+                let v = self.check_val_sig_lhs(&e)?;
+                self.expect(Tok::DColon)?;
+                let t = self.sigtype()?;
+                Located::new(self.span_from(start), Decl::Sig(Sig::ClassOpSig(true, vec![v], t)))
+            }
+            Tok::Data | Tok::Newtype | Tok::Type if ctx == DeclCtx::Instance => self.at_decl_inst()?,
+            Tok::Infix | Tok::Infixl | Tok::Infixr => self.fixity_decl()?,
+            Tok::Pattern => self.pattern_synonym()?,
+            Tok::InlinePrag(..)
+            | Tok::OpaquePrag(_)
+            | Tok::SpecPrag(_)
+            | Tok::SpecInlinePrag(..)
+            | Tok::MinimalPrag(_)
+            | Tok::CompletePrag(_)
+            | Tok::SccPrag(_) => self.sig_pragma()?,
+            _ => {
+                if !self.starts_aexp() && !matches!(self.t(), Tok::Minus | Tok::Percent) {
+                    return Ok(None);
+                }
+                self.value_decl(ctx)?
+            }
+        };
+        Ok(Some(d))
+    }
+
+    /// `decl_no_th`/`sigdecl` for expressions-headed declarations.
+    fn value_decl(&mut self, ctx: DeclCtx) -> PResult<LDecl> {
+        let start = self.start();
+        let lhs = self.infixexp(false)?;
+        match self.t() {
+            Tok::DColon => {
+                self.advance()?;
+                let sig = self.sigtype()?;
+                if matches!(self.t(), Tok::Equal | Tok::Vbar) {
+                    // x :: ty = rhs, a pattern binding
+                    let ty = match sig.node.bndrs {
+                        None => sig.node.body,
+                        Some(b) => Located::new(sig.span, Type::ForAll(bx(ForAllTelescope::Invis(b)), bx(sig.node.body))),
+                    };
+                    let p = self.expr_to_pat(lhs)?;
+                    let pspan = p.span.combine(ty.span);
+                    let p = Located::new(pspan, Pat::Sig(bx(p), ty));
+                    let rhs = self.rhs()?;
+                    return Ok(Located::new(self.span_from(start), Decl::Val(Bind::Pat { lhs: p, rhs })));
+                }
+                let v = self.check_val_sig_lhs(&lhs)?;
+                let span = self.span_from(start);
+                let s = if ctx == DeclCtx::Class || ctx == DeclCtx::Instance {
+                    Sig::ClassOpSig(false, vec![v], sig)
+                } else {
+                    Sig::TypeSig(vec![v], sig)
+                };
+                Ok(Located::new(span, Decl::Sig(s)))
+            }
+            Tok::Comma => {
+                let v = self.check_val_sig_lhs(&lhs)?;
+                let mut vs = vec![v];
+                while *self.t() == Tok::Comma {
+                    self.advance()?;
+                    vs.push(self.var()?);
+                }
+                self.expect(Tok::DColon)?;
+                let sig = self.sigtype()?;
+                let span = self.span_from(start);
+                let s = if ctx == DeclCtx::Class || ctx == DeclCtx::Instance {
+                    Sig::ClassOpSig(false, vs, sig)
+                } else {
+                    Sig::TypeSig(vs, sig)
+                };
+                Ok(Located::new(span, Decl::Sig(s)))
+            }
+            Tok::Equal | Tok::Vbar => {
+                let rhs = self.rhs()?;
+                let span = self.span_from(start);
+                self.check_val_def(span, lhs, rhs)
+            }
+            _ => {
+                if ctx == DeclCtx::Top {
+                    // a bare top-level splice
+                    let span = lhs.span;
+                    let d = match lhs.node {
+                        Expr::UntypedSplice(s) => SpliceDecl { splice: s, explicit: true },
+                        node => SpliceDecl { splice: Splice::Expr(bx(Located::new(span, node))), explicit: false },
+                    };
+                    return Ok(Located::new(span, Decl::Splice(d)));
+                }
+                if ctx == DeclCtx::Local {
+                    if let Expr::UntypedSplice(s) = lhs.node {
+                        return Ok(Located::new(lhs.span, Decl::Splice(SpliceDecl { splice: s, explicit: true })));
+                    }
+                }
+                self.parse_error_here()
+            }
+        }
+    }
+
+    fn check_val_sig_lhs(&self, e: &LExpr) -> PResult<LName> {
+        match &e.node {
+            Expr::Var(n) if !is_data_con(&n.node) && n.node.qual.is_none() => Ok(Located::new(e.span, n.node.clone())),
+            _ => Err(ParseError { span: e.span, msg: "Invalid type signature".to_string() }),
+        }
+    }
+
+    /// GHC's `checkValDef`: a function binding or a pattern binding.
+    fn check_val_def(&mut self, span: Span, lhs: LExpr, rhs: GRHSs) -> PResult<LDecl> {
+        if let Some(f) = is_fun_lhs(&lhs) {
+            let mut pats = Vec::new();
+            for a in f.args {
+                pats.push(self.expr_to_pat(a)?);
+            }
+            let pats_span = list_span(&pats);
+            let m = Match {
+                ctxt: MatchContext::FunRhs { fun: f.fun.clone(), infix: f.infix, strict: false },
+                pats: Located::new(pats_span, pats),
+                grhss: rhs,
+            };
+            let mg = MatchGroup { origin: Origin::FromSource, alts: Located::new(span, vec![Located::new(span, m)]), ann: ListAnn::default() };
+            return Ok(Located::new(span, Decl::Val(Bind::Fun { id: f.fun, matches: mg })));
+        }
+        let p = self.expr_to_pat(lhs)?;
+        Ok(Located::new(span, Decl::Val(Bind::Pat { lhs: p, rhs })))
+    }
+
+    /// `rhs`: `= exp wherebinds` or guarded right-hand sides.
+    pub fn rhs(&mut self) -> PResult<GRHSs> {
+        let grhss = if *self.t() == Tok::Equal {
+            let start = self.start();
+            self.advance()?;
+            let body = self.exp()?;
+            vec![Located::new(self.span_from(start), GRHS { guards: vec![], body })]
+        } else {
+            let mut v = Vec::new();
+            while *self.t() == Tok::Vbar {
+                v.push(self.gdpat(false)?);
+            }
+            v
+        };
+        let binds = self.wherebinds()?;
+        Ok(GRHSs { grhss, binds, ann: ListAnn::default() })
+    }
+
+    pub fn wherebinds(&mut self) -> PResult<LocalBinds> {
+        if *self.t() == Tok::Where {
+            self.advance()?;
+            return self.binds();
+        }
+        Ok(LocalBinds::Empty)
+    }
+
+    /// `binds`: a declaration list (or implicit-parameter bindings).
+    pub fn binds(&mut self) -> PResult<LocalBinds> {
+        // Implicit parameter bindings: ?x = e
+        let is_ip = {
+            let s = self.snapshot();
+            let mut r = false;
+            if matches!(self.t(), Tok::OCurly | Tok::VOCurly) {
+                self.advance()?;
+                while *self.t() == Tok::Semi {
+                    self.advance()?;
+                }
+                r = matches!(self.t(), Tok::DupIpVarId(_));
+            }
+            self.restore(s);
+            r
+        };
+        if is_ip {
+            let (bs, span) = self.block(|p| {
+                if let Tok::DupIpVarId(n) = p.t().clone() {
+                    let start = p.start();
+                    let nt = p.advance()?;
+                    p.expect(Tok::Equal)?;
+                    let e = p.exp()?;
+                    Ok(Some(Located::new(p.span_from(start), IPBind { name: Located::new(nt.span, n), expr: e })))
+                } else {
+                    Ok(None)
+                }
+            })?;
+            return Ok(LocalBinds::IP(Located::new(span, ()), bs));
+        }
+        let explicit = *self.t() == Tok::OCurly;
+        let start = self.start();
+        let (decls, span) = self.block(|p| p.decl_in(DeclCtx::Local))?;
+        let span = if explicit { self.span_from(start) } else { span };
+        let (binds, sigs) = partition_binds(decls)?;
+        if binds.is_empty() && sigs.is_empty() {
+            return Ok(LocalBinds::Val(Located::new(span, ()), vec![], vec![]));
+        }
+        Ok(LocalBinds::Val(Located::new(span, ()), binds, sigs))
+    }
+
+    /// `[d| ... |]` contents.
+    pub fn cvtopbody(&mut self) -> PResult<Vec<LDecl>> {
+        let (decls, _) = self.block(|p| p.decl_in(DeclCtx::Top))?;
+        Ok(getmonobind_decls(decls))
+    }
+
+    fn fixity_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        let dir = match self.t() {
+            Tok::Infix => FixityDir::InfixN,
+            Tok::Infixl => FixityDir::InfixL,
+            _ => FixityDir::InfixR,
+        };
+        self.advance()?;
+        let prec = if let Tok::Integer(_, v) = self.t() {
+            let v = *v as i64;
+            self.advance()?;
+            v
+        } else {
+            9
+        };
+        let namespace = match self.t() {
+            Tok::Type => {
+                self.advance()?;
+                Some(true)
+            }
+            Tok::Data => {
+                self.advance()?;
+                Some(false)
+            }
+            _ => None,
+        };
+        let mut names = vec![self.op_name()?];
+        while *self.t() == Tok::Comma {
+            self.advance()?;
+            names.push(self.op_name()?);
+        }
+        Ok(Located::new(self.span_from(start), Decl::Sig(Sig::FixSig(FixitySig { namespace, names, prec, dir }))))
+    }
+
+    /// `op`: varop | conop | `->`
+    fn op_name(&mut self) -> PResult<LName> {
+        let start = self.start();
+        if *self.t() == Tok::Backquote {
+            self.advance()?;
+            let n = match self.t().clone() {
+                Tok::ConId(s) => RdrName::unqual(&s, NameSpace::Data),
+                t => match Self::varid_text(&t) {
+                    Some(s) => RdrName::var(s),
+                    None => return self.parse_error_here(),
+                },
+            };
+            self.advance()?;
+            self.expect(Tok::Backquote)?;
+            return Ok(Located::new(self.span_from(start), n));
+        }
+        if *self.t() == Tok::RArrow {
+            self.advance()?;
+            return Ok(Located::new(self.span_from(start), RdrName::exact("->", NameSpace::TcClsName)));
+        }
+        let n = self.sym_name(true)?;
+        Ok(Located::new(self.span_from(start), n))
+    }
+
+    fn activation(&mut self) -> PResult<Activation> {
+        if *self.t() != Tok::OBrack {
+            return Ok(Activation::Always);
+        }
+        self.advance()?;
+        let tilde = match self.t() {
+            Tok::Tilde => {
+                self.advance()?;
+                true
+            }
+            Tok::VarSym(s) if s == "~" => {
+                self.advance()?;
+                true
+            }
+            _ => false,
+        };
+        let act = match self.t().clone() {
+            Tok::Integer(src, v) => {
+                self.advance()?;
+                if tilde {
+                    Activation::ActiveBefore(src, v as i64)
+                } else {
+                    Activation::Active(src, v as i64)
+                }
+            }
+            _ => Activation::Never,
+        };
+        self.expect(Tok::CBrack)?;
+        Ok(act)
+    }
+
+    fn sig_pragma(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        let sig = match self.t().clone() {
+            Tok::InlinePrag(src, kind, conlike) => {
+                self.advance()?;
+                let act = self.activation()?;
+                let n = self.qvarcon()?;
+                self.expect(Tok::ClosePrag)?;
+                let kind = match kind {
+                    InlineKind::Inline => InlineSpec::Inline,
+                    InlineKind::Inlinable => InlineSpec::Inlinable,
+                    InlineKind::NoInline => InlineSpec::NoInline,
+                };
+                Sig::InlineSig(n, InlinePragma { src, kind, conlike, activation: act })
+            }
+            Tok::OpaquePrag(src) => {
+                self.advance()?;
+                let n = self.qvar()?;
+                self.expect(Tok::ClosePrag)?;
+                Sig::InlineSig(n, InlinePragma { src, kind: InlineSpec::Opaque, conlike: false, activation: Activation::Never })
+            }
+            Tok::SccPrag(src) => {
+                self.advance()?;
+                let n = self.qvar()?;
+                let label = if let Tok::String(s, v) = self.t().clone() {
+                    let t = self.advance()?;
+                    Some(Located::new(t.span, (s, v)))
+                } else {
+                    None
+                };
+                self.expect(Tok::ClosePrag)?;
+                Sig::SCCFunSig(src, n, label)
+            }
+            Tok::SpecPrag(src) | Tok::SpecInlinePrag(src, _) => {
+                let inl = match self.t() {
+                    Tok::SpecInlinePrag(_, true) => InlineSpec::Inline,
+                    Tok::SpecInlinePrag(_, false) => InlineSpec::NoInline,
+                    _ => InlineSpec::NoUserInline,
+                };
+                self.advance()?;
+                if *self.t() == Tok::Instance {
+                    self.advance()?;
+                    let t = self.sigtype()?;
+                    self.expect(Tok::ClosePrag)?;
+                    Sig::SpecInstSig(src, t)
+                } else {
+                    let act = self.activation()?;
+                    let n = self.qvar()?;
+                    self.expect(Tok::DColon)?;
+                    let mut tys = vec![self.sigtype()?];
+                    while *self.t() == Tok::Comma {
+                        self.advance()?;
+                        tys.push(self.sigtype()?);
+                    }
+                    self.expect(Tok::ClosePrag)?;
+                    Sig::SpecSig(n, tys, InlinePragma { src, kind: inl, conlike: false, activation: act })
+                }
+            }
+            Tok::MinimalPrag(src) => {
+                self.advance()?;
+                let bf_start = self.start();
+                let bf = if *self.t() == Tok::ClosePrag {
+                    Located::new(NO_SPAN, BooleanFormula::And(vec![]))
+                } else {
+                    self.boolformula()?
+                };
+                let _ = bf_start;
+                self.expect(Tok::ClosePrag)?;
+                Sig::MinimalSig(src, bf)
+            }
+            Tok::CompletePrag(src) => {
+                self.advance()?;
+                let mut names = vec![self.qcon()?];
+                while *self.t() == Tok::Comma {
+                    self.advance()?;
+                    names.push(self.qcon()?);
+                }
+                let tc = if *self.t() == Tok::DColon {
+                    self.advance()?;
+                    Some(self.gtycon()?)
+                } else {
+                    None
+                };
+                self.expect(Tok::ClosePrag)?;
+                Sig::CompleteMatchSig(src, names, tc)
+            }
+            _ => return self.parse_error_here(),
+        };
+        Ok(Located::new(self.span_from(start), Decl::Sig(sig)))
+    }
+
+    fn qvarcon(&mut self) -> PResult<LName> {
+        if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..)) {
+            return self.qcon();
+        }
+        if *self.t() == Tok::OParen {
+            let s = self.snapshot();
+            if let Ok(n) = self.qvar() {
+                return Ok(n);
+            }
+            self.restore(s);
+            return self.qcon();
+        }
+        self.qvar()
+    }
+
+    fn boolformula(&mut self) -> PResult<Located<BooleanFormula>> {
+        let start = self.start();
+        let a = self.boolformula_and()?;
+        if *self.t() == Tok::Vbar {
+            self.advance()?;
+            let b = self.boolformula()?;
+            return Ok(Located::new(self.span_from(start), BooleanFormula::Or(vec![a, b])));
+        }
+        Ok(a)
+    }
+
+    fn boolformula_and(&mut self) -> PResult<Located<BooleanFormula>> {
+        let start = self.start();
+        let mut xs = vec![self.boolformula_atom()?];
+        while *self.t() == Tok::Comma {
+            self.advance()?;
+            xs.push(self.boolformula_atom()?);
+        }
+        Ok(Located::new(self.span_from(start), BooleanFormula::And(xs)))
+    }
+
+    fn boolformula_atom(&mut self) -> PResult<Located<BooleanFormula>> {
+        let start = self.start();
+        if *self.t() == Tok::OParen {
+            let nx = self.peek2()?;
+            if !super::Parser::is_qvarsym(&nx.tok) {
+                self.advance()?;
+                let f = self.boolformula()?;
+                self.expect(Tok::CParen)?;
+                return Ok(Located::new(self.span_from(start), BooleanFormula::Parens(bx(f))));
+            }
+        }
+        let n = self.name_var()?;
+        Ok(Located::new(n.span, BooleanFormula::Var(n)))
+    }
+
+    fn name_var(&mut self) -> PResult<LName> {
+        if matches!(self.t(), Tok::ConId(_)) || (*self.t() == Tok::OParen && matches!(self.peek2()?.tok, Tok::ConSym(_) | Tok::Colon)) {
+            return self.qcon();
+        }
+        self.var()
+    }
+
+    fn warn_decls(&mut self, deprecated: bool) -> PResult<Vec<Located<WarnDecl>>> {
+        let mut v = Vec::new();
+        loop {
+            while *self.t() == Tok::Semi {
+                self.advance()?;
+            }
+            if *self.t() == Tok::ClosePrag {
+                break;
+            }
+            let start = self.start();
+            let category = if deprecated { None } else { self.warning_category()? };
+            let namespace = match self.t() {
+                Tok::Type => {
+                    self.advance()?;
+                    Some(true)
+                }
+                Tok::Data => {
+                    self.advance()?;
+                    Some(false)
+                }
+                _ => None,
+            };
+            let mut names = vec![self.name_var()?];
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+                names.push(self.name_var()?);
+            }
+            let msgs = self.strings()?;
+            v.push(Located::new(self.span_from(start), WarnDecl { namespace, names, txt: WarningTxt { deprecated, category, msgs } }));
+            if *self.t() == Tok::Semi {
+                continue;
+            }
+            break;
+        }
+        Ok(v)
+    }
+
+    fn rules(&mut self) -> PResult<Vec<Located<RuleDecl>>> {
+        let mut v = Vec::new();
+        loop {
+            while *self.t() == Tok::Semi {
+                self.advance()?;
+            }
+            let start = self.start();
+            let (src, name) = match self.t().clone() {
+                Tok::String(s, n) => (s, n),
+                _ => break,
+            };
+            let nt = self.advance()?;
+            let act = self.activation()?;
+            let mut ty_bndrs = None;
+            let mut tm_bndrs = Vec::new();
+            if *self.t() == Tok::Forall {
+                self.advance()?;
+                let vars = self.rule_vars()?;
+                self.expect_dot()?;
+                if *self.t() == Tok::Forall {
+                    self.advance()?;
+                    let vars2 = self.rule_vars()?;
+                    self.expect_dot()?;
+                    ty_bndrs = Some(
+                        vars.into_iter()
+                            .map(|r| match r.node {
+                                RuleBndr::Plain(n) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: None }),
+                                RuleBndr::Sig(n, k) => Located::new(r.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n), kind: Some(k) }),
+                            })
+                            .collect(),
+                    );
+                    tm_bndrs = vars2;
+                } else {
+                    tm_bndrs = vars;
+                }
+            }
+            let lhs = self.infixexp(false)?;
+            self.expect(Tok::Equal)?;
+            let rhs = self.exp()?;
+            v.push(Located::new(
+                self.span_from(start),
+                RuleDecl { name: Located::new(nt.span, (src, name)), act, ty_bndrs, tm_bndrs, lhs, rhs },
+            ));
+            if *self.t() == Tok::Semi {
+                continue;
+            }
+            break;
+        }
+        Ok(v)
+    }
+
+    fn expect_dot(&mut self) -> PResult<()> {
+        match self.t() {
+            Tok::Dot | Tok::Proj(_) => {
+                self.advance()?;
+                Ok(())
+            }
+            Tok::VarSym(s) if s == "." => {
+                self.advance()?;
+                Ok(())
+            }
+            _ => self.parse_error_here(),
+        }
+    }
+
+    fn rule_vars(&mut self) -> PResult<Vec<Located<RuleBndr>>> {
+        let mut v = Vec::new();
+        loop {
+            let start = self.start();
+            if *self.t() == Tok::OParen {
+                self.advance()?;
+                let n = self.varid(NameSpace::Var)?;
+                self.expect(Tok::DColon)?;
+                let t = self.ctype()?;
+                self.expect(Tok::CParen)?;
+                v.push(Located::new(self.span_from(start), RuleBndr::Sig(n, t)));
+            } else if Self::varid_text(self.t()).is_some() {
+                let n = self.varid(NameSpace::Var)?;
+                v.push(Located::new(n.span, RuleBndr::Plain(n)));
+            } else {
+                break;
+            }
+        }
+        Ok(v)
+    }
+
+    fn annotation(&mut self, src: Str) -> PResult<LDecl> {
+        let start = self.start();
+        self.advance()?;
+        let provenance = match self.t() {
+            Tok::Type => {
+                self.advance()?;
+                let n = if *self.t() == Tok::OParen {
+                    self.oqtycon()?
+                } else {
+                    self.qtycon()?
+                };
+                AnnProvenance::Type(n)
+            }
+            Tok::Module => {
+                self.advance()?;
+                AnnProvenance::Module
+            }
+            _ => AnnProvenance::Value(self.name_var()?),
+        };
+        let e = self.aexp()?;
+        self.expect(Tok::ClosePrag)?;
+        Ok(Located::new(self.span_from(start), Decl::Ann(AnnDecl { src, provenance, expr: e })))
+    }
+
+    fn default_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Default)?;
+        let class = if matches!(self.t(), Tok::ConId(_) | Tok::QConId(..)) { Some(self.qtycon()?) } else { None };
+        self.expect(Tok::OParen)?;
+        let mut tys = Vec::new();
+        if *self.t() != Tok::CParen {
+            tys.push(self.ktype()?);
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+                tys.push(self.ktype()?);
+            }
+        }
+        self.expect(Tok::CParen)?;
+        Ok(Located::new(self.span_from(start), Decl::Default(DefaultDecl { class, tys })))
+    }
+
+    fn foreign_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Foreign)?;
+        let is_import = match self.t() {
+            Tok::Import => true,
+            Tok::Export => false,
+            _ => return self.parse_error_here(),
+        };
+        self.advance()?;
+        let cconv = match self.t() {
+            Tok::StdCallConv => "stdcall",
+            Tok::CCallConv => "ccall",
+            Tok::CApiConv => "capi",
+            Tok::PrimCallConv => "prim",
+            Tok::JavaScriptCallConv => "javascript",
+            _ => return self.parse_error_here(),
+        };
+        self.advance()?;
+        let safety = if is_import {
+            match self.t() {
+                Tok::Unsafe => {
+                    self.advance()?;
+                    Some(Str::from("unsafe"))
+                }
+                Tok::Safe => {
+                    self.advance()?;
+                    Some(Str::from("safe"))
+                }
+                Tok::Interruptible => {
+                    self.advance()?;
+                    Some(Str::from("interruptible"))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let entity = if let Tok::String(s, v) = self.t().clone() {
+            let t = self.advance()?;
+            Some(Located::new(t.span, (s, v)))
+        } else {
+            None
+        };
+        let name = self.var()?;
+        self.expect(Tok::DColon)?;
+        let ty = self.sigtype()?;
+        let d = if is_import {
+            ForeignDecl::Import { name, ty, cconv: Str::from(cconv), safety, entity }
+        } else {
+            ForeignDecl::Export { name, ty, cconv: Str::from(cconv), entity }
+        };
+        Ok(Located::new(self.span_from(start), Decl::Foreign(d)))
+    }
+
+    fn pattern_synonym(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Pattern)?;
+        // pattern synonym signature: pattern P, Q :: ty
+        let s = self.snapshot();
+        let is_sig = {
+            let mut ok = false;
+            if self.qcon().is_ok() {
+                loop {
+                    if *self.t() == Tok::Comma {
+                        self.advance()?;
+                        if self.qcon().is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    ok = *self.t() == Tok::DColon;
+                    break;
+                }
+            }
+            ok
+        };
+        self.restore(s);
+        if is_sig {
+            let mut names = vec![self.qcon()?];
+            while *self.t() == Tok::Comma {
+                self.advance()?;
+                names.push(self.qcon()?);
+            }
+            self.expect(Tok::DColon)?;
+            let ty = self.sigtype()?;
+            return Ok(Located::new(self.span_from(start), Decl::Sig(Sig::PatSynSig(names, ty))));
+        }
+        // pattern_synonym_lhs
+        let (id, args) = if Self::varid_text(self.t()).is_some() {
+            let l = self.varid(NameSpace::Var)?;
+            let op = if *self.t() == Tok::Backquote {
+                self.advance()?;
+                let n = self.qcon()?;
+                self.expect(Tok::Backquote)?;
+                n
+            } else {
+                let st = self.start();
+                let n = self.sym_name(false)?;
+                Located::new(self.span_from(st), n)
+            };
+            let r = self.varid(NameSpace::Var)?;
+            (op, PatSynArgs::Infix(l, r))
+        } else {
+            let con = self.qcon()?;
+            if *self.t() == Tok::OCurly {
+                self.advance()?;
+                let mut fs = Vec::new();
+                loop {
+                    if *self.t() == Tok::CCurly {
+                        break;
+                    }
+                    fs.push(self.var()?);
+                    if *self.t() == Tok::Comma {
+                        self.advance()?;
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(Tok::CCurly)?;
+                (con, PatSynArgs::Record(fs))
+            } else {
+                let mut vs = Vec::new();
+                while Self::varid_text(self.t()).is_some() {
+                    vs.push(self.varid(NameSpace::Var)?);
+                }
+                (con, PatSynArgs::Prefix(vs))
+            }
+        };
+        let (dir_bidir, explicit) = match self.t() {
+            Tok::Equal => (true, false),
+            Tok::LArrow => (false, true),
+            _ => return self.parse_error_here(),
+        };
+        self.advance()?;
+        let e = self.exp()?;
+        let def = self.expr_to_pat(e)?;
+        let dir = if dir_bidir {
+            PatSynDir::ImplicitBidirectional
+        } else if explicit && *self.t() == Tok::Where {
+            self.advance()?;
+            let (decls, span) = self.block(|p| p.decl_in(DeclCtx::Local))?;
+            let decls = getmonobind_decls(decls);
+            let mut alts = Vec::new();
+            for d in decls {
+                if let Decl::Val(Bind::Fun { matches, .. }) = d.node {
+                    alts.extend(matches.alts.node);
+                }
+            }
+            PatSynDir::ExplicitBidirectional(MatchGroup { origin: Origin::FromSource, alts: Located::new(span, alts), ann: ListAnn::default() })
+        } else {
+            PatSynDir::Unidirectional
+        };
+        Ok(Located::new(self.span_from(start), Decl::Val(Bind::PatSyn(PatSynBind { id, args, def, dir }))))
+    }
+
+    // -----------------------------------------------------------------
+    // Type and class declarations
+
+    /// `tycl_hdr`: an optional context, then the declaration head.
+    fn tycl_hdr(&mut self) -> PResult<(Option<Located<Vec<LType>>>, LType)> {
+        let b = self.btype()?;
+        if *self.t() == Tok::DArrow {
+            self.advance()?;
+            let ctx = check_context(b);
+            let t = self.type_()?;
+            return Ok((Some(ctx), t));
+        }
+        Ok((None, b))
+    }
+
+    /// GHC's `checkTyClHdr`: split a declaration head into the name, its
+    /// binders and whether it was infix.
+    fn check_tycl_hdr(&self, t: &LType) -> PResult<(LName, Vec<LTyVarBndr>, bool)> {
+        fn to_bndr(t: &LType) -> Option<LTyVarBndr> {
+            match &t.node {
+                Type::TyVar(_, n) if !is_tc_name(&n.node) => {
+                    Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(n.clone()), kind: None }))
+                }
+                Type::Wildcard => Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: None })),
+                Type::Par(inner) => match &inner.node {
+                    Type::KindSig(v, k) => match &v.node {
+                        Type::TyVar(_, n) => Some(Located::new(
+                            t.span,
+                            TyVarBndr { flag: BndrFlag::Specified, name: Some(n.clone()), kind: Some((**k).clone()) },
+                        )),
+                        Type::Wildcard => Some(Located::new(t.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: Some((**k).clone()) })),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Type::Record(_) => None,
+                _ => None,
+            }
+        }
+        fn is_tc_name(n: &RdrName) -> bool {
+            matches!(n.ns, NameSpace::TcClsName | NameSpace::Data)
+        }
+        fn go(t: &LType, acc: &mut Vec<LTyVarBndr>) -> Option<(LName, bool)> {
+            match &t.node {
+                Type::TyVar(_, n) if is_tc_name(&n.node) || n.node.is_sym() => Some((n.clone(), false)),
+                Type::Op(_, l, op, r) => {
+                    acc.insert(0, to_bndr(r)?);
+                    acc.insert(0, to_bndr(l)?);
+                    Some((op.clone(), true))
+                }
+                Type::App(f, a) => {
+                    acc.insert(0, to_bndr(a)?);
+                    go(f, acc)
+                }
+                Type::AppKind(f, k) => {
+                    acc.insert(0, Located::new(k.span, TyVarBndr { flag: BndrFlag::Specified, name: None, kind: Some((**k).clone()) }));
+                    go(f, acc)
+                }
+                Type::Par(inner) => go(inner, acc),
+                Type::Tuple(TupleSort::BoxedOrConstraint, ts) if ts.is_empty() => {
+                    Some((Located::new(t.span, RdrName::exact("()", NameSpace::TcClsName)), false))
+                }
+                _ => None,
+            }
+        }
+        let mut acc = Vec::new();
+        match go(t, &mut acc) {
+            Some((n, infix)) => Ok((n, acc, infix)),
+            None => Err(ParseError { span: t.span, msg: "Malformed head of type or class declaration".to_string() }),
+        }
+    }
+
+    fn class_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Class)?;
+        let (ctxt, hdr) = self.tycl_hdr()?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let mut fundeps = Vec::new();
+        if *self.t() == Tok::Vbar {
+            self.advance()?;
+            loop {
+                let fs = self.start();
+                let mut l = Vec::new();
+                while Self::varid_text(self.t()).is_some() {
+                    l.push(self.varid(NameSpace::TvName)?);
+                }
+                self.expect(Tok::RArrow)?;
+                let mut r = Vec::new();
+                while Self::varid_text(self.t()).is_some() {
+                    r.push(self.varid(NameSpace::TvName)?);
+                }
+                fundeps.push(Located::new(self.span_from(fs), (l, r)));
+                if *self.t() == Tok::Comma {
+                    self.advance()?;
+                    continue;
+                }
+                break;
+            }
+        }
+        let mut decls = Vec::new();
+        if *self.t() == Tok::Where {
+            self.advance()?;
+            let (ds, _) = self.block(|p| p.decl_in(DeclCtx::Class))?;
+            decls = ds;
+        }
+        let span = self.span_from(start);
+        let decls = getmonobind_decls(decls);
+        let mut sigs = Vec::new();
+        let mut meths = Vec::new();
+        let mut ats = Vec::new();
+        let mut at_defs = Vec::new();
+        for d in decls {
+            match d.node {
+                Decl::Sig(s) => sigs.push(Located::new(d.span, s)),
+                Decl::Val(b) => meths.push(Located::new(d.span, b)),
+                Decl::TyCl(TyClDecl::Family(f)) => ats.push(Located::new(d.span, f)),
+                Decl::Inst(InstDecl::TyFamInst(t)) => at_defs.push(Located::new(d.span, t)),
+                _ => {}
+            }
+        }
+        Ok(Located::new(span, Decl::TyCl(TyClDecl::Class { ctxt, name, tyvars, infix, fundeps, sigs, meths, ats, at_defs })))
+    }
+
+    fn capi_ctype(&mut self) -> PResult<Option<Located<(Str, Option<Str>, Str)>>> {
+        if let Tok::CtypePrag(src) = self.t().clone() {
+            let start = self.start();
+            self.advance()?;
+            let mut strs = Vec::new();
+            while let Tok::String(s, _) = self.t().clone() {
+                self.advance()?;
+                strs.push(s);
+            }
+            self.expect(Tok::ClosePrag)?;
+            let (h, c) = if strs.len() >= 2 { (Some(strs[0].clone()), strs[1].clone()) } else { (None, strs.first().cloned().unwrap_or_default()) };
+            return Ok(Some(Located::new(self.span_from(start), (src, h, c))));
+        }
+        Ok(None)
+    }
+
+    fn data_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        let is_newtype = *self.t() == Tok::Newtype;
+        self.advance()?;
+        if !is_newtype && *self.t() == Tok::Family {
+            // data family
+            self.advance()?;
+            let hdr = self.type_()?;
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+            let rs = self.start();
+            let result = if *self.t() == Tok::DColon {
+                self.advance()?;
+                let k = self.kind()?;
+                Located::new(self.span_from(rs), FamilyResultSig::Kind(k))
+            } else {
+                Located::new(NO_SPAN, FamilyResultSig::NoSig)
+            };
+            let span = self.span_from(start);
+            return Ok(Located::new(
+                span,
+                Decl::TyCl(TyClDecl::Family(FamilyDecl { info: FamilyInfo::Data, top_level: true, name, tyvars, infix, result, injectivity: None })),
+            ));
+        }
+        if *self.t() == Tok::Instance {
+            self.advance()?;
+            let d = self.data_fam_inst(is_newtype)?;
+            return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::DataFamInst(d))));
+        }
+        let ctype = self.capi_ctype()?;
+        let (ctxt, hdr) = self.tycl_hdr()?;
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        defn.ctype = ctype;
+        Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
+    }
+
+    /// Constructors, an optional kind signature and deriving clauses.
+    fn data_defn_rest(&mut self, is_newtype: bool, type_data: bool, ctxt: Option<Located<Vec<LType>>>) -> PResult<DataDefn> {
+        let mut kind_sig = None;
+        let mut cons = Vec::new();
+        if *self.t() == Tok::Equal {
+            self.advance()?;
+            cons.push(self.constr()?);
+            while *self.t() == Tok::Vbar {
+                self.advance()?;
+                cons.push(self.constr()?);
+            }
+        } else {
+            if *self.t() == Tok::DColon {
+                self.advance()?;
+                kind_sig = Some(self.kind()?);
+            }
+            if *self.t() == Tok::Where {
+                self.advance()?;
+                let (cs, _) = self.block(|p| {
+                    if matches!(p.t(), Tok::ConId(_) | Tok::OParen | Tok::QConId(..)) { p.gadt_constr().map(Some) } else { Ok(None) }
+                })?;
+                cons = cs;
+            }
+        }
+        let derivs = self.derivings()?;
+        let cons = if is_newtype && cons.len() == 1 {
+            DataDefnCons::NewTypeCon(cons.pop().unwrap())
+        } else {
+            DataDefnCons::DataTypeCons(type_data, cons)
+        };
+        Ok(DataDefn { ctxt, ctype: None, kind_sig, cons, derivs })
+    }
+
+    pub fn kind(&mut self) -> PResult<LType> {
+        self.ctype()
+    }
+
+    /// `constr`: a Haskell 98 data constructor.
+    fn constr(&mut self) -> PResult<LConDecl> {
+        let start = self.start();
+        let mut forall = false;
+        let mut ex_tvs = Vec::new();
+        if *self.t() == Tok::Forall {
+            self.advance()?;
+            ex_tvs = self.tv_bndrs()?;
+            self.expect_dot()?;
+            forall = true;
+        }
+        // context => constr_stuff
+        let s = self.snapshot();
+        let mut ctxt = None;
+        {
+            let b = self.btype();
+            match b {
+                Ok(b) if *self.t() == Tok::DArrow => {
+                    self.advance()?;
+                    ctxt = Some(check_context(b));
+                }
+                _ => self.restore(s),
+            }
+        }
+        let body = self.btype()?;
+        let (name, args) = self.data_con_builder(body)?;
+        let span = self.span_from(start);
+        Ok(Located::new(span, ConDecl::H98 { name, forall, ex_tvs, ctxt, args }))
+    }
+
+    /// GHC's `DataConBuilder`: read a constructor and its arguments from a
+    /// type.
+    fn data_con_builder(&self, t: LType) -> PResult<(LName, ConDetails)> {
+        let span = t.span;
+        match t.node {
+            Type::Op(_, l, op, r) => {
+                let mut n = op;
+                n.node.ns = NameSpace::Data;
+                Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: *l }, ScaledType { mult: Arrow::Unrestricted, ty: *r })))
+            }
+            Type::Bang(b, inner) => {
+                // {-# UNPACK #-} applied to an infix constructor's left side
+                if let Type::Op(_, l, op, r) = inner.node {
+                    let lspan = span.combine(l.span);
+                    let l2 = Located::new(lspan, Type::Bang(b, l));
+                    let mut n = op;
+                    n.node.ns = NameSpace::Data;
+                    return Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: l2 }, ScaledType { mult: Arrow::Unrestricted, ty: *r })));
+                }
+                Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() })
+            }
+            _ => {
+                let mut args = Vec::new();
+                let mut cur = t;
+                loop {
+                    match cur.node {
+                        Type::App(f, a) => {
+                            args.push(*a);
+                            cur = *f;
+                        }
+                        _ => break,
+                    }
+                }
+                args.reverse();
+                let name = match cur.node {
+                    Type::TyVar(_, n) => {
+                        let mut n = n;
+                        if !n.node.exact {
+                            n.node.ns = NameSpace::Data;
+                        }
+                        n
+                    }
+                    Type::Tuple(TupleSort::BoxedOrConstraint, ts) => {
+                        let n = Located::new(cur.span, RdrName::exact(&format!("({})", ",".repeat(ts.len().saturating_sub(1))), NameSpace::Data));
+                        let mut all = ts;
+                        all.extend(args);
+                        args = all;
+                        n
+                    }
+                    Type::Par(inner) => {
+                        if let Type::TyVar(_, n) = inner.node {
+                            let mut n = n;
+                            n.node.ns = NameSpace::Data;
+                            Located::new(cur.span, n.node)
+                        } else {
+                            return Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() });
+                        }
+                    }
+                    _ => return Err(ParseError { span, msg: "Cannot parse data constructor in a data/newtype declaration".to_string() }),
+                };
+                if args.len() == 1 {
+                    if let Type::Record(_) = &args[0].node {
+                        let a = args.pop().unwrap();
+                        if let Type::Record(fields) = a.node {
+                            return Ok((name, ConDetails::Rec(Located::new(a.span, fields))));
+                        }
+                    }
+                }
+                Ok((name, ConDetails::Prefix(args.into_iter().map(|ty| ScaledType { mult: Arrow::Unrestricted, ty }).collect())))
+            }
+        }
+    }
+
+    /// `gadt_constr`: `C, D :: sigtype`
+    fn gadt_constr(&mut self) -> PResult<LConDecl> {
+        let start = self.start();
+        let mut names = vec![self.con_name()?];
+        while *self.t() == Tok::Comma {
+            self.advance()?;
+            names.push(self.con_name()?);
+        }
+        self.expect(Tok::DColon)?;
+        let t = self.sigtype()?;
+        let span = self.span_from(start);
+        let bndrs = t.node.bndrs;
+        let mut body = t.node.body;
+        let mut ctxt = None;
+        if let Type::Qual(_, _) = &body.node {
+            if let Type::Qual(c, b) = body.node {
+                ctxt = Some(c);
+                body = *b;
+            } else {
+                unreachable!()
+            }
+        }
+        // Split the arguments from the result type
+        let mut args = Vec::new();
+        let mut rec = None;
+        let mut cur = body;
+        loop {
+            match cur.node {
+                Type::Fun(arrow, a, r) => {
+                    if let Type::Record(fields) = &a.node {
+                        if args.is_empty() && rec.is_none() {
+                            rec = Some(Located::new(a.span, fields.clone()));
+                            cur = *r;
+                            continue;
+                        }
+                    }
+                    args.push(ScaledType { mult: arrow, ty: *a });
+                    cur = *r;
+                }
+                _ => break,
+            }
+        }
+        let gargs = match rec {
+            Some(f) => GADTDetails::Rec(f),
+            None => GADTDetails::Prefix(args),
+        };
+        Ok(Located::new(span, ConDecl::GADT { names, bndrs, ctxt, args: gargs, res_ty: cur }))
+    }
+
+    fn con_name(&mut self) -> PResult<LName> {
+        let start = self.start();
+        match self.t().clone() {
+            Tok::ConId(s) => {
+                self.advance()?;
+                Ok(Located::new(start, RdrName::unqual(&s, NameSpace::Data)))
+            }
+            Tok::OParen => {
+                self.advance()?;
+                let n = match self.t().clone() {
+                    Tok::ConSym(s) => RdrName::unqual(&s, NameSpace::Data),
+                    Tok::Colon => RdrName::exact(":", NameSpace::Data),
+                    _ => return self.parse_error_here(),
+                };
+                self.advance()?;
+                self.expect(Tok::CParen)?;
+                Ok(Located::new(self.span_from(start), n))
+            }
+            _ => self.parse_error_here(),
+        }
+    }
+
+    fn derivings(&mut self) -> PResult<Vec<LDerivingClause>> {
+        let mut v = Vec::new();
+        while *self.t() == Tok::Deriving {
+            let start = self.start();
+            self.advance()?;
+            let mut strategy = self.deriv_strategy_no_via()?;
+            let ts = self.start();
+            let tys = match self.t() {
+                Tok::OParen => {
+                    self.advance()?;
+                    let mut tys = Vec::new();
+                    if *self.t() != Tok::CParen {
+                        tys.push(self.sigktype()?);
+                        while *self.t() == Tok::Comma {
+                            self.advance()?;
+                            tys.push(self.sigktype()?);
+                        }
+                    }
+                    self.expect(Tok::CParen)?;
+                    Located::new(self.span_from(ts), DerivClauseTys::Multi(tys))
+                }
+                _ => {
+                    let n = self.qtycon()?;
+                    let tspan = n.span;
+                    let ty = Located::new(tspan, Type::TyVar(Promoted::NotPromoted, n));
+                    Located::new(tspan, DerivClauseTys::Single(Located::new(tspan, SigType { bndrs: None, body: ty })))
+                }
+            };
+            if strategy.is_none() && *self.t() == Tok::Via {
+                let vs = self.start();
+                self.advance()?;
+                let t = self.sigktype()?;
+                strategy = Some(Located::new(self.span_from(vs), DerivStrategy::Via(t)));
+            }
+            v.push(Located::new(self.span_from(start), DerivingClause { strategy, tys }));
+        }
+        Ok(v)
+    }
+
+    fn deriv_strategy_no_via(&mut self) -> PResult<Option<Located<DerivStrategy>>> {
+        let start = self.start();
+        let s = match self.t() {
+            Tok::Stock => DerivStrategy::Stock,
+            Tok::Anyclass => DerivStrategy::Anyclass,
+            Tok::Newtype => DerivStrategy::Newtype,
+            _ => return Ok(None),
+        };
+        self.advance()?;
+        Ok(Some(Located::new(self.span_from(start), s)))
+    }
+
+    fn type_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Type)?;
+        match self.t() {
+            Tok::Family => {
+                self.advance()?;
+                let hdr = self.type_()?;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                let (result, injectivity) = self.fam_result_sig(true)?;
+                let info = if *self.t() == Tok::Where {
+                    self.advance()?;
+                    if matches!(self.t(), Tok::OCurly | Tok::VOCurly) {
+                        let s = self.snapshot();
+                        self.advance()?;
+                        if *self.t() == Tok::DotDot {
+                            self.advance()?;
+                            if *self.t() == Tok::CCurly {
+                                self.advance()?;
+                            } else {
+                                self.close_layout()?;
+                            }
+                            FamilyInfo::Closed(None)
+                        } else {
+                            self.restore(s);
+                            let (eqns, _) = self.block(|p| if p.starts_atype() || *p.t() == Tok::Forall { p.ty_fam_inst_eqn().map(Some) } else { Ok(None) })?;
+                            FamilyInfo::Closed(Some(eqns))
+                        }
+                    } else {
+                        return self.parse_error_here();
+                    }
+                } else {
+                    FamilyInfo::Open
+                };
+                let span = self.span_from(start);
+                Ok(Located::new(span, Decl::TyCl(TyClDecl::Family(FamilyDecl { info, top_level: true, name, tyvars, infix, result, injectivity }))))
+            }
+            Tok::Instance => {
+                self.advance()?;
+                let eqn = self.ty_fam_inst_eqn()?;
+                Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))))
+            }
+            Tok::Role => {
+                self.advance()?;
+                let name = self.oqtycon()?;
+                let mut roles = Vec::new();
+                loop {
+                    match self.t().clone() {
+                        Tok::VarId(s) => {
+                            let t = self.advance()?;
+                            roles.push(Located::new(t.span, Some(s)));
+                        }
+                        Tok::Underscore => {
+                            let t = self.advance()?;
+                            roles.push(Located::new(t.span, None));
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(Located::new(self.span_from(start), Decl::RoleAnnot(RoleAnnotDecl { name, roles })))
+            }
+            Tok::Data => {
+                // type data
+                self.advance()?;
+                let (ctxt, hdr) = self.tycl_hdr()?;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                let defn = self.data_defn_rest(false, true, ctxt)?;
+                Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
+            }
+            _ => {
+                // standalone kind signature: type T :: K
+                let s = self.snapshot();
+                let mut names = Vec::new();
+                let mut is_sks = false;
+                if let Ok(n) = self.oqtycon() {
+                    names.push(n);
+                    loop {
+                        if *self.t() == Tok::Comma {
+                            self.advance()?;
+                            match self.oqtycon() {
+                                Ok(n) => names.push(n),
+                                Err(_) => break,
+                            }
+                            continue;
+                        }
+                        is_sks = *self.t() == Tok::DColon;
+                        break;
+                    }
+                }
+                if is_sks {
+                    self.advance()?;
+                    let kind = self.sigktype()?;
+                    let name = names.into_iter().next().unwrap();
+                    return Ok(Located::new(self.span_from(start), Decl::KindSig(StandaloneKindSig { name, kind })));
+                }
+                self.restore(s);
+                let hdr = self.type_()?;
+                let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                self.expect(Tok::Equal)?;
+                let rhs = self.ktype()?;
+                Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Syn { name, tyvars, infix, rhs })))
+            }
+        }
+    }
+
+    /// Result signature of a type family: `:: kind`, `= tv`, with an
+    /// optional injectivity annotation.
+    fn fam_result_sig(&mut self, allow_tv: bool) -> PResult<(Located<FamilyResultSig>, Option<Located<(LName, Vec<LName>)>>)> {
+        let start = self.start();
+        let result = match self.t() {
+            Tok::DColon => {
+                self.advance()?;
+                let k = self.kind()?;
+                Located::new(self.span_from(start), FamilyResultSig::Kind(k))
+            }
+            Tok::Equal if allow_tv => {
+                self.advance()?;
+                let mut bs = self.tv_bndrs_one()?;
+                Located::new(self.span_from(start), FamilyResultSig::Tyvar(bs.remove(0)))
+            }
+            _ => Located::new(NO_SPAN, FamilyResultSig::NoSig),
+        };
+        let mut inj = None;
+        if *self.t() == Tok::Vbar {
+            let is = self.start();
+            self.advance()?;
+            let l = self.varid(NameSpace::TvName)?;
+            self.expect(Tok::RArrow)?;
+            let mut rs = Vec::new();
+            while Self::varid_text(self.t()).is_some() {
+                rs.push(self.varid(NameSpace::TvName)?);
+            }
+            inj = Some(Located::new(self.span_from(is), (l, rs)));
+        }
+        Ok((result, inj))
+    }
+
+    fn tv_bndrs_one(&mut self) -> PResult<Vec<LTyVarBndr>> {
+        let start = self.start();
+        if *self.t() == Tok::OParen {
+            self.advance()?;
+            let name = self.varid(NameSpace::TvName)?;
+            self.expect(Tok::DColon)?;
+            let k = self.kind()?;
+            self.expect(Tok::CParen)?;
+            return Ok(vec![Located::new(self.span_from(start), TyVarBndr { flag: BndrFlag::Specified, name: Some(name), kind: Some(k) })]);
+        }
+        let name = self.varid(NameSpace::TvName)?;
+        Ok(vec![Located::new(name.span, TyVarBndr { flag: BndrFlag::Specified, name: Some(name), kind: None })])
+    }
+
+    /// `ty_fam_inst_eqn`
+    fn ty_fam_inst_eqn(&mut self) -> PResult<Located<TyFamInstEqn>> {
+        let start = self.start();
+        let mut bndrs = None;
+        if *self.t() == Tok::Forall {
+            self.advance()?;
+            bndrs = Some(self.tv_bndrs()?);
+            self.expect_dot()?;
+        }
+        let lhs = self.type_()?;
+        self.expect(Tok::Equal)?;
+        let rhs = self.ktype()?;
+        let (tycon, pats, infix) = split_fam_head(&lhs).ok_or_else(|| ParseError { span: lhs.span, msg: "Malformed type family equation".to_string() })?;
+        Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
+    }
+
+    fn data_fam_inst(&mut self, is_newtype: bool) -> PResult<DataFamInstDecl> {
+        let ctype = self.capi_ctype()?;
+        let mut bndrs = None;
+        if *self.t() == Tok::Forall {
+            self.advance()?;
+            bndrs = Some(self.tv_bndrs()?);
+            self.expect_dot()?;
+        }
+        let (ctxt, hdr) = self.tycl_hdr()?;
+        let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError { span: hdr.span, msg: "Malformed data family instance".to_string() })?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        defn.ctype = ctype;
+        Ok(DataFamInstDecl { tycon, bndrs, pats, infix, defn })
+    }
+
+    fn at_decl_cls(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        if *self.t() == Tok::Data {
+            self.advance()?;
+            self.eat(&Tok::Family)?;
+            let hdr = self.type_()?;
+            let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+            let (result, _) = self.fam_result_sig(false)?;
+            let span = self.span_from(start);
+            return Ok(Located::new(
+                span,
+                Decl::TyCl(TyClDecl::Family(FamilyDecl { info: FamilyInfo::Data, top_level: false, name, tyvars, infix, result, injectivity: None })),
+            ));
+        }
+        // 'type' ...
+        self.expect(Tok::Type)?;
+        if *self.t() == Tok::Instance {
+            self.advance()?;
+            let eqn = self.ty_fam_inst_eqn()?;
+            return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
+        }
+        self.eat(&Tok::Family)?;
+        // Either a family declaration or a default instance (type eqn).
+        let s = self.snapshot();
+        let hdr = self.type_()?;
+        if *self.t() == Tok::Equal {
+            // could be `type F a = b` (default instance) or a result tyvar
+            // sig `type F a = (r :: K) | r -> a`. Try the equation.
+            self.restore(s);
+            let s2 = self.snapshot();
+            match self.ty_fam_inst_eqn() {
+                Ok(eqn) if !matches!(self.t(), Tok::Vbar) => {
+                    return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
+                }
+                _ => {
+                    self.restore(s2);
+                    let hdr = self.type_()?;
+                    let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+                    let (result, injectivity) = self.fam_result_sig(true)?;
+                    let span = self.span_from(start);
+                    return Ok(Located::new(
+                        span,
+                        Decl::TyCl(TyClDecl::Family(FamilyDecl { info: FamilyInfo::Open, top_level: false, name, tyvars, infix, result, injectivity })),
+                    ));
+                }
+            }
+        }
+        let (name, tyvars, infix) = self.check_tycl_hdr(&hdr)?;
+        let (result, injectivity) = self.fam_result_sig(true)?;
+        let span = self.span_from(start);
+        Ok(Located::new(
+            span,
+            Decl::TyCl(TyClDecl::Family(FamilyDecl { info: FamilyInfo::Open, top_level: false, name, tyvars, infix, result, injectivity })),
+        ))
+    }
+
+    fn at_decl_inst(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        if *self.t() == Tok::Type {
+            self.advance()?;
+            self.eat(&Tok::Instance)?;
+            let eqn = self.ty_fam_inst_eqn()?;
+            return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::TyFamInst(TyFamInstDecl { eqn: eqn.node }))));
+        }
+        let is_newtype = *self.t() == Tok::Newtype;
+        self.advance()?;
+        self.eat(&Tok::Instance)?;
+        let d = self.data_fam_inst(is_newtype)?;
+        Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::DataFamInst(d))))
+    }
+
+    fn overlap_pragma(&mut self) -> PResult<Option<Located<(Str, OverlapMode)>>> {
+        let start = self.start();
+        let r = match self.t().clone() {
+            Tok::OverlappablePrag(s) => (s, OverlapMode::Overlappable),
+            Tok::OverlappingPrag(s) => (s, OverlapMode::Overlapping),
+            Tok::OverlapsPrag(s) => (s, OverlapMode::Overlaps),
+            Tok::IncoherentPrag(s) => (s, OverlapMode::Incoherent),
+            _ => return Ok(None),
+        };
+        self.advance()?;
+        self.expect(Tok::ClosePrag)?;
+        Ok(Some(Located::new(self.span_from(start), r)))
+    }
+
+    fn instance_decl(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Instance)?;
+        let _ = self.maybe_warning_pragma()?;
+        let overlap = self.overlap_pragma()?;
+        let poly_ty = self.sigtype()?;
+        let mut decls = Vec::new();
+        if *self.t() == Tok::Where {
+            self.advance()?;
+            let (ds, _) = self.block(|p| p.decl_in(DeclCtx::Instance))?;
+            decls = ds;
+        }
+        let span = self.span_from(start);
+        let decls = getmonobind_decls(decls);
+        let mut binds = Vec::new();
+        let mut sigs = Vec::new();
+        let mut tyfam_insts = Vec::new();
+        let mut datafam_insts = Vec::new();
+        for d in decls {
+            match d.node {
+                Decl::Sig(s) => sigs.push(Located::new(d.span, s)),
+                Decl::Val(b) => binds.push(Located::new(d.span, b)),
+                Decl::Inst(InstDecl::TyFamInst(t)) => tyfam_insts.push(Located::new(d.span, t)),
+                Decl::Inst(InstDecl::DataFamInst(t)) => datafam_insts.push(Located::new(d.span, t)),
+                _ => {}
+            }
+        }
+        Ok(Located::new(span, Decl::Inst(InstDecl::ClsInst(ClsInstDecl { poly_ty, binds, sigs, tyfam_insts, datafam_insts, overlap }))))
+    }
+
+    fn standalone_deriving(&mut self) -> PResult<LDecl> {
+        let start = self.start();
+        self.expect(Tok::Deriving)?;
+        let mut strategy = self.deriv_strategy_no_via()?;
+        if strategy.is_none() && *self.t() == Tok::Via {
+            let vs = self.start();
+            self.advance()?;
+            let t = self.sigktype()?;
+            strategy = Some(Located::new(self.span_from(vs), DerivStrategy::Via(t)));
+        }
+        self.expect(Tok::Instance)?;
+        let _ = self.maybe_warning_pragma()?;
+        let overlap = self.overlap_pragma()?;
+        let ty = self.sigtype()?;
+        Ok(Located::new(self.span_from(start), Decl::Deriv(DerivDecl { ty, strategy, overlap })))
+    }
+}
+
+/// Split the head of a type family equation or data instance into the
+/// family name and its argument types.
+fn split_fam_head(t: &LType) -> Option<(LName, Vec<TypeArg>, bool)> {
+    let mut args = Vec::new();
+    let mut cur = t;
+    loop {
+        match &cur.node {
+            Type::App(f, a) => {
+                args.push(TypeArg::Val((**a).clone()));
+                cur = f;
+            }
+            Type::AppKind(f, k) => {
+                args.push(TypeArg::Ty(Anno(k.span), (**k).clone()));
+                cur = f;
+            }
+            Type::Par(inner) if args.is_empty() => cur = inner,
+            Type::Op(_, l, op, r) => {
+                if !args.is_empty() {
+                    return None;
+                }
+                return Some((op.clone(), vec![TypeArg::Val((**l).clone()), TypeArg::Val((**r).clone())], true));
+            }
+            Type::TyVar(_, n) => {
+                args.reverse();
+                return Some((n.clone(), args, false));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Partition local declarations into bindings and signatures, merging
+/// function clauses (GHC's `cvBindGroup`).
+pub fn partition_binds(decls: Vec<LDecl>) -> PResult<(Vec<LBind>, Vec<LSig>)> {
+    let mut binds = Vec::new();
+    let mut sigs = Vec::new();
+    for d in getmonobind_decls(decls) {
+        match d.node {
+            Decl::Val(b) => binds.push(Located::new(d.span, b)),
+            Decl::Sig(s) => sigs.push(Located::new(d.span, s)),
+            Decl::Splice(_) => {}
+            _ => {}
+        }
+    }
+    Ok((binds, sigs))
+}
+
+#[allow(dead_code)]
+fn _unused(_: Span) {}

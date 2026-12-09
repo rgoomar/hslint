@@ -1,0 +1,184 @@
+//! Parsing a module the way HLint's `parseModuleEx` does: decode, read the
+//! header pragmas, run the C preprocessor, parse, and resolve fixities.
+
+use crate::ast::Module;
+use crate::cpp::{run_cpp, CppOptions};
+use crate::exts::{Ext, ExtFlags, ExtSet};
+use crate::fixity::{apply_fixities_module, fixities_from_module, Fixity, FixityTable};
+use crate::header::{file_flags, header_flags, BaseFlags};
+use crate::lexer::Comment;
+use crate::parser;
+use crate::span::{Loc, Span};
+
+#[derive(Clone, Debug)]
+pub enum CppMode {
+    Simple,
+    Cpphs(CppOptions),
+}
+
+#[derive(Clone, Debug)]
+pub struct ParseFlags {
+    pub cpp: CppMode,
+    pub base: BaseFlags,
+    /// Fixities, earlier ones winning.
+    pub fixities: Vec<(String, Fixity)>,
+}
+
+/// A parsed module with everything the hints need.
+pub struct ModuleEx {
+    pub module: Module,
+    pub comments: Vec<Comment>,
+    pub files: Vec<std::sync::Arc<str>>,
+    /// The extensions the file was parsed with.
+    pub exts: ExtSet,
+    pub ext_flags: ExtFlags,
+    /// The extensions given on the command line and configuration.
+    pub configured: Vec<Ext>,
+    /// The source text after preprocessing.
+    pub source: String,
+}
+
+impl ModuleEx {
+    pub fn file_name(&self, span: &Span) -> &str {
+        self.files.get(span.file as usize).map(|s| &**s).unwrap_or("")
+    }
+
+    /// The span of an idea, with the file name.
+    pub fn ispan(&self, s: Span) -> crate::idea::ISpan {
+        if !s.is_real() {
+            return crate::idea::ISpan::unhelpful();
+        }
+        let file = self.files.get(s.file as usize).cloned().unwrap_or_else(|| std::sync::Arc::from(""));
+        crate::idea::ISpan { file, sl: s.sl as i64, sc: s.sc as i64, el: s.el as i64, ec: s.ec as i64 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ParseFailure {
+    pub file: String,
+    pub loc: Loc,
+    /// The end of the error's span.
+    pub end: Loc,
+    pub msg: String,
+    /// Several lines of context with a `>` marker.
+    pub context: String,
+}
+
+/// HLint's `context`: up to five lines around the error line.
+pub fn error_context(line: u32, src: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut padded: Vec<&str> = lines.clone();
+    for _ in 0..5 {
+        padded.push("");
+    }
+    let line = line as i64;
+    let drop = (line - 3).max(0) as usize;
+    let ticks_all = ["  ", "  ", "> ", "  ", "  "];
+    let tick_drop = (3 - line).max(0) as usize;
+    let ticks: Vec<&str> = ticks_all.iter().skip(tick_drop).copied().collect();
+    let taken: Vec<&str> = padded.iter().skip(drop).take(5).copied().collect();
+    let mut rows: Vec<String> = ticks.iter().zip(taken.iter()).map(|(t, l)| format!("{}{}", t, l)).collect();
+    // dropWhile (all isSpace), dropWhileEnd (all isSpace)
+    while rows.first().map(|r| r.trim().is_empty()).unwrap_or(false) {
+        rows.remove(0);
+    }
+    while rows.last().map(|r| r.trim().is_empty()).unwrap_or(false) {
+        rows.pop();
+    }
+    let mut s = String::new();
+    for r in rows {
+        s.push_str(&r);
+        s.push('\n');
+    }
+    s
+}
+
+/// Decode a file as UTF-8, reporting the first bad byte as GHC does.
+pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_string()),
+        Err(e) => {
+            let offset = e.valid_up_to();
+            let before = &bytes[..offset];
+            let line = before.iter().filter(|b| **b == b'\n').count() as u32 + 1;
+            let line_start = before.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+            let col = String::from_utf8_lossy(&bytes[line_start..offset]).chars().count() as u32 + 1;
+            let lenient = String::from_utf8_lossy(bytes).into_owned();
+            let msg = match bytes.get(offset) {
+                Some(b) => format!("invalid UTF-8: cannot decode byte 0x{:02x}", b),
+                None => "invalid UTF-8".to_string(),
+            };
+            Err(ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient) })
+        }
+    }
+}
+
+fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header::FileFlags, ParseFailure> {
+    let h = header_flags(src);
+    file_flags(base, &h).map_err(|msg| ParseFailure { file: file.to_string(), loc: Loc::new(1, 1), end: Loc::new(1, 1), msg, context: src.to_string() })
+}
+
+/// Parse a module from source text (already decoded).
+pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<ModuleEx, ParseFailure> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
+    let mut ff = read_pragmas(&flags.base, file, src)?;
+    let mut text = src.to_string();
+    if ff.exts.has(Ext::Cpp) {
+        text = match &flags.cpp {
+            CppMode::Simple => {
+                let mut out = String::with_capacity(src.len());
+                for (i, l) in src.split('\n').enumerate() {
+                    if i > 0 {
+                        out.push('\n');
+                    }
+                    if !l.trim_start().starts_with('#') {
+                        out.push_str(l);
+                    }
+                }
+                out
+            }
+            CppMode::Cpphs(opts) => match run_cpp(opts, file, src) {
+                Ok(r) => {
+                    for w in r.warnings {
+                        eprintln!("{}", w);
+                    }
+                    r.text
+                }
+                Err(e) => {
+                    return Err(ParseFailure {
+                        file: file.to_string(),
+                        loc: Loc::new(e.line, e.col),
+                        end: Loc::new(e.line, e.col),
+                        context: error_context(e.line, src),
+                        msg: e.msg,
+                    })
+                }
+            },
+        };
+        ff = read_pragmas(&flags.base, file, &text)?;
+    }
+    let text = if file.ends_with(".lhs") { crate::unlit::unlit(file, &text) } else { text };
+    match parser::parse_module(&text, file, ff.exts) {
+        Ok(pm) => {
+            let mut module = pm.module;
+            crate::annotate::annotate_module(&mut module, &pm.comments);
+            let mut fixes = fixities_from_module(&module);
+            fixes.extend(flags.fixities.iter().cloned());
+            let table = FixityTable::new(&fixes);
+            apply_fixities_module(&table, &mut module);
+            Ok(ModuleEx {
+                module,
+                comments: pm.comments,
+                files: pm.files.iter().map(|f| std::sync::Arc::from(f.as_str())).collect(),
+                exts: ff.exts,
+                ext_flags: ff.flags,
+                configured: flags.base.enabled.clone(),
+                source: text,
+            })
+        }
+        Err(e) => {
+            let line = e.span.sl;
+            Err(ParseFailure { file: file.to_string(), loc: e.span.start(), end: e.span.end(), context: error_context(line, &text), msg: e.msg })
+        }
+    }
+}

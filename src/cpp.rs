@@ -1,0 +1,1389 @@
+//! A port of cpphs, run with the options HLint uses: conditionals and
+//! includes are evaluated, macros are expanded, C block comments are
+//! stripped, and `#line` directives become `{-# LINE #-}` pragmas.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+#[derive(Clone, Debug)]
+pub struct CppOptions {
+    pub defines: Vec<(String, String)>,
+    pub includes: Vec<String>,
+    pub ansi: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CppError {
+    pub line: u32,
+    pub col: u32,
+    pub msg: String,
+}
+
+#[derive(Clone, Debug)]
+struct Posn {
+    file: String,
+    line: u32,
+}
+
+impl Posn {
+    fn show(&self) -> String {
+        format!("{}  at line {} col 1", self.file, self.line)
+    }
+}
+
+/// Haskell's `show` for a string.
+pub fn hs_show_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    let mut prev_numeric_escape = false;
+    for c in s.chars() {
+        let pne = prev_numeric_escape;
+        prev_numeric_escape = false;
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || (c as u32) >= 0x7f => {
+                out.push_str(&format!("\\{}", c as u32));
+                prev_numeric_escape = true;
+            }
+            c => {
+                if pne && c.is_ascii_digit() {
+                    out.push_str("\\&");
+                }
+                out.push(c);
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn clean_path(s: &str) -> String {
+    s.replace('\\', "/")
+}
+
+// ---------------------------------------------------------------------
+// Macro definitions
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ArgOrText {
+    Arg,
+    Text,
+    Str,
+}
+
+#[derive(Clone, Debug)]
+enum HashDefine {
+    LineDrop,
+    Pragma,
+    AntiDefined { name: String },
+    SymbolReplacement { name: String, replacement: String, linebreaks: usize },
+    MacroExpansion { name: String, arguments: Vec<String>, expansion: Vec<(ArgOrText, String)>, linebreaks: usize },
+}
+
+impl HashDefine {
+    fn name(&self) -> &str {
+        match self {
+            HashDefine::AntiDefined { name } => name,
+            HashDefine::SymbolReplacement { name, .. } => name,
+            HashDefine::MacroExpansion { name, .. } => name,
+            _ => "",
+        }
+    }
+    fn linebreaks(&self) -> usize {
+        match self {
+            HashDefine::SymbolReplacement { linebreaks, .. } => *linebreaks,
+            HashDefine::MacroExpansion { linebreaks, .. } => *linebreaks,
+            _ => 0,
+        }
+    }
+}
+
+fn expand_macro(arguments: &[String], expansion: &[(ArgOrText, String)], params: &[String], layout: bool) -> String {
+    let mut out = String::new();
+    for (k, s) in expansion {
+        match k {
+            ArgOrText::Arg => {
+                if let Some(i) = arguments.iter().position(|a| a == s) {
+                    if let Some(p) = params.get(i) {
+                        out.push_str(p);
+                    }
+                }
+            }
+            ArgOrText::Str => {
+                out.push('"');
+                if let Some(i) = arguments.iter().position(|a| a == s) {
+                    if let Some(p) = params.get(i) {
+                        out.push_str(p);
+                    }
+                }
+                out.push('"');
+            }
+            ArgOrText::Text => {
+                if layout {
+                    out.push_str(s)
+                } else {
+                    out.extend(s.chars().filter(|c| *c != '\n'))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn all_space(s: &str) -> bool {
+    s.chars().all(|c| c.is_whitespace())
+}
+
+/// cpphs's `parseHashDefine`: from the words of a directive line (after
+/// the '#').
+fn parse_hash_define(ansi: bool, def: &[String]) -> Option<HashDefine> {
+    let skip = |xs: &[String]| -> usize {
+        let mut i = 0;
+        while i < xs.len() && all_space(&xs[i]) {
+            i += 1;
+        }
+        i
+    };
+    let i = skip(def);
+    let xs = &def[i..];
+    let count: usize = def.iter().map(|w| w.matches('\n').count()).sum();
+    match xs.first().map(|s| s.as_str()) {
+        Some("line") => Some(HashDefine::LineDrop),
+        Some("pragma") => Some(HashDefine::Pragma),
+        Some("define") => {
+            let rest = &xs[1..];
+            let j = skip(rest);
+            let rest = &rest[j..];
+            let sym = rest.first()?.clone();
+            let after = &rest[1..];
+            if after.first().map(|s| s.as_str()) == Some("(") {
+                // macroHead
+                let mut args: Vec<String> = Vec::new();
+                let mut k = 1 + skip(&after[1..]);
+                loop {
+                    match after.get(k).map(|s| s.as_str()) {
+                        Some(",") => {
+                            k += 1;
+                            k += skip(&after[k..]);
+                        }
+                        Some(")") => {
+                            k += 1;
+                            let body_start = k + skip(&after[k..]);
+                            let body = &after[body_start..];
+                            let expansion = classify_rhs(ansi, &args, body);
+                            return Some(HashDefine::MacroExpansion { name: sym, arguments: args, expansion, linebreaks: count });
+                        }
+                        Some(v) => {
+                            args.push(v.to_string());
+                            k += 1;
+                            k += skip(&after[k..]);
+                        }
+                        None => return None,
+                    }
+                }
+            } else {
+                let j = skip(after);
+                let mut ys: Vec<String> = after[j..].to_vec();
+                while ys.last().map(|s| all_space(s)).unwrap_or(false) {
+                    ys.pop();
+                }
+                let replacement: String = classify_rhs(ansi, &[], &ys).into_iter().map(|x| x.1).collect();
+                Some(HashDefine::SymbolReplacement { name: sym, replacement, linebreaks: count })
+            }
+        }
+        Some("undef") => {
+            let rest = &xs[1..];
+            let j = skip(rest);
+            let sym = rest.get(j)?.clone();
+            Some(HashDefine::AntiDefined { name: sym })
+        }
+        _ => None,
+    }
+}
+
+fn classify_rhs(ansi: bool, args: &[String], ws: &[String]) -> Vec<(ArgOrText, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < ws.len() {
+        if ansi && ws[i] == "#" && i + 1 < ws.len() && args.contains(&ws[i + 1]) {
+            out.push((ArgOrText::Str, ws[i + 1].clone()));
+            i += 2;
+            continue;
+        }
+        if ansi && ws[i] == "##" {
+            i += 1;
+            continue;
+        }
+        if ansi && i + 2 < ws.len() && ws[i + 1] == "##" && all_space(&ws[i]) && all_space(&ws[i + 2]) {
+            i += 3;
+            continue;
+        }
+        if args.contains(&ws[i]) {
+            out.push((ArgOrText::Arg, ws[i].clone()));
+        } else {
+            out.push((ArgOrText::Text, ws[i].clone()));
+        }
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------
+// Tokenising (cpphs's Tokenise module)
+
+#[derive(Clone, Debug)]
+enum WordStyle {
+    Ident(String),
+    Other(String),
+    Cmd(Option<HashDefine>),
+}
+
+fn ident0(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '`'
+}
+fn ident1(c: char) -> bool {
+    c.is_alphanumeric() || c == '\'' || c == '_' || c == '`'
+}
+fn symbol(c: char) -> bool {
+    ":!#$%&*+./<=>?@\\^|-~".contains(c)
+}
+fn single(c: char) -> bool {
+    "(),[];{}".contains(c)
+}
+fn space(c: char) -> bool {
+    c == ' ' || c == '\t'
+}
+fn white(c: char) -> char {
+    match c {
+        '\n' => '\n',
+        '\r' => '\r',
+        _ => ' ',
+    }
+}
+
+/// Tokenise text as Haskell (with `lang`), recognising `\n#` directives.
+/// The text is the lines joined with newlines.
+fn tokenise(strip_eol: bool, strip_comments: bool, ansi: bool, text: &str) -> Vec<WordStyle> {
+    let cs: Vec<char> = text.chars().collect();
+    let n = cs.len();
+    let mut out: Vec<WordStyle> = Vec::new();
+    let mut i = 0;
+    let mut acc = String::new();
+    fn emit(out: &mut Vec<WordStyle>, acc: &mut String) {
+        if !acc.is_empty() {
+            out.push(WordStyle::Other(std::mem::take(acc)));
+        }
+    }
+    let at = |i: usize, s: &str| -> bool {
+        let mut k = i;
+        for c in s.chars() {
+            if k >= n || cs[k] != c {
+                return false;
+            }
+            k += 1;
+        }
+        true
+    };
+    while i < n {
+        let c = cs[i];
+        if c == '\n' && i + 1 < n && cs[i + 1] == '#' {
+            emit(&mut out, &mut acc);
+            // cpp mode: lex the directive line
+            i += 2;
+            let (cmd, ni) = lex_cpp_line(&cs, i, ansi);
+            out.push(WordStyle::Cmd(cmd));
+            i = ni;
+            continue;
+        }
+        if at(i, "--") {
+            emit(&mut out, &mut acc);
+            let s = i;
+            while i < n && cs[i] != '\n' {
+                i += 1;
+            }
+            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            continue;
+        }
+        if at(i, "{-") {
+            emit(&mut out, &mut acc);
+            let s = i;
+            i += 2;
+            let mut depth = 0i32;
+            loop {
+                if i >= n {
+                    break;
+                }
+                if at(i, "{-") {
+                    depth += 1;
+                    i += 2;
+                } else if at(i, "-}") {
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            continue;
+        }
+        if strip_comments && at(i, "/*") {
+            emit(&mut out, &mut acc);
+            let mut s = String::from("  ");
+            i += 2;
+            while i < n && !at(i, "*/") {
+                s.push(white(cs[i]));
+                i += 1;
+            }
+            if i < n {
+                s.push_str("  ");
+                i += 2;
+            }
+            out.push(WordStyle::Other(s));
+            continue;
+        }
+        if strip_eol && at(i, "//") {
+            emit(&mut out, &mut acc);
+            let mut s = String::from("  ");
+            i += 2;
+            while i < n && cs[i] != '\n' {
+                s.push(' ');
+                i += 1;
+            }
+            out.push(WordStyle::Other(s));
+            continue;
+        }
+        if c == '"' {
+            emit(&mut out, &mut acc);
+            let s = i;
+            i += 1;
+            while i < n {
+                if cs[i] == '\\' && i + 1 < n && (cs[i + 1] == '\\' || cs[i + 1] == '"') {
+                    i += 2;
+                    continue;
+                }
+                if cs[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            continue;
+        }
+        if c == '\'' {
+            if at(i, "''") {
+                emit(&mut out, &mut acc);
+                acc.push_str("''");
+                i += 2;
+                continue;
+            }
+            if i + 1 < n && cs[i + 1] == '\\' {
+                emit(&mut out, &mut acc);
+                let s = i;
+                i += 1;
+                while i < n {
+                    if cs[i] == '\\' && i + 1 < n && (cs[i + 1] == '\\' || cs[i + 1] == '\'') {
+                        i += 2;
+                        continue;
+                    }
+                    if cs[i] == '\'' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push(WordStyle::Other(cs[s..i].iter().collect()));
+                continue;
+            }
+            if i + 2 < n && cs[i + 2] == '\'' {
+                emit(&mut out, &mut acc);
+                out.push(WordStyle::Other(cs[i..i + 3].iter().collect()));
+                i += 3;
+                continue;
+            }
+            emit(&mut out, &mut acc);
+            acc.push('\'');
+            i += 1;
+            continue;
+        }
+        if single(c) {
+            emit(&mut out, &mut acc);
+            out.push(WordStyle::Other(c.to_string()));
+            i += 1;
+            continue;
+        }
+        if space(c) {
+            emit(&mut out, &mut acc);
+            let s = i;
+            while i < n && space(cs[i]) {
+                i += 1;
+            }
+            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            continue;
+        }
+        if symbol(c) {
+            emit(&mut out, &mut acc);
+            let s = i;
+            while i < n && symbol(cs[i]) {
+                i += 1;
+            }
+            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            continue;
+        }
+        if ident0(c) {
+            emit(&mut out, &mut acc);
+            let s = i;
+            while i < n && ident1(cs[i]) {
+                i += 1;
+            }
+            out.push(WordStyle::Ident(cs[s..i].iter().collect()));
+            continue;
+        }
+        acc.push(c);
+        i += 1;
+    }
+    emit(&mut out, &mut acc);
+    out
+}
+
+/// Lex a directive line (after "\n#") into words, as cpphs's `lexcpp`.
+fn lex_cpp_line(cs: &[char], mut i: usize, ansi: bool) -> (Option<HashDefine>, usize) {
+    let n = cs.len();
+    let mut words: Vec<String> = Vec::new();
+    let mut w = String::new();
+    fn push(words: &mut Vec<String>, w: &mut String) {
+        if !w.is_empty() {
+            words.push(std::mem::take(w));
+        }
+    }
+    while i < n {
+        let c = cs[i];
+        if c == '\n' {
+            break;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '*' {
+            push(&mut words, &mut w);
+            i += 2;
+            while i < n && !(cs[i] == '*' && i + 1 < n && cs[i + 1] == '/') {
+                w.push(white(cs[i]));
+                i += 1;
+            }
+            if i < n {
+                i += 2;
+            }
+            push(&mut words, &mut w);
+            continue;
+        }
+        if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+            push(&mut words, &mut w);
+            w.push_str("  ");
+            i += 2;
+            while i < n && cs[i] != '\n' {
+                if cs[i] == '\\' && i + 1 < n && cs[i + 1] == '\n' {
+                    w.push('\n');
+                    i += 2;
+                    continue;
+                }
+                w.push(' ');
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\\' && i + 1 < n && cs[i + 1] == '\n' {
+            push(&mut words, &mut w);
+            words.push("\n".to_string());
+            i += 2;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            push(&mut words, &mut w);
+            words.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        if w.is_empty() && ident0(c) {
+            let s = i;
+            while i < n && ident1(cs[i]) {
+                i += 1;
+            }
+            words.push(cs[s..i].iter().collect());
+            continue;
+        }
+        if single(c) {
+            push(&mut words, &mut w);
+            words.push(c.to_string());
+            i += 1;
+            continue;
+        }
+        if space(c) {
+            push(&mut words, &mut w);
+            let s = i;
+            while i < n && space(cs[i]) {
+                i += 1;
+            }
+            words.push(cs[s..i].iter().collect());
+            continue;
+        }
+        if symbol(c) {
+            push(&mut words, &mut w);
+            let s = i;
+            while i < n && symbol(cs[i]) {
+                i += 1;
+            }
+            words.push(cs[s..i].iter().collect());
+            continue;
+        }
+        w.push(c);
+        i += 1;
+    }
+    push(&mut words, &mut w);
+    (parse_hash_define(ansi, &words), i)
+}
+
+fn define_macro(ansi: bool, s: &str) -> (String, HashDefine) {
+    let text = format!("\n#define {}\n", s);
+    let toks = tokenise(true, true, ansi, &text);
+    for t in toks {
+        if let WordStyle::Cmd(Some(hd)) = t {
+            return (hd.name().to_string(), hd);
+        }
+    }
+    (s.to_string(), HashDefine::SymbolReplacement { name: s.to_string(), replacement: "1".to_string(), linebreaks: 0 })
+}
+
+// ---------------------------------------------------------------------
+// Pass 1: conditionals and includes
+
+/// cpphs's `linesCpp`: split into lines, joining continued directive lines.
+fn lines_cpp(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.is_empty() {
+        return out;
+    }
+    let mut cur = String::new();
+    let mut cpp_mode = s.starts_with('#');
+    let cs: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if cpp_mode && c == '\\' && i + 1 < cs.len() && cs[i + 1] == '\n' {
+            cur.push('\n');
+            i += 2;
+            continue;
+        }
+        if c == '\n' {
+            out.push(std::mem::take(&mut cur));
+            cpp_mode = i + 1 < cs.len() && cs[i + 1] == '#';
+            i += 1;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    out.push(cur);
+    out
+}
+
+fn reslash(s: &str) -> String {
+    s.replace('\n', "\\\n")
+}
+
+enum KeepState {
+    Keep(Vec<Posn>),
+    Drop(usize, bool, Vec<Posn>),
+}
+
+type SymTab = HashMap<String, HashDefine>;
+
+struct Pass1<'a> {
+    opts: &'a CppOptions,
+    out: Vec<(Posn, String)>,
+    warnings: Vec<String>,
+}
+
+impl<'a> Pass1<'a> {
+    fn run(&mut self, file: &str, input: &str) -> Result<(), CppError> {
+        let mut syms: SymTab = HashMap::new();
+        for (s, d) in self.opts.defines.iter() {
+            let (n, hd) = define_macro(self.opts.ansi, &format!("{} {}", s, d));
+            syms.insert(n, hd);
+        }
+        let mut lines: std::collections::VecDeque<String> = lines_cpp(input).into();
+        lines.push_front(format!("#line 1 {}", hs_show_string(&clean_path(file))));
+        let mut p = Posn { file: clean_path(file), line: 1 };
+        let mut state = KeepState::Keep(Vec::new());
+        while let Some(l) = lines.pop_front() {
+            if l.starts_with('#') {
+                let x = &l[1..];
+                let ws: Vec<&str> = x.split_whitespace().collect();
+                let cmd = ws.first().copied().unwrap_or("");
+                match &mut state {
+                    KeepState::Keep(ps) => {
+                        let line: Vec<&str> = ws.iter().skip(1).copied().collect();
+                        let sym = line.first().copied().unwrap_or("");
+                        let rest: Vec<&str> = line.iter().skip(1).copied().collect();
+                        let nl = 1 + l.matches('\n').count();
+                        let mut skipn = |out: &mut Vec<(Posn, String)>, p: &mut Posn, retain: bool| {
+                            if retain {
+                                out.push((p.clone(), reslash(&l)));
+                            } else {
+                                for _ in 0..nl {
+                                    out.push((p.clone(), String::new()));
+                                }
+                            }
+                            p.line += nl as u32;
+                        };
+                        match cmd {
+                            "define" => {
+                                let def = format!("{} {}", sym, if rest.is_empty() { "1".to_string() } else { rest.join(" ") });
+                                let (n, hd) = define_macro(self.opts.ansi, &def);
+                                syms.insert(n, hd);
+                                skipn(&mut self.out, &mut p, true);
+                            }
+                            "undef" => {
+                                syms.remove(sym);
+                                skipn(&mut self.out, &mut p, true);
+                            }
+                            "ifndef" | "ifdef" | "if" => {
+                                let b = match cmd {
+                                    "ifndef" => !syms.contains_key(sym),
+                                    "ifdef" => syms.contains_key(sym),
+                                    _ => gather_defined(&p, &syms, &line.join(" "))?,
+                                };
+                                let mut ps2 = ps.clone();
+                                ps2.insert(0, p.clone());
+                                skipn(&mut self.out, &mut p, false);
+                                state = if b { KeepState::Keep(ps2) } else { KeepState::Drop(1, false, ps2) };
+                            }
+                            "else" => {
+                                let ps2 = ps.clone();
+                                skipn(&mut self.out, &mut p, false);
+                                state = KeepState::Drop(1, false, ps2);
+                            }
+                            "elif" => {
+                                let ps2 = ps.clone();
+                                skipn(&mut self.out, &mut p, false);
+                                state = KeepState::Drop(1, true, ps2);
+                            }
+                            "endif" => {
+                                if ps.is_empty() {
+                                    self.warnings.push(format!("Unmatched #endif at {}", p.show()));
+                                    return Ok(());
+                                }
+                                let ps2 = ps[1..].to_vec();
+                                skipn(&mut self.out, &mut p, false);
+                                state = KeepState::Keep(ps2);
+                            }
+                            "pragma" => skipn(&mut self.out, &mut p, true),
+                            c if c.starts_with('!') => skipn(&mut self.out, &mut p, false),
+                            "include" => {
+                                let name = include_file(&syms, &line.join(" "));
+                                let (inc, content) = self.read_first(&name, &p);
+                                let mut ins: Vec<String> = vec![format!("#line 1 {}", hs_show_string(&inc))];
+                                ins.extend(lines_cpp(&content));
+                                ins.push(format!("#line {} {}", p.line + 1, hs_show_string(&p.file)));
+                                for x in ins.into_iter().rev() {
+                                    lines.push_front(x);
+                                }
+                            }
+                            "warning" => {
+                                self.warnings.push(format!("{}\nin {}", l, p.show()));
+                                skipn(&mut self.out, &mut p, false);
+                            }
+                            "error" => {
+                                return Err(CppError { line: p.line, col: 1, msg: l.trim().to_string() });
+                            }
+                            _ => {
+                                let is_line = (cmd == "line" && !sym.is_empty() && sym.chars().all(|c| c.is_ascii_digit()))
+                                    || (!cmd.is_empty() && cmd.chars().all(|c| c.is_ascii_digit()));
+                                if is_line {
+                                    let (num, fname) = if cmd == "line" {
+                                        (sym, if rest.is_empty() { None } else { Some(rest.join(" ")) })
+                                    } else {
+                                        (cmd, if line.is_empty() { None } else { Some(line.join(" ")) })
+                                    };
+                                    self.out.push((p.clone(), cpp2hask(&l)));
+                                    p.line = num.parse().unwrap_or(1);
+                                    if let Some(f) = fname {
+                                        p.file = match f.strip_prefix('"') {
+                                            Some(f2) => {
+                                                let mut f2 = f2.to_string();
+                                                f2.pop();
+                                                f2
+                                            }
+                                            None => f,
+                                        };
+                                    }
+                                } else {
+                                    self.warnings.push(format!("Warning: unknown directive #{}\nin {}", cmd, p.show()));
+                                    self.out.push((p.clone(), l.clone()));
+                                    p.line += 1;
+                                }
+                            }
+                        }
+                    }
+                    KeepState::Drop(n, b, ps) => {
+                        let (n, b) = (*n, *b);
+                        let nl = 1 + x.matches('\n').count();
+                        for _ in 0..nl {
+                            self.out.push((p.clone(), String::new()));
+                        }
+                        p.line += nl as u32;
+                        let ps2 = ps.clone();
+                        state = match cmd {
+                            "ifndef" | "if" | "ifdef" => {
+                                let mut ps3 = ps2;
+                                ps3.insert(0, p.clone());
+                                KeepState::Drop(n + 1, b, ps3)
+                            }
+                            "elif" => {
+                                let v = gather_defined(&p, &syms, &ws[1..].join(" "))?;
+                                if n == 1 && !b && v { KeepState::Keep(ps2) } else { KeepState::Drop(n, b, ps2) }
+                            }
+                            "else" => {
+                                if n == 1 && b {
+                                    KeepState::Drop(1, b, ps2)
+                                } else if n == 1 {
+                                    KeepState::Keep(ps2)
+                                } else {
+                                    KeepState::Drop(n, b, ps2)
+                                }
+                            }
+                            "endif" => {
+                                if ps2.is_empty() {
+                                    self.warnings.push(format!("Unmatched #endif at {}", p.show()));
+                                    return Ok(());
+                                }
+                                if n == 1 { KeepState::Keep(ps2[1..].to_vec()) } else { KeepState::Drop(n - 1, b, ps2[1..].to_vec()) }
+                            }
+                            _ => KeepState::Drop(n, b, ps2),
+                        };
+                    }
+                }
+            } else {
+                match state {
+                    KeepState::Keep(_) => self.out.push((p.clone(), l)),
+                    KeepState::Drop(..) => self.out.push((p.clone(), String::new())),
+                }
+                p.line += 1;
+            }
+        }
+        if let KeepState::Keep(ps) = &state {
+            if !ps.is_empty() {
+                self.warnings.push("Unmatched #if".to_string());
+                self.out.clear();
+            }
+        }
+        Ok(())
+    }
+
+    fn read_first(&mut self, name: &str, demand: &Posn) -> (String, String) {
+        let dd = dirname(&demand.file);
+        let mut dirs: Vec<String> = Vec::new();
+        if name.starts_with('/') {
+            dirs.push(String::new());
+        } else {
+            if !dd.is_empty() {
+                dirs.push(dd.clone());
+            }
+            dirs.push(".".to_string());
+            dirs.extend(self.opts.includes.iter().cloned());
+        }
+        for d in dirs.iter() {
+            let f = if d.is_empty() { name.to_string() } else { format!("{}/{}", clean_path(d), clean_path(name)) };
+            if Path::new(&f).is_file() {
+                if let Ok(bytes) = std::fs::read(&f) {
+                    return (f, String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+        }
+        self.warnings.push(format!(
+            "Warning: Can't find file \"{}\" in directories\n\t{}\n  Asked for by: {}",
+            name,
+            dirs.join("\n\t"),
+            demand.show()
+        ));
+        (format!("missing file: {}", name), String::new())
+    }
+}
+
+fn dirname(f: &str) -> String {
+    match f.rfind(['/', '\\']) {
+        Some(i) => f[..i].to_string(),
+        None => String::new(),
+    }
+}
+
+fn cpp2hask(line: &str) -> String {
+    if line.starts_with("#line") {
+        let ws: Vec<&str> = line.split_whitespace().skip(1).collect();
+        format!("{{-# LINE {} #-}}", ws.join(" "))
+    } else {
+        line.to_string()
+    }
+}
+
+fn include_file(st: &SymTab, name: &str) -> String {
+    if let Some(n) = name.strip_prefix('"') {
+        let mut n = n.to_string();
+        n.pop();
+        return n;
+    }
+    if let Some(n) = name.strip_prefix('<') {
+        let mut n = n.to_string();
+        n.pop();
+        return n;
+    }
+    let ex = recursively_expand(st, name);
+    if ex == name { name.to_string() } else { include_file(st, &ex) }
+}
+
+fn recursively_expand(st: &SymTab, inp: &str) -> String {
+    let t = inp.trim_start();
+    let sym: String = t.chars().take_while(|c| c.is_alphanumeric() || "'`_".contains(*c)).collect();
+    if sym.is_empty() {
+        return inp.to_string();
+    }
+    match st.get(&sym) {
+        Some(HashDefine::SymbolReplacement { replacement, .. }) => recursively_expand(st, replacement),
+        Some(HashDefine::AntiDefined { name }) => name.clone(),
+        _ => sym,
+    }
+}
+
+// ---------------------------------------------------------------------
+// #if expressions
+
+fn is_sym_char(c: char) -> bool {
+    c.is_alphanumeric() || "'`_".contains(c)
+}
+
+/// cpphs's `preExpand`: expand macros in a conditional.
+fn pre_expand(st: &SymTab, inp: &str, depth: usize) -> Result<String, String> {
+    if depth > 200 {
+        return Err("macro expansion too deep".to_string());
+    }
+    let cs: Vec<char> = inp.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < cs.len() {
+        if !is_sym_char(cs[i]) {
+            out.push(cs[i]);
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < cs.len() && is_sym_char(cs[i]) {
+            i += 1;
+        }
+        let sym: String = cs[s..i].iter().collect();
+        if sym == "defined" {
+            // defined X | defined ( X )
+            let mut j = i;
+            while j < cs.len() && cs[j].is_whitespace() {
+                j += 1;
+            }
+            let arg;
+            if j < cs.len() && is_sym_char(cs[j]) {
+                let a = j;
+                while j < cs.len() && is_sym_char(cs[j]) {
+                    j += 1;
+                }
+                arg = Some(cs[a..j].iter().collect::<String>());
+            } else if j < cs.len() && cs[j] == '(' {
+                j += 1;
+                while j < cs.len() && cs[j].is_whitespace() {
+                    j += 1;
+                }
+                let a = j;
+                while j < cs.len() && is_sym_char(cs[j]) {
+                    j += 1;
+                }
+                let x: String = cs[a..j].iter().collect();
+                while j < cs.len() && cs[j].is_whitespace() {
+                    j += 1;
+                }
+                if !x.is_empty() && j < cs.len() && cs[j] == ')' {
+                    j += 1;
+                    arg = Some(x);
+                } else {
+                    arg = None;
+                }
+            } else {
+                arg = None;
+            }
+            match arg {
+                Some(a) => {
+                    i = j;
+                    let v = match st.get(&a) {
+                        None if a.chars().all(|c| c.is_ascii_digit()) => a.clone(),
+                        None => "0".to_string(),
+                        Some(HashDefine::AntiDefined { .. }) => "0".to_string(),
+                        Some(_) => "1".to_string(),
+                    };
+                    out.push_str(&v);
+                }
+                None => out.push_str(&convert_sym(st, &sym, &[], depth)?),
+            }
+            continue;
+        }
+        // function call?
+        if i < cs.len() && cs[i] == '(' {
+            // parse args up to the matching ')'
+            let mut j = i + 1;
+            let mut args = Vec::new();
+            let mut cur = String::new();
+            let mut ok = false;
+            while j < cs.len() {
+                if cs[j] == ')' {
+                    args.push(std::mem::take(&mut cur));
+                    j += 1;
+                    ok = true;
+                    break;
+                }
+                if cs[j] == ',' {
+                    args.push(std::mem::take(&mut cur));
+                    j += 1;
+                    while j < cs.len() && cs[j].is_whitespace() {
+                        j += 1;
+                    }
+                    continue;
+                }
+                cur.push(cs[j]);
+                j += 1;
+            }
+            if ok && args.iter().all(|a| !a.is_empty()) {
+                let mut args2 = Vec::new();
+                for a in args {
+                    args2.push(pre_expand(st, &a, depth + 1)?);
+                }
+                i = j;
+                out.push_str(&convert_sym(st, &sym, &args2, depth)?);
+                continue;
+            }
+        }
+        out.push_str(&convert_sym(st, &sym, &[], depth)?);
+    }
+    Ok(out)
+}
+
+fn convert_sym(st: &SymTab, sym: &str, args: &[String], depth: usize) -> Result<String, String> {
+    match st.get(sym) {
+        None => Ok(if args.is_empty() { sym.to_string() } else { "0".to_string() }),
+        Some(HashDefine::SymbolReplacement { replacement, .. }) => pre_expand(st, replacement, depth + 1),
+        Some(HashDefine::MacroExpansion { arguments, expansion, .. }) => {
+            let e = expand_macro(arguments, expansion, args, false);
+            pre_expand(st, &e, depth + 1)
+        }
+        Some(HashDefine::AntiDefined { .. }) => Ok(if args.is_empty() { sym.to_string() } else { "0".to_string() }),
+        Some(_) => Ok(sym.to_string()),
+    }
+}
+
+struct BoolParser<'s> {
+    s: &'s [char],
+    i: usize,
+}
+
+impl<'s> BoolParser<'s> {
+    fn skip(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn word(&mut self, w: &str) -> bool {
+        self.skip();
+        let cs: Vec<char> = w.chars().collect();
+        if self.s[self.i..].starts_with(&cs) {
+            self.i += cs.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn bool_exp(&mut self) -> Option<bool> {
+        let a = self.exp1()?;
+        let save = self.i;
+        if self.word("||") {
+            let b = self.bool_exp()?;
+            return Some(a || b);
+        }
+        self.i = save;
+        Some(a)
+    }
+    fn exp1(&mut self) -> Option<bool> {
+        let a = self.exp0()?;
+        let save = self.i;
+        if self.word("&&") {
+            let b = self.exp1()?;
+            return Some(a && b);
+        }
+        self.i = save;
+        Some(a)
+    }
+    fn exp0(&mut self) -> Option<bool> {
+        let save = self.i;
+        self.skip();
+        if self.i < self.s.len() && self.s[self.i] == '!' && !(self.i + 1 < self.s.len() && self.s[self.i + 1] == '=') {
+            self.i += 1;
+            let a = self.exp0()?;
+            return Some(!a);
+        }
+        self.i = save;
+        if let Some(v1) = self.arith1() {
+            let save2 = self.i;
+            if let Some(op) = self.cmp_op() {
+                if let Some(v2) = self.arith1() {
+                    return Some(match op {
+                        ">=" => v1 >= v2,
+                        ">" => v1 > v2,
+                        "<=" => v1 <= v2,
+                        "<" => v1 < v2,
+                        "==" => v1 == v2,
+                        _ => v1 != v2,
+                    });
+                }
+            }
+            self.i = save2;
+            return Some(v1 != 0);
+        }
+        self.i = save;
+        if self.word("(") {
+            let b = self.bool_exp()?;
+            if self.word(")") {
+                return Some(b);
+            }
+        }
+        self.i = save;
+        None
+    }
+    fn cmp_op(&mut self) -> Option<&'static str> {
+        for op in [">=", ">", "<=", "<", "==", "!="] {
+            let save = self.i;
+            if self.word(op) {
+                return Some(op);
+            }
+            self.i = save;
+        }
+        None
+    }
+    fn arith1(&mut self) -> Option<i128> {
+        let save = self.i;
+        if let Some(v1) = self.arith0() {
+            let save2 = self.i;
+            if self.word("+") {
+                if let Some(v2) = self.arith1() {
+                    return Some(v1 + v2);
+                }
+            }
+            self.i = save2;
+            if self.word("-") {
+                if let Some(v2) = self.arith1() {
+                    return Some(v1 - v2);
+                }
+            }
+            self.i = save2;
+            return Some(v1);
+        }
+        self.i = save;
+        if self.word("(") {
+            if let Some(v) = self.arith1() {
+                if self.word(")") {
+                    return Some(v);
+                }
+            }
+        }
+        self.i = save;
+        None
+    }
+    fn arith0(&mut self) -> Option<i128> {
+        let save = self.i;
+        if let Some(v1) = self.number() {
+            let save2 = self.i;
+            for op in ["*", "/", "%"] {
+                if self.word(op) {
+                    if let Some(v2) = self.arith0() {
+                        return Some(match op {
+                            "*" => v1.wrapping_mul(v2),
+                            "/" => {
+                                if v2 == 0 {
+                                    0
+                                } else {
+                                    v1.div_euclid(v2)
+                                }
+                            }
+                            _ => {
+                                if v2 == 0 {
+                                    0
+                                } else {
+                                    v1 % v2
+                                }
+                            }
+                        });
+                    }
+                }
+                self.i = save2;
+            }
+            return Some(v1);
+        }
+        self.i = save;
+        if self.word("(") {
+            if let Some(v) = self.arith0() {
+                if self.word(")") {
+                    return Some(v);
+                }
+            }
+        }
+        self.i = save;
+        None
+    }
+    fn number(&mut self) -> Option<i128> {
+        self.skip();
+        let s = self.i;
+        while self.i < self.s.len() && is_sym_char(self.s[self.i]) {
+            self.i += 1;
+        }
+        if self.i == s {
+            return None;
+        }
+        let w: String = self.s[s..self.i].iter().collect();
+        let (digits, radix) = if let Some(x) = w.strip_prefix("0x") {
+            (x, 16)
+        } else if let Some(x) = w.strip_prefix("0o") {
+            (x, 8)
+        } else {
+            (w.as_str(), 10)
+        };
+        let mut v: i128 = 0;
+        let mut any = false;
+        for c in digits.chars() {
+            match c.to_digit(radix) {
+                Some(d) => {
+                    v = v.wrapping_mul(radix as i128).wrapping_add(d as i128);
+                    any = true;
+                }
+                None => break,
+            }
+        }
+        Some(if any { v } else { 0 })
+    }
+}
+
+fn gather_defined(p: &Posn, st: &SymTab, inp: &str) -> Result<bool, CppError> {
+    let s = pre_expand(st, inp, 0).map_err(|m| CppError {
+        line: p.line,
+        col: 1,
+        msg: format!("Cannot expand #if directive in file {}:", p.show()) + &m,
+    })?;
+    let cs: Vec<char> = s.chars().collect();
+    let mut bp = BoolParser { s: &cs, i: 0 };
+    match bp.bool_exp() {
+        Some(b) => Ok(b),
+        None => Err(CppError { line: p.line, col: 1, msg: format!("Cannot parse #if directive in file {}:", p.show()) }),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Pass 2: macro expansion
+
+fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
+    let mut i = 0;
+    let skip = |ws: &[WordStyle], mut i: usize| -> usize {
+        while let Some(WordStyle::Other(x)) = ws.get(i) {
+            if x.chars().all(|c| c.is_whitespace()) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    };
+    i = skip(ws, i);
+    match ws.get(i) {
+        Some(WordStyle::Other(x)) if x == "(" => {}
+        _ => return None,
+    }
+    i += 1;
+    i = skip(ws, i);
+    let mut args: Vec<Vec<WordStyle>> = Vec::new();
+    let mut w: Vec<WordStyle> = Vec::new();
+    let mut depth = 0;
+    let trim = |w: Vec<WordStyle>| -> Vec<WordStyle> {
+        let k = skip(&w, 0);
+        w[k..].to_vec()
+    };
+    loop {
+        match ws.get(i)? {
+            WordStyle::Other(x) if x == ")" && depth == 0 => {
+                args.push(trim(w));
+                return Some((args, i + 1));
+            }
+            WordStyle::Other(x) if x == "," && depth == 0 => {
+                args.push(trim(std::mem::take(&mut w)));
+                i += 1;
+                i = skip(ws, i);
+                continue;
+            }
+            WordStyle::Other(x) if x == "(" => {
+                depth += 1;
+                w.push(ws[i].clone());
+            }
+            WordStyle::Other(x) if x == ")" => {
+                depth -= 1;
+                w.push(ws[i].clone());
+            }
+            WordStyle::Ident(_) | WordStyle::Other(_) => w.push(ws[i].clone()),
+            WordStyle::Cmd(_) => return None,
+        }
+        i += 1;
+    }
+}
+
+struct Pass2 {
+    st: SymTab,
+    file: String,
+    depth: usize,
+}
+
+impl Pass2 {
+    fn process(&mut self, ws: Vec<WordStyle>, out: &mut String) {
+        let mut queue: std::collections::VecDeque<WordStyle> = ws.into();
+        while let Some(w) = queue.pop_front() {
+            match w {
+                WordStyle::Other(x) => out.push_str(&x),
+                WordStyle::Cmd(None) => out.push('\n'),
+                WordStyle::Cmd(Some(HashDefine::LineDrop)) => out.push('\n'),
+                WordStyle::Cmd(Some(HashDefine::Pragma)) => out.push('\n'),
+                WordStyle::Cmd(Some(hd)) => {
+                    let n = 1 + hd.linebreaks();
+                    for _ in 0..n {
+                        out.push('\n');
+                    }
+                    match &hd {
+                        HashDefine::AntiDefined { name } => {
+                            self.st.remove(name);
+                        }
+                        _ => {
+                            self.st.insert(hd.name().to_string(), hd);
+                        }
+                    }
+                }
+                WordStyle::Ident(x) => {
+                    if x == "__FILE__" {
+                        out.push_str(&hs_show_string(&self.file));
+                        continue;
+                    }
+                    let hd = match self.st.get(&x) {
+                        None => {
+                            out.push_str(&x);
+                            continue;
+                        }
+                        Some(hd) => hd.clone(),
+                    };
+                    if self.depth > 1000 {
+                        out.push_str(&x);
+                        continue;
+                    }
+                    match hd {
+                        HashDefine::SymbolReplacement { replacement, .. } => {
+                            let r: String = replacement.chars().filter(|c| *c != '\n').collect();
+                            let toks = tokenise(true, true, false, &r);
+                            self.depth += 1;
+                            for t in toks.into_iter().rev() {
+                                queue.push_front(t);
+                            }
+                        }
+                        HashDefine::MacroExpansion { arguments, expansion, .. } => {
+                            let rest: Vec<WordStyle> = queue.iter().cloned().collect();
+                            match parse_macro_call(&rest) {
+                                Some((args, used)) if args.len() == arguments.len() => {
+                                    let mut args2 = Vec::new();
+                                    for a in args {
+                                        let mut s = String::new();
+                                        self.depth += 1;
+                                        self.process(a, &mut s);
+                                        args2.push(s);
+                                    }
+                                    for _ in 0..used {
+                                        queue.pop_front();
+                                    }
+                                    let e = expand_macro(&arguments, &expansion, &args2, false);
+                                    let toks = tokenise(true, true, false, &e);
+                                    self.depth += 1;
+                                    for t in toks.into_iter().rev() {
+                                        queue.push_front(t);
+                                    }
+                                }
+                                _ => out.push_str(&x),
+                            }
+                        }
+                        HashDefine::AntiDefined { name } => out.push_str(&name),
+                        _ => out.push_str(&x),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Does the input need the preprocessor at all? Without directives, C
+/// comments or predefined macro names, the output equals the input.
+fn needs_cpp(input: &str, opts: &CppOptions) -> bool {
+    if input.starts_with('#') || input.contains("\n#") || input.contains("/*") {
+        return true;
+    }
+    if input.contains("__") {
+        return true;
+    }
+    for (d, _) in &opts.defines {
+        if input.contains(d.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub struct CppResult {
+    pub text: String,
+    pub warnings: Vec<String>,
+}
+
+/// Run cpphs on a file, and drop the initial `{-# LINE #-}` pragma as
+/// HLint does.
+pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, CppError> {
+    if !needs_cpp(input, opts) {
+        return Ok(CppResult { text: input.to_string(), warnings: vec![] });
+    }
+    let mut p1 = Pass1 { opts, out: Vec::new(), warnings: Vec::new() };
+    p1.run(file, input)?;
+    // Pass 2
+    let mut text = String::new();
+    for (_, l) in p1.out.iter() {
+        text.push('\n');
+        text.push_str(l);
+    }
+    let toks = tokenise(false, true, opts.ansi, &text);
+    let mut st: SymTab = HashMap::new();
+    for (s, d) in opts.defines.iter() {
+        let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
+        st.insert(n, hd);
+    }
+    let mut p2 = Pass2 { st, file: clean_path(file), depth: 0 };
+    let mut out = String::with_capacity(text.len());
+    p2.process(toks, &mut out);
+    // safetail: drop the leading "\n"
+    let out = if let Some(s) = out.strip_prefix('\n') { s.to_string() } else { out };
+    // dropLine: drop the first line if it is a LINE pragma
+    let out = match out.split_once('\n') {
+        Some((a, b)) if a.starts_with("{-# LINE ") => b.to_string(),
+        None if out.starts_with("{-# LINE ") => String::new(),
+        _ => out,
+    };
+    Ok(CppResult { text: out, warnings: p1.warnings })
+}

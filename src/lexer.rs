@@ -1,0 +1,2202 @@
+//! A port of GHC's lexer (`GHC.Parser.Lexer`), including the layout
+//! algorithm. The parser pulls one token at a time; layout contexts are
+//! pushed by the lexer after layout keywords and popped either by the
+//! lexer (at the start of a less-indented line) or by the parser, for the
+//! `parse-error(t)` rule.
+
+use crate::exts::{Ext, ExtSet};
+use crate::span::{advance_col, Loc, Span, Str};
+use unicode_general_category::{get_general_category, GeneralCategory};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tok {
+    // keywords
+    As,
+    Case,
+    Class,
+    Data,
+    Default,
+    Deriving,
+    Do(Option<Str>),
+    Else,
+    Hiding,
+    Foreign,
+    If,
+    Import,
+    In,
+    Infix,
+    Infixl,
+    Infixr,
+    Instance,
+    Let,
+    Module,
+    Newtype,
+    Of,
+    Qualified,
+    Then,
+    Type,
+    Where,
+    Forall,
+    Export,
+    Label,
+    Dynamic,
+    Safe,
+    Interruptible,
+    Unsafe,
+    StdCallConv,
+    CCallConv,
+    CApiConv,
+    PrimCallConv,
+    JavaScriptCallConv,
+    Mdo(Option<Str>),
+    Family,
+    Role,
+    Group,
+    By,
+    Using,
+    Pattern,
+    Static,
+    Stock,
+    Anyclass,
+    Via,
+    Unit,
+    Signature,
+    Dependency,
+    Requires,
+    Lcase,
+    Lcases,
+    Proc,
+    Rec,
+
+    // pragmas (the source text of the opening, e.g. "{-# INLINE")
+    InlinePrag(Str, InlineKind, bool), // bool: conlike
+    OpaquePrag(Str),
+    SpecPrag(Str),
+    SpecInlinePrag(Str, bool),
+    SourcePrag(Str),
+    RulesPrag(Str),
+    WarningPrag(Str),
+    DeprecatedPrag(Str),
+    SccPrag(Str),
+    UnpackPrag(Str),
+    NounpackPrag(Str),
+    AnnPrag(Str),
+    CompletePrag(Str),
+    MinimalPrag(Str),
+    OverlappablePrag(Str),
+    OverlappingPrag(Str),
+    OverlapsPrag(Str),
+    IncoherentPrag(Str),
+    CtypePrag(Str),
+    ClosePrag,
+
+    // reserved symbols
+    DotDot,
+    Colon,
+    DColon,
+    Equal,
+    Lam,
+    Vbar,
+    LArrow,
+    RArrow,
+    DArrow,
+    Lolly,
+    Minus,
+    PrefixMinus,
+    Bang,
+    Tilde,
+    At,
+    TypeApp,
+    Percent,
+    Star(bool), // unicode?
+    Dot,
+    Proj(bool),
+    LArrowTail,
+    RArrowTail,
+    LLArrowTail,
+    RRArrowTail,
+
+    // special symbols
+    OCurly,
+    CCurly,
+    VOCurly,
+    VCCurly,
+    OBrack,
+    CBrack,
+    OParen,
+    CParen,
+    OUbxParen,
+    CUbxParen,
+    OParenBar,
+    CParenBar,
+    Semi,
+    Comma,
+    Underscore,
+    Backquote,
+    SimpleQuote,
+
+    VarId(Str),
+    ConId(Str),
+    VarSym(Str),
+    ConSym(Str),
+    QVarId(Str, Str),
+    QConId(Str, Str),
+    QVarSym(Str, Str),
+    QConSym(Str, Str),
+
+    DupIpVarId(Str),
+    LabelVarId(Str, Str), // source text, label
+
+    Char(Str, char),
+    String(Str, String),
+    StringMulti(Str, String),
+    Integer(Str, Integer),
+    Rational(Str),
+    PrimChar(Str, char),
+    PrimString(Str, String),
+    PrimInt(Str, Integer),
+    PrimWord(Str, Integer),
+    PrimIntN(Str, Integer, u8),
+    PrimWordN(Str, Integer, u8),
+    PrimFloat(Str),
+    PrimDouble(Str),
+
+    OpenExpQuote(bool), // has 'e'
+    OpenPatQuote,
+    OpenDecQuote,
+    OpenTypQuote,
+    CloseQuote,
+    OpenTExpQuote(bool),
+    CloseTExpQuote,
+    Dollar,
+    DollarDollar,
+    TyQuote,
+    QuasiQuote(Str, String, Span),            // quoter, body, body span
+    QQuasiQuote(Str, Str, String, Span), // qualifier, quoter, body
+
+    Eof,
+}
+
+pub type Integer = i128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineKind {
+    Inline,
+    Inlinable,
+    NoInline,
+}
+
+#[derive(Clone, Debug)]
+pub struct Token {
+    pub tok: Tok,
+    pub span: Span,
+    /// Byte offsets of the token in the source.
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommentKind {
+    Line,
+    Block,
+}
+
+#[derive(Clone, Debug)]
+pub struct Comment {
+    pub kind: CommentKind,
+    /// The full text, including the delimiters (`--`, `{-`, `-}`).
+    pub text: String,
+    pub span: Span,
+    /// Span of the last real token before this comment.
+    pub prior_tok: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ctx {
+    Layout(u32, bool), // offset, generate semicolons
+    NoLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LexState {
+    Zero,
+    Bol,
+    Layout,
+    LayoutDo,
+    LayoutIf,
+    LayoutLeft,
+}
+
+#[derive(Clone, Debug)]
+pub struct LexError {
+    pub loc: Loc,
+    pub file: u32,
+    pub msg: String,
+}
+
+/// The parts of the lexer state that change as tokens are produced, saved
+/// and restored for backtracking.
+#[derive(Clone)]
+pub struct LexerSnapshot {
+    pos: usize,
+    line: u32,
+    col: u32,
+    file: u32,
+    states: Vec<LexState>,
+    ctx: Vec<Ctx>,
+    last_tok_lam: bool,
+    last_tok_span: Span,
+    ncomments: usize,
+    in_rule_prag: bool,
+}
+
+pub struct Lexer<'a> {
+    pub src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    line: u32,
+    col: u32,
+    pub file: u32,
+    pub files: Vec<String>,
+    states: Vec<LexState>,
+    pub ctx: Vec<Ctx>,
+    pub exts: ExtSet,
+    last_tok_lam: bool,
+    pub last_tok_span: Span,
+    pub comments: Vec<Comment>,
+    in_rule_prag: bool,
+}
+
+#[inline]
+fn is_symbol_char(c: char) -> bool {
+    if c.is_ascii() {
+        matches!(
+            c,
+            '!' | '#' | '$' | '%' | '&' | '*' | '+' | '.' | '/' | '<' | '=' | '>' | '?' | '@' | '\\' | '^' | '|' | '-' | '~' | ':'
+        )
+    } else {
+        uni_class(c) == UniClass::Symbol
+    }
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum UniClass {
+    Upper,
+    Lower,
+    IdChar,
+    Digit,
+    Symbol,
+    Space,
+    Graphic,
+    NonGraphic,
+}
+
+fn uni_class(c: char) -> UniClass {
+    use GeneralCategory::*;
+    match get_general_category(c) {
+        UppercaseLetter | TitlecaseLetter => UniClass::Upper,
+        LowercaseLetter | OtherLetter => UniClass::Lower,
+        ModifierLetter | NonspacingMark => UniClass::IdChar,
+        SpacingMark | EnclosingMark => UniClass::Graphic,
+        DecimalNumber | LetterNumber | OtherNumber => UniClass::Digit,
+        ConnectorPunctuation | DashPunctuation | OtherPunctuation | MathSymbol | CurrencySymbol
+        | ModifierSymbol | OtherSymbol => UniClass::Symbol,
+        OpenPunctuation | ClosePunctuation | InitialPunctuation | FinalPunctuation => UniClass::Graphic,
+        SpaceSeparator => UniClass::Space,
+        _ => UniClass::NonGraphic,
+    }
+}
+
+#[inline]
+pub fn is_large(c: char) -> bool {
+    if c.is_ascii() { c.is_ascii_uppercase() } else { uni_class(c) == UniClass::Upper }
+}
+#[inline]
+pub fn is_small(c: char) -> bool {
+    if c.is_ascii() { c.is_ascii_lowercase() || c == '_' } else { uni_class(c) == UniClass::Lower }
+}
+#[inline]
+pub fn is_idchar(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '_' || c == '\''
+    } else {
+        matches!(uni_class(c), UniClass::Upper | UniClass::Lower | UniClass::IdChar | UniClass::Digit)
+    }
+}
+#[inline]
+fn is_digit(c: char) -> bool {
+    c.is_ascii_digit()
+}
+
+/// Haskell's `isAlphaNum`, used by the whitespace-sensitive operator rules.
+fn hs_is_alphanum(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric()
+    } else {
+        use GeneralCategory::*;
+        matches!(
+            get_general_category(c),
+            UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter | DecimalNumber
+                | LetterNumber | OtherNumber
+        )
+    }
+}
+
+fn is_whitechar(c: char) -> bool {
+    matches!(c, ' ' | '\n' | '\r' | '\x0c' | '\x0b' | '\t') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
+}
+
+fn is_white_no_nl(c: char) -> bool {
+    matches!(c, ' ' | '\r' | '\x0c' | '\x0b') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
+}
+
+fn is_graphic(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_graphic()
+    } else {
+        !matches!(uni_class(c), UniClass::NonGraphic | UniClass::Space)
+    }
+}
+
+fn reserved_word(s: &str, exts: &ExtSet) -> Option<Tok> {
+    let t = match s {
+        "_" => Tok::Underscore,
+        "as" => Tok::As,
+        "case" => Tok::Case,
+        "class" => Tok::Class,
+        "data" => Tok::Data,
+        "default" => Tok::Default,
+        "deriving" => Tok::Deriving,
+        "do" => Tok::Do(None),
+        "else" => Tok::Else,
+        "hiding" => Tok::Hiding,
+        "if" => Tok::If,
+        "import" => Tok::Import,
+        "in" => Tok::In,
+        "infix" => Tok::Infix,
+        "infixl" => Tok::Infixl,
+        "infixr" => Tok::Infixr,
+        "instance" => Tok::Instance,
+        "let" => Tok::Let,
+        "module" => Tok::Module,
+        "newtype" => Tok::Newtype,
+        "of" => Tok::Of,
+        "qualified" => Tok::Qualified,
+        "then" => Tok::Then,
+        "type" => Tok::Type,
+        "where" => Tok::Where,
+        "forall" => Tok::Forall,
+        "family" => Tok::Family,
+        "role" => Tok::Role,
+        "stock" => Tok::Stock,
+        "anyclass" => Tok::Anyclass,
+        "via" => Tok::Via,
+        "unit" => Tok::Unit,
+        "dependency" => Tok::Dependency,
+        "signature" => Tok::Signature,
+        "mdo" if exts.has(Ext::RecursiveDo) => Tok::Mdo(None),
+        "pattern" if exts.has(Ext::PatternSynonyms) => Tok::Pattern,
+        "static" if exts.has(Ext::StaticPointers) => Tok::Static,
+        "group" if exts.has(Ext::TransformListComp) => Tok::Group,
+        "by" if exts.has(Ext::TransformListComp) => Tok::By,
+        "using" if exts.has(Ext::TransformListComp) => Tok::Using,
+        "foreign" if exts.has(Ext::ForeignFunctionInterface) => Tok::Foreign,
+        "export" if exts.has(Ext::ForeignFunctionInterface) => Tok::Export,
+        "label" if exts.has(Ext::ForeignFunctionInterface) => Tok::Label,
+        "dynamic" if exts.has(Ext::ForeignFunctionInterface) => Tok::Dynamic,
+        "safe" if exts.has(Ext::ForeignFunctionInterface) => Tok::Safe,
+        "interruptible" if exts.has(Ext::InterruptibleFFI) => Tok::Interruptible,
+        "unsafe" if exts.has(Ext::ForeignFunctionInterface) => Tok::Unsafe,
+        "stdcall" if exts.has(Ext::ForeignFunctionInterface) => Tok::StdCallConv,
+        "ccall" if exts.has(Ext::ForeignFunctionInterface) => Tok::CCallConv,
+        "capi" if exts.has(Ext::CApiFFI) => Tok::CApiConv,
+        "prim" if exts.has(Ext::ForeignFunctionInterface) => Tok::PrimCallConv,
+        "javascript" if exts.has(Ext::ForeignFunctionInterface) => Tok::JavaScriptCallConv,
+        "rec" if exts.has(Ext::Arrows) || exts.has(Ext::RecursiveDo) => Tok::Rec,
+        "proc" if exts.has(Ext::Arrows) => Tok::Proc,
+        _ => return None,
+    };
+    Some(t)
+}
+
+fn reserved_sym(s: &str, exts: &ExtSet) -> Option<Tok> {
+    let unicode = exts.has(Ext::UnicodeSyntax);
+    let t = match s {
+        ".." => Tok::DotDot,
+        ":" => Tok::Colon,
+        "::" => Tok::DColon,
+        "=" => Tok::Equal,
+        "\\" => Tok::Lam,
+        "|" => Tok::Vbar,
+        "<-" => Tok::LArrow,
+        "->" => Tok::RArrow,
+        "=>" => Tok::DArrow,
+        "-" if !exts.has(Ext::LexicalNegation) => Tok::Minus,
+        "*" if exts.has(Ext::StarIsType) => Tok::Star(false),
+        "-<" if exts.has(Ext::Arrows) => Tok::LArrowTail,
+        ">-" if exts.has(Ext::Arrows) => Tok::RArrowTail,
+        "-<<" if exts.has(Ext::Arrows) => Tok::LLArrowTail,
+        ">>-" if exts.has(Ext::Arrows) => Tok::RRArrowTail,
+        "∷" if unicode => Tok::DColon,
+        "⇒" if unicode => Tok::DArrow,
+        "∀" if unicode => Tok::Forall,
+        "→" if unicode => Tok::RArrow,
+        "←" if unicode => Tok::LArrow,
+        "⊸" if unicode => Tok::Lolly,
+        "⤙" if unicode && exts.has(Ext::Arrows) => Tok::LArrowTail,
+        "⤚" if unicode && exts.has(Ext::Arrows) => Tok::RArrowTail,
+        "⤛" if unicode && exts.has(Ext::Arrows) => Tok::LLArrowTail,
+        "⤜" if unicode && exts.has(Ext::Arrows) => Tok::RRArrowTail,
+        "★" if unicode && exts.has(Ext::StarIsType) => Tok::Star(true),
+        _ => return None,
+    };
+    Some(t)
+}
+
+enum PragKind {
+    Token(Tok, usize),
+    Line(usize),
+    Column(usize, u32),
+    Comment,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum OpWs {
+    Prefix,
+    Suffix,
+    TightInfix,
+    LooseInfix,
+}
+
+impl<'a> Lexer<'a> {
+    pub fn new(src: &'a str, file_name: &str, exts: ExtSet) -> Lexer<'a> {
+        Lexer {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 1,
+            col: 1,
+            file: 0,
+            files: vec![file_name.to_string()],
+            states: vec![LexState::Zero, LexState::Bol],
+            ctx: Vec::new(),
+            exts,
+            last_tok_lam: false,
+            last_tok_span: Span::default(),
+            comments: Vec::new(),
+            in_rule_prag: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> LexerSnapshot {
+        LexerSnapshot {
+            pos: self.pos,
+            line: self.line,
+            col: self.col,
+            file: self.file,
+            states: self.states.clone(),
+            ctx: self.ctx.clone(),
+            last_tok_lam: self.last_tok_lam,
+            last_tok_span: self.last_tok_span,
+            ncomments: self.comments.len(),
+            in_rule_prag: self.in_rule_prag,
+        }
+    }
+
+    pub fn restore(&mut self, s: LexerSnapshot) {
+        self.pos = s.pos;
+        self.line = s.line;
+        self.col = s.col;
+        self.file = s.file;
+        self.states = s.states;
+        self.ctx = s.ctx;
+        self.last_tok_lam = s.last_tok_lam;
+        self.last_tok_span = s.last_tok_span;
+        self.comments.truncate(s.ncomments);
+        self.in_rule_prag = s.in_rule_prag;
+    }
+
+    #[inline]
+    fn loc(&self) -> Loc {
+        Loc::new(self.line, self.col)
+    }
+
+    #[inline]
+    fn peek_char(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    #[inline]
+    fn char_at(&self, pos: usize) -> Option<char> {
+        if pos >= self.bytes.len() {
+            return None;
+        }
+        let b = self.bytes[pos];
+        if b < 0x80 { Some(b as char) } else { self.src[pos..].chars().next() }
+    }
+
+    #[inline]
+    fn byte_at(&self, pos: usize) -> u8 {
+        if pos < self.bytes.len() { self.bytes[pos] } else { 0 }
+    }
+
+    /// Advance over one character, updating the location.
+    #[inline]
+    fn bump(&mut self) -> Option<char> {
+        let c = self.char_at(self.pos)?;
+        self.pos += c.len_utf8();
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col = advance_col(self.col, c);
+        }
+        Some(c)
+    }
+
+    fn bump_n(&mut self, nbytes: usize) {
+        let end = self.pos + nbytes;
+        while self.pos < end {
+            self.bump();
+        }
+    }
+
+    fn span_from(&self, start: Loc) -> Span {
+        Span::new(self.file, start, self.loc())
+    }
+
+    fn err<T>(&self, loc: Loc, msg: impl Into<String>) -> Result<T, LexError> {
+        Err(LexError { loc, file: self.file, msg: msg.into() })
+    }
+
+    fn top_state(&self) -> LexState {
+        *self.states.last().unwrap_or(&LexState::Zero)
+    }
+
+    fn push_state(&mut self, s: LexState) {
+        self.states.push(s);
+    }
+
+    fn pop_state(&mut self) {
+        self.states.pop();
+    }
+
+    /// Pop the current layout context, for the parser's `parse-error(t)`
+    /// rule. Returns false if the current context is not implicit.
+    pub fn pop_context(&mut self) -> bool {
+        self.ctx.pop().is_some()
+    }
+
+    pub fn in_implicit_layout(&self) -> bool {
+        matches!(self.ctx.last(), Some(Ctx::Layout(..)))
+    }
+
+    /// Push a layout context (used by the parser when it must open a block
+    /// by hand, as GHC does with `pushModuleContext`).
+    pub fn push_layout_state(&mut self) {
+        self.push_state(LexState::Layout);
+    }
+
+    pub fn push_ctx(&mut self, c: Ctx) {
+        self.ctx.push(c)
+    }
+
+    pub fn pop_ctx_raw(&mut self) {
+        self.ctx.pop();
+    }
+
+    fn get_offside(&self) -> (std::cmp::Ordering, bool) {
+        let offs = self.col;
+        match self.ctx.last() {
+            Some(Ctx::Layout(n, gen_semic)) => (offs.cmp(n), *gen_semic),
+            _ => (std::cmp::Ordering::Greater, false),
+        }
+    }
+
+    fn preceded_by_closing_token(&self, pos: usize) -> bool {
+        if pos == 0 {
+            return false;
+        }
+        // previous char
+        let prev = self.src[..pos].chars().next_back().unwrap_or('\n');
+        match prev {
+            '}' => {
+                // decodePrevNChars 1 buf /= "-": the char before '}' is not '-'
+                let before = &self.src[..pos - 1];
+                before.chars().next_back() != Some('-')
+            }
+            ')' | ']' | '"' | '\'' | '_' | '⟧' | '⦈' => true,
+            c => hs_is_alphanum(c),
+        }
+    }
+
+    fn followed_by_opening_token(&self, pos: usize) -> bool {
+        match self.char_at(pos) {
+            None => false,
+            Some('{') => self.byte_at(pos + 1) != b'-',
+            Some('(') | Some('[') | Some('"') | Some('\'') | Some('_') | Some('⟦') | Some('⦇') => true,
+            Some(c) => hs_is_alphanum(c),
+        }
+    }
+
+    fn op_ws(&self, start: usize, end: usize) -> OpWs {
+        match (self.preceded_by_closing_token(start), self.followed_by_opening_token(end)) {
+            (false, true) => OpWs::Prefix,
+            (true, false) => OpWs::Suffix,
+            (true, true) => OpWs::TightInfix,
+            (false, false) => OpWs::LooseInfix,
+        }
+    }
+
+    fn make(&mut self, tok: Tok, start: Loc, start_byte: usize) -> Token {
+        let span = self.span_from(start);
+        self.last_tok_lam = tok == Tok::Lam;
+        let t = Token { tok, span, start: start_byte as u32, end: self.pos as u32 };
+        self.last_tok_span = span;
+        t
+    }
+
+    fn virt(&mut self, tok: Tok) -> Token {
+        self.last_tok_lam = false;
+        let l = self.loc();
+        Token { tok, span: Span::point(self.file, l), start: self.pos as u32, end: self.pos as u32 }
+    }
+
+    fn maybe_layout(&mut self, t: &Tok) {
+        if self.exts.has(Ext::AlternativeLayoutRule) {
+            return;
+        }
+        match t {
+            Tok::Do(_) | Tok::Mdo(_) => self.push_state(LexState::LayoutDo),
+            Tok::Of | Tok::Lcase | Tok::Lcases | Tok::Let | Tok::Where | Tok::Rec => {
+                self.push_state(LexState::Layout)
+            }
+            Tok::If => self.push_state(LexState::LayoutIf),
+            _ => {}
+        }
+    }
+
+    /// Skip whitespace and comments. Returns Ok(true) if a newline was
+    /// crossed while in state 0 (which begins the `bol` state).
+    fn skip_white_and_comments(&mut self) -> Result<(), LexError> {
+        loop {
+            let c = match self.char_at(self.pos) {
+                None => return Ok(()),
+                Some(c) => c,
+            };
+            if c == '\n' {
+                // In state 0, a newline begins `bol`; in layout states it is skipped.
+                match self.top_state() {
+                    LexState::Zero => {
+                        self.bump();
+                        self.push_state(LexState::Bol);
+                        continue;
+                    }
+                    _ => {
+                        self.bump();
+                        continue;
+                    }
+                }
+            }
+            if c == '\t' || is_white_no_nl(c) {
+                self.bump();
+                continue;
+            }
+            if c == '-' && self.byte_at(self.pos + 1) == b'-' && self.is_line_comment() {
+                self.lex_line_comment();
+                continue;
+            }
+            if c == '{' && self.byte_at(self.pos + 1) == b'-' {
+                if self.byte_at(self.pos + 2) != b'#' {
+                    self.lex_nested_comment(2)?;
+                    continue;
+                }
+                match self.classify_pragma() {
+                    PragKind::Line(end) => {
+                        self.do_line_pragma(end);
+                        continue;
+                    }
+                    PragKind::Column(end, n) if self.top_state() == LexState::Zero => {
+                        self.bump_n(end - self.pos);
+                        self.col = n;
+                        continue;
+                    }
+                    PragKind::Comment if self.top_state() == LexState::Zero => {
+                        self.lex_nested_comment(3)?;
+                        continue;
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            // `#!` lines and `# line` pragmas at the beginning of a line
+            if c == '#' && self.col == 1 {
+                if self.top_state() == LexState::Bol
+                    || matches!(self.top_state(), LexState::Layout | LexState::LayoutDo | LexState::LayoutIf)
+                {
+                    if self.try_hash_line()? {
+                        continue;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    /// At "--": decide whether this is a line comment (not an operator).
+    fn is_line_comment(&self) -> bool {
+        let mut p = self.pos + 2;
+        while self.byte_at(p) == b'-' {
+            p += 1;
+        }
+        match self.char_at(p) {
+            None => true,
+            Some('\n') => true,
+            Some(c) => !is_symbol_char(c),
+        }
+    }
+
+    fn lex_line_comment(&mut self) {
+        let start = self.loc();
+        let sb = self.pos;
+        while let Some(c) = self.char_at(self.pos) {
+            if c == '\n' {
+                break;
+            }
+            self.bump();
+        }
+        let text = self.src[sb..self.pos].to_string();
+        let span = self.span_from(start);
+        self.comments.push(Comment { kind: CommentKind::Line, text, span, prior_tok: self.last_tok_span });
+    }
+
+    /// Lex a nested comment starting at the current position, whose opening
+    /// is `open_len` bytes long.
+    fn lex_nested_comment(&mut self, open_len: usize) -> Result<(), LexError> {
+        let start = self.loc();
+        let sb = self.pos;
+        self.bump_n(open_len);
+        let mut depth = 1;
+        loop {
+            match self.char_at(self.pos) {
+                None => return self.err(start, "unterminated `{-'"),
+                Some('-') if self.byte_at(self.pos + 1) == b'}' => {
+                    self.bump();
+                    self.bump();
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Some('{') if self.byte_at(self.pos + 1) == b'-' => {
+                    self.bump();
+                    self.bump();
+                    depth += 1;
+                }
+                Some(_) => {
+                    self.bump();
+                }
+            }
+        }
+        let text = self.src[sb..self.pos].to_string();
+        let span = self.span_from(start);
+        self.comments.push(Comment { kind: CommentKind::Block, text, span, prior_tok: self.last_tok_span });
+        Ok(())
+    }
+
+    /// `# line` pragmas, `#!` and `#pragma` lines at the start of a line.
+    fn try_hash_line(&mut self) -> Result<bool, LexError> {
+        let rest = &self.src[self.pos..];
+        let line_end = rest.find('\n').map(|i| self.pos + i).unwrap_or(self.src.len());
+        let line = &self.src[self.pos..line_end];
+        if line.starts_with("#!") || line.starts_with("#pragma") {
+            if line_end < self.src.len() {
+                self.bump_n(line_end + 1 - self.pos);
+            } else {
+                self.bump_n(line_end - self.pos);
+            }
+            return Ok(true);
+        }
+        // # 123 "file" or #line 123 "file"
+        let after = line[1..].strip_prefix("line").unwrap_or(&line[1..]);
+        let after_trim = after.trim_start_matches([' ', '\t']);
+        if after_trim.starts_with(|c: char| c.is_ascii_digit()) {
+            let digits: String = after_trim.chars().take_while(|c| c.is_ascii_digit()).collect();
+            let rest2 = after_trim[digits.len()..].trim_start_matches([' ', '\t']);
+            if rest2.starts_with('"') {
+                if let Some(endq) = rest2[1..].find('"') {
+                    let fname = &rest2[1..1 + endq];
+                    let n: u32 = digits.parse().unwrap_or(1);
+                    let fname = fname.to_string();
+                    // consume the whole line including newline
+                    if line_end < self.src.len() {
+                        self.bump_n(line_end + 1 - self.pos);
+                    } else {
+                        self.bump_n(line_end - self.pos);
+                    }
+                    self.set_line_and_file(n, &fname);
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn set_line_and_file(&mut self, line: u32, fname: &str) {
+        // The line number applies to the line after the pragma.
+        self.line = line;
+        self.col = 1;
+        let idx = match self.files.iter().position(|f| f == fname) {
+            Some(i) => i,
+            None => {
+                self.files.push(fname.to_string());
+                self.files.len() - 1
+            }
+        };
+        self.file = idx as u32;
+    }
+
+    /// Produce the next token for the parser.
+    pub fn next_token(&mut self) -> Result<Token, LexError> {
+        loop {
+            match self.top_state() {
+                LexState::Bol => {
+                    self.skip_white_and_comments()?;
+                    if self.pos >= self.bytes.len() {
+                        // EOF in bol: do_bol at eof compares column; GHC
+                        // treats EOF via alexEOF before do_bol? The `()`
+                        // rule is tried first, so offside processing
+                        // happens at EOF too.
+                    }
+                    // do_bol
+                    let (ord, gen_semic) = if self.pos >= self.bytes.len() {
+                        // At EOF the column is that of the end position.
+                        self.get_offside()
+                    } else {
+                        self.get_offside()
+                    };
+                    match ord {
+                        std::cmp::Ordering::Less => {
+                            self.ctx.pop();
+                            return Ok(self.virt(Tok::VCCurly));
+                        }
+                        std::cmp::Ordering::Equal if gen_semic => {
+                            self.pop_state();
+                            return Ok(self.virt(Tok::Semi));
+                        }
+                        _ => {
+                            self.pop_state();
+                            continue;
+                        }
+                    }
+                }
+                LexState::Layout | LexState::LayoutDo | LexState::LayoutIf => {
+                    self.skip_white_and_comments()?;
+                    let st = self.top_state();
+                    if self.byte_at(self.pos) == b'{' && self.byte_at(self.pos + 1) != b'-' {
+                        // hopefully_open_brace
+                        let relaxed = self.exts.has(Ext::RelaxedLayout);
+                        let offset = self.col;
+                        let ok = relaxed
+                            || match self.ctx.last() {
+                                Some(Ctx::Layout(prev, _)) => *prev < offset,
+                                _ => true,
+                            };
+                        if !ok {
+                            return self.err(self.loc(), "Missing block");
+                        }
+                        self.pop_state();
+                        let start = self.loc();
+                        let sb = self.pos;
+                        self.bump();
+                        self.ctx.push(Ctx::NoLayout);
+                        return Ok(self.make(Tok::OCurly, start, sb));
+                    }
+                    if st == LexState::LayoutIf {
+                        if self.byte_at(self.pos) == b'|' {
+                            let next = self.char_at(self.pos + 1);
+                            let not_sym = match next {
+                                Some(c) => !"!#$%&*+./<=>?@\\^|-~".contains(c),
+                                None => true,
+                            };
+                            if not_sym {
+                                // new_layout_context True dontGenerateSemic ITvbar
+                                self.pop_state();
+                                let start = self.loc();
+                                let sb = self.pos;
+                                self.bump();
+                                let offset = start.col;
+                                self.new_layout_context(true, false, offset);
+                                return Ok(self.make(Tok::Vbar, start, sb));
+                            }
+                        }
+                        self.pop_state();
+                        continue;
+                    }
+                    // new_layout_context
+                    let strict = st == LexState::Layout;
+                    self.pop_state();
+                    let offset = self.col;
+                    let t = self.virt(Tok::VOCurly);
+                    self.new_layout_context(strict, true, offset);
+                    return Ok(t);
+                }
+                LexState::LayoutLeft => {
+                    self.pop_state();
+                    self.push_state(LexState::Bol);
+                    return Ok(self.virt(Tok::VCCurly));
+                }
+                LexState::Zero => {
+                    self.skip_white_and_comments()?;
+                    if self.top_state() != LexState::Zero {
+                        continue;
+                    }
+                    return self.lex_token0();
+                }
+            }
+        }
+    }
+
+    fn new_layout_context(&mut self, strict: bool, gen_semic: bool, offset: u32) {
+        let nondecreasing = self.exts.has(Ext::NondecreasingIndentation);
+        let strict2 = strict || !nondecreasing;
+        match self.ctx.last() {
+            Some(Ctx::Layout(prev, _)) if (strict2 && *prev >= offset) || (!strict2 && *prev > offset) => {
+                self.push_state(LexState::LayoutLeft);
+            }
+            _ => {
+                self.ctx.push(Ctx::Layout(offset, gen_semic));
+            }
+        }
+    }
+
+    fn lex_token0(&mut self) -> Result<Token, LexError> {
+        let start = self.loc();
+        let sb = self.pos;
+        let c = match self.char_at(self.pos) {
+            None => {
+                let span = Span::point(self.file, start);
+                return Ok(Token { tok: Tok::Eof, span, start: sb as u32, end: sb as u32 });
+            }
+            Some(c) => c,
+        };
+        let exts = self.exts;
+
+        // Pragmas
+        if c == '{' && self.byte_at(self.pos + 1) == b'-' && self.byte_at(self.pos + 2) == b'#' {
+            return self.lex_pragma(start, sb);
+        }
+        if c == '#' && self.byte_at(self.pos + 1) == b'-' && self.byte_at(self.pos + 2) == b'}' {
+            self.bump_n(3);
+            self.in_rule_prag = false;
+            return Ok(self.make(Tok::ClosePrag, start, sb));
+        }
+
+        // TH quotes
+        if c == '[' {
+            let rest = &self.src[self.pos..];
+            if rest.starts_with("[||") {
+                self.bump_n(3);
+                return Ok(self.make(Tok::OpenTExpQuote(false), start, sb));
+            }
+            if rest.starts_with("[|") {
+                self.bump_n(2);
+                return Ok(self.make(Tok::OpenExpQuote(false), start, sb));
+            }
+            if exts.has(Ext::TemplateHaskellQuotes) {
+                if rest.starts_with("[e||") {
+                    self.bump_n(4);
+                    return Ok(self.make(Tok::OpenTExpQuote(true), start, sb));
+                }
+                if rest.starts_with("[e|") {
+                    self.bump_n(3);
+                    return Ok(self.make(Tok::OpenExpQuote(true), start, sb));
+                }
+                if rest.starts_with("[p|") {
+                    self.bump_n(3);
+                    return Ok(self.make(Tok::OpenPatQuote, start, sb));
+                }
+                if rest.starts_with("[d|") {
+                    self.bump_n(3);
+                    let t = self.make(Tok::OpenDecQuote, start, sb);
+                    self.push_state(LexState::Layout);
+                    return Ok(t);
+                }
+                if rest.starts_with("[t|") {
+                    self.bump_n(3);
+                    return Ok(self.make(Tok::OpenTypQuote, start, sb));
+                }
+            }
+            if exts.has(Ext::QuasiQuotes) {
+                if let Some(t) = self.try_quasiquote(start, sb)? {
+                    return Ok(t);
+                }
+            }
+        }
+        if c == '|' {
+            let rest = &self.src[self.pos..];
+            if rest.starts_with("||]") {
+                // "||]" vs operator "||": the TH close takes precedence only
+                // by longest match; "||]" is 3 chars, varsym "||" is 2.
+                self.bump_n(3);
+                return Ok(self.make(Tok::CloseTExpQuote, start, sb));
+            }
+            if rest.starts_with("|]") {
+                self.bump_n(2);
+                return Ok(self.make(Tok::CloseQuote, start, sb));
+            }
+            if exts.has(Ext::Arrows) && rest.starts_with("|)") {
+                self.bump_n(2);
+                return Ok(self.make(Tok::CParenBar, start, sb));
+            }
+        }
+        if c == '(' && exts.has(Ext::Arrows) && self.byte_at(self.pos + 1) == b'|' {
+            let next = self.char_at(self.pos + 2);
+            let not_sym = match next {
+                Some(c) => !"!#$%&*+./<=>?@\\^|-~".contains(c),
+                None => true,
+            };
+            if not_sym {
+                self.bump_n(2);
+                return Ok(self.make(Tok::OParenBar, start, sb));
+            }
+        }
+        if exts.has(Ext::UnicodeSyntax) {
+            match c {
+                '⟦' if exts.has(Ext::TemplateHaskellQuotes) => {
+                    self.bump();
+                    return Ok(self.make(Tok::OpenExpQuote(false), start, sb));
+                }
+                '⟧' if exts.has(Ext::TemplateHaskellQuotes) => {
+                    self.bump();
+                    return Ok(self.make(Tok::CloseQuote, start, sb));
+                }
+                '⦇' if exts.has(Ext::Arrows) => {
+                    self.bump();
+                    return Ok(self.make(Tok::OParenBar, start, sb));
+                }
+                '⦈' if exts.has(Ext::Arrows) => {
+                    self.bump();
+                    return Ok(self.make(Tok::CParenBar, start, sb));
+                }
+                _ => {}
+            }
+        }
+
+        // Implicit parameters
+        if c == '?' && exts.has(Ext::ImplicitParams) {
+            if let Some(n) = self.char_at(self.pos + 1) {
+                if is_small(n) {
+                    // ?varid: but only if the longest match is not an operator
+                    let mut p = self.pos + 1;
+                    while let Some(ch) = self.char_at(p) {
+                        if is_idchar(ch) {
+                            p += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    let name = self.src[self.pos + 1..p].to_string();
+                    self.bump_n(p - self.pos);
+                    return Ok(self.make(Tok::DupIpVarId(Str::from(name)), start, sb));
+                }
+            }
+        }
+        // Overloaded labels
+        if c == '#' && exts.has(Ext::OverloadedLabels) {
+            if let Some(n) = self.char_at(self.pos + 1) {
+                if is_idchar(n) {
+                    let mut p = self.pos + 1;
+                    while let Some(ch) = self.char_at(p) {
+                        if is_idchar(ch) {
+                            p += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    // Only if this is the longest match vs. an operator
+                    let name = self.src[self.pos + 1..p].to_string();
+                    self.bump_n(p - self.pos);
+                    return Ok(self.make(Tok::LabelVarId(Str::from(name.clone()), Str::from(name)), start, sb));
+                }
+                if n == '"' {
+                    // #"string" label
+                    let save = self.snapshot();
+                    self.bump();
+                    match self.lex_string_body() {
+                        Ok(Some((s, false))) => {
+                            let src = Str::from(&self.src[sb + 1..self.pos]);
+                            return Ok(self.make(Tok::LabelVarId(src, Str::from(s)), start, sb));
+                        }
+                        _ => self.restore(save),
+                    }
+                }
+            }
+        }
+        // Unboxed parens
+        if exts.has(Ext::UnboxedTuples) || exts.has(Ext::UnboxedSums) {
+            if c == '(' && self.byte_at(self.pos + 1) == b'#' {
+                // "(#" but not "(##)" style operator sections? GHC: "(#" token
+                // always when UnboxedParens.
+                self.bump_n(2);
+                return Ok(self.make(Tok::OUbxParen, start, sb));
+            }
+            if c == '#' && self.byte_at(self.pos + 1) == b')' {
+                self.bump_n(2);
+                return Ok(self.make(Tok::CUbxParen, start, sb));
+            }
+        }
+
+        match c {
+            '(' => {
+                self.bump();
+                return Ok(self.make(Tok::OParen, start, sb));
+            }
+            ')' => {
+                self.bump();
+                return Ok(self.make(Tok::CParen, start, sb));
+            }
+            '[' => {
+                self.bump();
+                return Ok(self.make(Tok::OBrack, start, sb));
+            }
+            ']' => {
+                self.bump();
+                return Ok(self.make(Tok::CBrack, start, sb));
+            }
+            ',' => {
+                self.bump();
+                return Ok(self.make(Tok::Comma, start, sb));
+            }
+            ';' => {
+                self.bump();
+                return Ok(self.make(Tok::Semi, start, sb));
+            }
+            '`' => {
+                self.bump();
+                return Ok(self.make(Tok::Backquote, start, sb));
+            }
+            '{' => {
+                self.bump();
+                self.ctx.push(Ctx::NoLayout);
+                return Ok(self.make(Tok::OCurly, start, sb));
+            }
+            '}' => {
+                self.bump();
+                self.ctx.pop();
+                return Ok(self.make(Tok::CCurly, start, sb));
+            }
+            _ => {}
+        }
+
+        // Identifiers (possibly qualified)
+        if is_large(c) || is_small(c) {
+            return self.lex_ident(start, sb);
+        }
+
+        // Numbers
+        if is_digit(c) {
+            return self.lex_number(start, sb, false);
+        }
+        if c == '-' {
+            if let Some(d) = self.char_at(self.pos + 1) {
+                if is_digit(d) && !self.preceded_by_closing_token(self.pos) {
+                    let neg_lit_ok = exts.has(Ext::NegativeLiterals) || exts.has(Ext::LexicalNegation);
+                    let neg_hash_ok = exts.has(Ext::MagicHash) || exts.has(Ext::ExtendedLiterals);
+                    if neg_lit_ok || neg_hash_ok {
+                        let save = self.snapshot();
+                        let r = self.lex_number(start, sb, true)?;
+                        // Only accept if allowed for this literal kind
+                        let ok = match &r.tok {
+                            Tok::Integer(..) | Tok::Rational(..) => neg_lit_ok,
+                            Tok::PrimInt(..) | Tok::PrimFloat(..) | Tok::PrimDouble(..) => exts.has(Ext::MagicHash),
+                            Tok::PrimIntN(..) | Tok::PrimWordN(..) => exts.has(Ext::ExtendedLiterals),
+                            Tok::PrimWord(..) => false,
+                            _ => false,
+                        };
+                        if ok {
+                            return Ok(r);
+                        }
+                        self.restore(save);
+                    }
+                }
+            }
+        }
+
+        // Strings and chars
+        if c == '"' {
+            return self.lex_string(start, sb);
+        }
+        if c == '\'' {
+            return self.lex_quote(start, sb);
+        }
+
+        // Symbols
+        if is_symbol_char(c) {
+            return self.lex_symbol(start, sb);
+        }
+
+        self.err(start, format!("lexical error at character {:?}", c))
+    }
+
+    fn try_quasiquote(&mut self, start: Loc, sb: usize) -> Result<Option<Token>, LexError> {
+        // "[" @varid "|"  or "[" @qvarid "|"
+        let mut p = self.pos + 1;
+        let mut quals: Vec<&str> = Vec::new();
+        let name_start = p;
+        loop {
+            let seg_start = p;
+            match self.char_at(p) {
+                Some(c) if is_large(c) => {
+                    p += c.len_utf8();
+                    while let Some(ch) = self.char_at(p) {
+                        if is_idchar(ch) {
+                            p += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    if self.byte_at(p) == b'.' {
+                        quals.push(&self.src[seg_start..p]);
+                        p += 1;
+                        continue;
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                Some(c) if is_small(c) => {
+                    p += c.len_utf8();
+                    while let Some(ch) = self.char_at(p) {
+                        if is_idchar(ch) {
+                            p += ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                _ => return Ok(None),
+            }
+        }
+        if self.byte_at(p) != b'|' {
+            return Ok(None);
+        }
+        let full = &self.src[name_start..p];
+        let (qual, quoter) = if quals.is_empty() {
+            (None, full.to_string())
+        } else {
+            let qlen: usize = quals.iter().map(|q| q.len() + 1).sum::<usize>() - 1;
+            (Some(full[..qlen].to_string()), full[qlen + 1..].to_string())
+        };
+        // quoter must not be a keyword? GHC lexes [e|, [p|, [d|, [t| as
+        // quotes first (handled earlier). Other varids are fine.
+        self.bump_n(p + 1 - self.pos);
+        let body_start = self.loc();
+        let bstart = self.pos;
+        // Read until "|]"
+        loop {
+            match self.char_at(self.pos) {
+                None => return self.err(start, "unterminated quasi-quotation"),
+                Some('|') if self.byte_at(self.pos + 1) == b']' => break,
+                Some(_) => {
+                    self.bump();
+                }
+            }
+        }
+        let body = self.src[bstart..self.pos].to_string();
+        let body_span = self.span_from(body_start);
+        self.bump_n(2);
+        let tok = match qual {
+            None => Tok::QuasiQuote(Str::from(quoter), body, body_span),
+            Some(q) => Tok::QQuasiQuote(Str::from(q), Str::from(quoter), body, body_span),
+        };
+        Ok(Some(self.make(tok, start, sb)))
+    }
+
+    /// Classify the pragma starting at the current position ("{-#").
+    fn classify_pragma(&self) -> PragKind {
+        let mut p = self.pos + 3;
+        while let Some(c) = self.char_at(p) {
+            if is_whitechar(c) {
+                p += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let w1s = p;
+        while let Some(c) = self.char_at(p) {
+            if is_pragmachar(c) {
+                p += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let w1e = p;
+        if w1s == w1e {
+            return PragKind::Comment;
+        }
+        let word1 = canonical_prag(&self.src[w1s..w1e].to_lowercase());
+        let sb = self.pos;
+        // two-word pragmas
+        let mut q = w1e;
+        let mut had_ws = false;
+        while let Some(c) = self.char_at(q) {
+            if is_whitechar(c) {
+                q += c.len_utf8();
+                had_ws = true;
+            } else {
+                break;
+            }
+        }
+        if had_ws {
+            let w2s = q;
+            while let Some(c) = self.char_at(q) {
+                if is_pragmachar(c) {
+                    q += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if q > w2s {
+                let next_ok = match self.char_at(q) {
+                    Some(c) => !(hs_is_alphanum(c) || c == '_'),
+                    None => true,
+                };
+                let word2 = canonical_prag(&self.src[w2s..q].to_lowercase());
+                let two = format!("{} {}", word1, word2);
+                let tok_text = Str::from(&self.src[sb..q]);
+                let tok = match two.as_str() {
+                    "inline conlike" => Some(Tok::InlinePrag(tok_text, InlineKind::Inline, true)),
+                    "notinline conlike" => Some(Tok::InlinePrag(tok_text, InlineKind::NoInline, true)),
+                    "specialize inline" => Some(Tok::SpecInlinePrag(tok_text, true)),
+                    "specialize notinline" => Some(Tok::SpecInlinePrag(tok_text, false)),
+                    _ => None,
+                };
+                if let (Some(t), true) = (tok, next_ok) {
+                    return PragKind::Token(t, q);
+                }
+            }
+        }
+        let next_ok = match self.char_at(w1e) {
+            Some(c) => !(hs_is_alphanum(c) || c == '_'),
+            None => true,
+        };
+        if !next_ok {
+            return PragKind::Comment;
+        }
+        let text = Str::from(&self.src[sb..w1e]);
+        let tok = match word1.as_str() {
+            "line" => return PragKind::Line(w1e),
+            "column" => {
+                let mut r = w1e;
+                while let Some(c) = self.char_at(r) {
+                    if is_whitechar(c) {
+                        r += 1
+                    } else {
+                        break;
+                    }
+                }
+                let ds = r;
+                while self.byte_at(r).is_ascii_digit() {
+                    r += 1;
+                }
+                let n: u32 = self.src[ds..r].parse().unwrap_or(1);
+                while let Some(c) = self.char_at(r) {
+                    if is_whitechar(c) {
+                        r += 1
+                    } else {
+                        break;
+                    }
+                }
+                if self.src[r..].starts_with("#-}") {
+                    r += 3;
+                }
+                return PragKind::Column(r, n);
+            }
+            "rules" => Tok::RulesPrag(text),
+            "inline" => Tok::InlinePrag(text, InlineKind::Inline, false),
+            "inlinable" | "inlineable" => Tok::InlinePrag(text, InlineKind::Inlinable, false),
+            "notinline" => Tok::InlinePrag(text, InlineKind::NoInline, false),
+            "opaque" => Tok::OpaquePrag(text),
+            "specialize" => Tok::SpecPrag(text),
+            "source" => Tok::SourcePrag(text),
+            "warning" => Tok::WarningPrag(text),
+            "deprecated" => Tok::DeprecatedPrag(text),
+            "scc" => Tok::SccPrag(text),
+            "unpack" => Tok::UnpackPrag(text),
+            "nounpack" => Tok::NounpackPrag(text),
+            "ann" => Tok::AnnPrag(text),
+            "minimal" => Tok::MinimalPrag(text),
+            "overlaps" => Tok::OverlapsPrag(text),
+            "overlappable" => Tok::OverlappablePrag(text),
+            "overlapping" => Tok::OverlappingPrag(text),
+            "incoherent" => Tok::IncoherentPrag(text),
+            "ctype" => Tok::CtypePrag(text),
+            "complete" => Tok::CompletePrag(text),
+            _ => return PragKind::Comment,
+        };
+        PragKind::Token(tok, w1e)
+    }
+
+    fn lex_pragma(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        match self.classify_pragma() {
+            PragKind::Token(t, end) => {
+                if matches!(t, Tok::RulesPrag(_)) {
+                    self.in_rule_prag = true;
+                }
+                self.bump_n(end - self.pos);
+                Ok(self.make(t, start, sb))
+            }
+            // Comments, LINE and COLUMN pragmas are consumed by
+            // skip_white_and_comments in state 0.
+            _ => self.err(start, "unexpected pragma"),
+        }
+    }
+
+    /// Process a `{-# LINE n "file" #-}` pragma; `w1e` is the end of "LINE".
+    fn do_line_pragma(&mut self, w1e: usize) {
+        let mut r = w1e;
+        while let Some(c) = self.char_at(r) {
+            if is_whitechar(c) {
+                r += c.len_utf8()
+            } else {
+                break;
+            }
+        }
+        let ds = r;
+        while self.byte_at(r).is_ascii_digit() {
+            r += 1;
+        }
+        let n: u32 = self.src[ds..r].parse().unwrap_or(1);
+        while let Some(c) = self.char_at(r) {
+            if c == ' ' || c == '\t' {
+                r += 1
+            } else {
+                break;
+            }
+        }
+        let mut fname = String::new();
+        if self.byte_at(r) == b'"' {
+            r += 1;
+            let fs = r;
+            while r < self.bytes.len() && self.bytes[r] != b'"' && self.bytes[r] != b'\n' {
+                r += 1;
+            }
+            fname = self.src[fs..r].to_string();
+            if self.byte_at(r) == b'"' {
+                r += 1;
+            }
+        }
+        while let Some(c) = self.char_at(r) {
+            if is_whitechar(c) && c != '\n' {
+                r += c.len_utf8()
+            } else {
+                break;
+            }
+        }
+        if self.src[r..].starts_with("#-}") {
+            r += 3;
+        } else if self.src[r..].starts_with("-}") {
+            r += 2;
+        }
+        self.bump_n(r - self.pos);
+        let fname = if fname.is_empty() { self.files[self.file as usize].clone() } else { fname };
+        let idx = match self.files.iter().position(|f| *f == fname) {
+            Some(i) => i,
+            None => {
+                self.files.push(fname.clone());
+                self.files.len() - 1
+            }
+        };
+        self.file = idx as u32;
+        // the line number refers to the following line
+        self.line = n.wrapping_sub(1);
+    }
+
+    fn lex_ident(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        let exts = self.exts;
+        let magic = exts.has(Ext::MagicHash);
+        // Scan qualified segments: (@conid \.)+ followed by varid/conid/sym/do/mdo
+        let mut p = self.pos;
+        let mut last_con_end;
+        let mut qual_end: Option<usize> = None; // position of last dot
+        loop {
+            let c = self.char_at(p).unwrap();
+            if is_large(c) {
+                p += c.len_utf8();
+                while let Some(ch) = self.char_at(p) {
+                    if is_idchar(ch) {
+                        p += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                last_con_end = p;
+                // Try to continue a qualified name
+                if self.byte_at(p) == b'.' {
+                    match self.char_at(p + 1) {
+                        Some(n) if is_large(n) => {
+                            qual_end = Some(p);
+                            p += 1;
+                            continue;
+                        }
+                        Some(n) if is_small(n) => {
+                            // qualified varid (or do/mdo)
+                            let vs = p + 1;
+                            let mut q = vs + n.len_utf8();
+                            while let Some(ch) = self.char_at(q) {
+                                if is_idchar(ch) {
+                                    q += ch.len_utf8();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let name = &self.src[vs..q];
+                            let qual = &self.src[self.pos..p];
+                            if name == "do" {
+                                self.bump_n(q - self.pos);
+                                let t = Tok::Do(Some(Str::from(qual)));
+                                self.maybe_layout(&t);
+                                return Ok(self.make(t, start, sb));
+                            }
+                            if name == "mdo" && exts.has(Ext::RecursiveDo) {
+                                self.bump_n(q - self.pos);
+                                let t = Tok::Mdo(Some(Str::from(qual)));
+                                self.maybe_layout(&t);
+                                return Ok(self.make(t, start, sb));
+                            }
+                            // A qualified name cannot end in a keyword
+                            // (e.g. M.where); GHC's lexer still lexes
+                            // @qvarid greedily.
+                            if magic {
+                                while self.byte_at(q) == b'#' {
+                                    q += 1;
+                                }
+                            }
+                            let name = &self.src[vs..q];
+                            let t = Tok::QVarId(Str::from(qual), Str::from(name));
+                            self.bump_n(q - self.pos);
+                            return Ok(self.make(t, start, sb));
+                        }
+                        Some(n) if is_symbol_char(n) => {
+                            // qualified operator
+                            let os = p + 1;
+                            let mut q = os;
+                            while let Some(ch) = self.char_at(q) {
+                                if is_symbol_char(ch) {
+                                    q += ch.len_utf8();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let op = &self.src[os..q];
+                            let qual = &self.src[self.pos..p];
+                            // GHC's @qvarsym; but "M.." followed etc. If the
+                            // operator is a reserved symbol like `..`, GHC
+                            // still lexes qvarsym (e.g. `Foo..`)? Alex's
+                            // longest match would lex `M..` as qvarsym ".".
+                            let t = if op.starts_with(':') {
+                                Tok::QConSym(Str::from(qual), Str::from(op))
+                            } else {
+                                Tok::QVarSym(Str::from(qual), Str::from(op))
+                            };
+                            self.bump_n(q - self.pos);
+                            return Ok(self.make(t, start, sb));
+                        }
+                        _ => {}
+                    }
+                }
+                // conid or qconid ends here
+                let mut end = last_con_end;
+                if magic {
+                    while self.byte_at(end) == b'#' {
+                        end += 1;
+                    }
+                }
+                let t = match qual_end {
+                    None => Tok::ConId(Str::from(&self.src[self.pos..end])),
+                    Some(qe) => Tok::QConId(Str::from(&self.src[self.pos..qe]), Str::from(&self.src[qe + 1..end])),
+                };
+                self.bump_n(end - self.pos);
+                return Ok(self.make(t, start, sb));
+            } else {
+                // varid (unqualified, since qualified varids are handled above)
+                debug_assert!(qual_end.is_none());
+                let mut q = p + c.len_utf8();
+                while let Some(ch) = self.char_at(q) {
+                    if is_idchar(ch) {
+                        q += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let plain = &self.src[p..q];
+                let mut end = q;
+                if magic {
+                    while self.byte_at(end) == b'#' {
+                        end += 1;
+                    }
+                }
+                if end > q {
+                    // varid with hashes: never a keyword
+                    let t = Tok::VarId(Str::from(&self.src[p..end]));
+                    self.bump_n(end - self.pos);
+                    return Ok(self.make(t, start, sb));
+                }
+                self.bump_n(q - self.pos);
+                let t = match plain {
+                    "case" => {
+                        let t = if self.last_tok_lam { Tok::Lcase } else { Tok::Case };
+                        self.maybe_layout(&t);
+                        t
+                    }
+                    "cases" => {
+                        let t = if self.last_tok_lam && exts.has(Ext::LambdaCase) {
+                            Tok::Lcases
+                        } else {
+                            Tok::VarId(Str::from(plain))
+                        };
+                        self.maybe_layout(&t);
+                        t
+                    }
+                    _ => match reserved_word(plain, &exts) {
+                        Some(k) => {
+                            self.maybe_layout(&k);
+                            k
+                        }
+                        None => Tok::VarId(Str::from(plain)),
+                    },
+                };
+                return Ok(self.make(t, start, sb));
+            }
+        }
+    }
+
+    fn lex_symbol(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        let mut p = self.pos;
+        while let Some(ch) = self.char_at(p) {
+            if is_symbol_char(ch) {
+                p += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let s = &self.src[self.pos..p];
+        let exts = self.exts;
+        let ws = self.op_ws(self.pos, p);
+        let s_owned = s.to_string();
+        let tok = if let Some(t) = reserved_sym(s, &exts) {
+            t
+        } else if s.starts_with(':') {
+            Tok::ConSym(Str::from(s))
+        } else {
+            match ws {
+                OpWs::Prefix => match s {
+                    "@" => Tok::TypeApp,
+                    "%" if exts.has(Ext::LinearTypes) => Tok::Percent,
+                    "$" if exts.has(Ext::TemplateHaskellQuotes) => Tok::Dollar,
+                    "$$" if exts.has(Ext::TemplateHaskellQuotes) => Tok::DollarDollar,
+                    "-" => Tok::PrefixMinus,
+                    "." if exts.has(Ext::OverloadedRecordDot) => Tok::Proj(true),
+                    "." => Tok::Dot,
+                    "!" => Tok::Bang,
+                    "~" => Tok::Tilde,
+                    _ => Tok::VarSym(Str::from(s)),
+                },
+                OpWs::Suffix => match s {
+                    "@" => return self.err(start, "Suffix occurrence of @"),
+                    "." => Tok::Dot,
+                    _ => Tok::VarSym(Str::from(s)),
+                },
+                OpWs::TightInfix => match s {
+                    "@" => Tok::At,
+                    "." if exts.has(Ext::OverloadedRecordDot) => Tok::Proj(false),
+                    "." => Tok::Dot,
+                    _ => Tok::VarSym(Str::from(s)),
+                },
+                OpWs::LooseInfix => match s {
+                    "." => Tok::Dot,
+                    _ => Tok::VarSym(Str::from(s)),
+                },
+            }
+        };
+        let _ = s_owned;
+        self.bump_n(p - self.pos);
+        Ok(self.make(tok, start, sb))
+    }
+
+    fn scan_digits(&self, mut p: usize, radix: u32) -> usize {
+        // $digit (@numspc $digit)*
+        let isd = |c: u8| (c as char).is_digit(radix);
+        if !isd(self.byte_at(p)) {
+            return p;
+        }
+        p += 1;
+        loop {
+            let mut q = p;
+            while self.byte_at(q) == b'_' {
+                q += 1;
+            }
+            if isd(self.byte_at(q)) {
+                p = q + 1;
+            } else {
+                return p;
+            }
+        }
+    }
+
+    fn lex_number(&mut self, start: Loc, sb: usize, negative: bool) -> Result<Token, LexError> {
+        let exts = self.exts;
+        let p0 = if negative { self.pos + 1 } else { self.pos };
+        let numspc_after = |s: &Self, p: usize| -> usize {
+            let mut q = p;
+            while s.byte_at(q) == b'_' {
+                q += 1;
+            }
+            q
+        };
+        // Determine literal kind
+        let b0 = self.byte_at(p0);
+        let b1 = self.byte_at(p0 + 1).to_ascii_lowercase();
+        let mut radix = 10u32;
+        let mut digits_start = p0;
+        let mut end;
+        let mut is_frac = false;
+        if b0 == b'0' && (b1 == b'x' || b1 == b'o' || (b1 == b'b' && exts.has(Ext::BinaryLiterals))) {
+            let r = match b1 {
+                b'x' => 16,
+                b'o' => 8,
+                _ => 2,
+            };
+            let ds = numspc_after(self, p0 + 2);
+            let de = self.scan_digits(ds, r);
+            if de > ds {
+                radix = r;
+                digits_start = ds;
+                end = de;
+                // hex float
+                if r == 16 && exts.has(Ext::HexFloatLiterals) {
+                    // @hexadecimal \. @hexadecimal @bin_exponent? | @hexadecimal @bin_exponent
+                    let mut q = end;
+                    let mut frac = false;
+                    if self.byte_at(q) == b'.' {
+                        let fe = self.scan_digits(q + 1, 16);
+                        if fe > q + 1 {
+                            q = fe;
+                            frac = true;
+                        }
+                    }
+                    // exponent
+                    let es = numspc_after(self, q);
+                    let mut has_exp = false;
+                    if matches!(self.byte_at(es), b'p' | b'P') {
+                        let mut r2 = es + 1;
+                        if matches!(self.byte_at(r2), b'+' | b'-') {
+                            r2 += 1;
+                        }
+                        let ee = self.scan_digits(r2, 10);
+                        if ee > r2 {
+                            q = ee;
+                            has_exp = true;
+                        }
+                    }
+                    if frac || has_exp {
+                        end = q;
+                        is_frac = true;
+                    }
+                }
+            } else {
+                // just "0"
+                end = self.scan_digits(p0, 10);
+            }
+        } else {
+            end = self.scan_digits(p0, 10);
+            // floating point: @decimal \. @decimal @exponent? | @decimal @exponent
+            let mut q = end;
+            let mut frac = false;
+            if self.byte_at(q) == b'.' {
+                let fe = self.scan_digits(q + 1, 10);
+                if fe > q + 1 {
+                    q = fe;
+                    frac = true;
+                }
+            }
+            let es = numspc_after(self, q);
+            if matches!(self.byte_at(es), b'e' | b'E') {
+                let mut r2 = es + 1;
+                if matches!(self.byte_at(r2), b'+' | b'-') {
+                    r2 += 1;
+                }
+                let ee = self.scan_digits(r2, 10);
+                if ee > r2 {
+                    q = ee;
+                    frac = true;
+                }
+            }
+            if frac {
+                end = q;
+                is_frac = true;
+            }
+        }
+        // MagicHash suffixes
+        let magic = exts.has(Ext::MagicHash);
+        let mut hashes = 0;
+        if magic && self.byte_at(end) == b'#' {
+            hashes = 1;
+            if self.byte_at(end + 1) == b'#' {
+                hashes = 2;
+            }
+        }
+        // ExtendedLiterals: @decimal \# $idchar+
+        if !is_frac && exts.has(Ext::ExtendedLiterals) && self.byte_at(end) == b'#' {
+            let mut q = end + 1;
+            while let Some(ch) = self.char_at(q) {
+                if is_idchar(ch) {
+                    q += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if q > end + 1 && self.byte_at(end + 1) != b'#' {
+                let suffix = &self.src[end + 1..q];
+                let src = Str::from(&self.src[self.pos..q]);
+                let val = parse_int(&self.src[digits_start..end], radix, negative);
+                let tok = match suffix {
+                    "Word" => Some(Tok::PrimWord(src, val)),
+                    "Word8" => Some(Tok::PrimWordN(src, val, 8)),
+                    "Word16" => Some(Tok::PrimWordN(src, val, 16)),
+                    "Word32" => Some(Tok::PrimWordN(src, val, 32)),
+                    "Word64" => Some(Tok::PrimWordN(src, val, 64)),
+                    "Int" => Some(Tok::PrimInt(src, val)),
+                    "Int8" => Some(Tok::PrimIntN(src, val, 8)),
+                    "Int16" => Some(Tok::PrimIntN(src, val, 16)),
+                    "Int32" => Some(Tok::PrimIntN(src, val, 32)),
+                    "Int64" => Some(Tok::PrimIntN(src, val, 64)),
+                    _ => None,
+                };
+                if let Some(t) = tok {
+                    // Longest match: ExtendedLiterals rule is longer than #/##
+                    self.bump_n(q - self.pos);
+                    return Ok(self.make(t, start, sb));
+                }
+            }
+        }
+        if is_frac {
+            let src = Str::from(&self.src[self.pos..end]);
+            let tok = match hashes {
+                0 => Tok::Rational(src),
+                1 => Tok::PrimFloat(src),
+                _ => Tok::PrimDouble(src),
+            };
+            self.bump_n(end + hashes - self.pos);
+            return Ok(self.make(tok, start, sb));
+        }
+        let val = parse_int(&self.src[digits_start..end], radix, negative);
+        let tok = match hashes {
+            0 => Tok::Integer(Str::from(&self.src[self.pos..end]), val),
+            1 => Tok::PrimInt(Str::from(&self.src[self.pos..end + 1]), val),
+            _ => {
+                if negative {
+                    // negative primword is not a token: lex as primint '#'
+                    Tok::PrimInt(Str::from(&self.src[self.pos..end + 1]), val)
+                } else {
+                    Tok::PrimWord(Str::from(&self.src[self.pos..end + 2]), val)
+                }
+            }
+        };
+        let consumed = match &tok {
+            Tok::PrimWord(..) => end + 2,
+            Tok::PrimInt(..) => end + 1,
+            _ => end,
+        };
+        self.bump_n(consumed - self.pos);
+        Ok(self.make(tok, start, sb))
+    }
+
+    /// Lex the body of a string literal after the opening quote. Returns
+    /// the decoded string and whether it is followed by '#'.
+    fn lex_string_body(&mut self) -> Result<Option<(String, bool)>, LexError> {
+        let mut out = String::new();
+        loop {
+            match self.char_at(self.pos) {
+                None | Some('\n') => return Ok(None),
+                Some('"') => {
+                    self.bump();
+                    let hash = self.exts.has(Ext::MagicHash) && self.byte_at(self.pos) == b'#';
+                    return Ok(Some((out, hash)));
+                }
+                Some('\\') => {
+                    // gap or escape
+                    if let Some(n) = self.char_at(self.pos + 1) {
+                        if is_whitechar(n) {
+                            self.bump();
+                            while let Some(c) = self.char_at(self.pos) {
+                                if is_whitechar(c) {
+                                    self.bump();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if self.char_at(self.pos) == Some('\\') {
+                                self.bump();
+                                continue;
+                            }
+                            return Ok(None);
+                        }
+                        if n == '&' {
+                            self.bump();
+                            self.bump();
+                            continue;
+                        }
+                    }
+                    self.bump();
+                    match self.lex_escape()? {
+                        Some(c) => out.push(c),
+                        None => return Ok(None),
+                    }
+                }
+                Some(c) => {
+                    self.bump();
+                    out.push(c);
+                }
+            }
+        }
+    }
+
+    /// After a backslash: decode an escape.
+    fn lex_escape(&mut self) -> Result<Option<char>, LexError> {
+        let c = match self.char_at(self.pos) {
+            None => return Ok(None),
+            Some(c) => c,
+        };
+        let simple = match c {
+            'a' => Some('\x07'),
+            'b' => Some('\x08'),
+            'f' => Some('\x0c'),
+            'n' => Some('\n'),
+            'r' => Some('\r'),
+            't' => Some('\t'),
+            'v' => Some('\x0b'),
+            '\\' => Some('\\'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            _ => None,
+        };
+        if let Some(s) = simple {
+            self.bump();
+            return Ok(Some(s));
+        }
+        if c == '^' {
+            self.bump();
+            let d = match self.char_at(self.pos) {
+                Some(d) => d,
+                None => return Ok(None),
+            };
+            if d.is_ascii_uppercase() || "@[\\]^_".contains(d) {
+                self.bump();
+                return Ok(char::from_u32((d as u32) - 64));
+            }
+            return Ok(None);
+        }
+        if c.is_ascii_digit() {
+            let mut v: u32 = 0;
+            while let Some(d) = self.char_at(self.pos) {
+                if let Some(x) = d.to_digit(10) {
+                    v = v.saturating_mul(10).saturating_add(x);
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            return Ok(char::from_u32(v).or(Some('\u{FFFD}')));
+        }
+        if c == 'o' || c == 'x' {
+            let radix = if c == 'o' { 8 } else { 16 };
+            if self.char_at(self.pos + 1).map(|d| d.is_digit(radix)) != Some(true) {
+                return Ok(None);
+            }
+            self.bump();
+            let mut v: u32 = 0;
+            while let Some(d) = self.char_at(self.pos) {
+                if let Some(x) = d.to_digit(radix) {
+                    v = v.saturating_mul(radix).saturating_add(x);
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            return Ok(char::from_u32(v).or(Some('\u{FFFD}')));
+        }
+        // ASCII names, longest first
+        const NAMES: &[(&str, u32)] = &[
+            ("NUL", 0), ("SOH", 1), ("STX", 2), ("ETX", 3), ("EOT", 4), ("ENQ", 5), ("ACK", 6), ("BEL", 7),
+            ("BS", 8), ("HT", 9), ("LF", 10), ("VT", 11), ("FF", 12), ("CR", 13), ("SO", 14), ("SI", 15),
+            ("DLE", 16), ("DC1", 17), ("DC2", 18), ("DC3", 19), ("DC4", 20), ("NAK", 21), ("SYN", 22),
+            ("ETB", 23), ("CAN", 24), ("EM", 25), ("SUB", 26), ("ESC", 27), ("FS", 28), ("GS", 29), ("RS", 30),
+            ("US", 31), ("SP", 32), ("DEL", 127),
+        ];
+        let rest = &self.src[self.pos..];
+        let mut best: Option<(&str, u32)> = None;
+        for (n, v) in NAMES {
+            if rest.starts_with(n) && best.map(|b| b.0.len() < n.len()).unwrap_or(true) {
+                best = Some((n, *v));
+            }
+        }
+        if let Some((n, v)) = best {
+            self.bump_n(n.len());
+            return Ok(char::from_u32(v));
+        }
+        Ok(None)
+    }
+
+    fn lex_string(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        if self.exts.has(Ext::MultilineStrings) && self.src[self.pos..].starts_with("\"\"\"") {
+            return self.lex_multiline_string(start, sb);
+        }
+        self.bump(); // opening quote
+        match self.lex_string_body()? {
+            Some((s, hash)) => {
+                if hash {
+                    self.bump();
+                    let src = Str::from(&self.src[sb..self.pos]);
+                    return Ok(self.make(Tok::PrimString(src, s), start, sb));
+                }
+                let src = Str::from(&self.src[sb..self.pos]);
+                Ok(self.make(Tok::String(src, s), start, sb))
+            }
+            None => self.err(start, "lexical error in string/character literal"),
+        }
+    }
+
+    fn lex_multiline_string(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        self.bump_n(3);
+        loop {
+            match self.char_at(self.pos) {
+                None => return self.err(start, "unterminated multiline string"),
+                Some('"') if self.src[self.pos..].starts_with("\"\"\"") => {
+                    self.bump_n(3);
+                    break;
+                }
+                Some('\\') => {
+                    self.bump();
+                    self.bump();
+                }
+                Some(_) => {
+                    self.bump();
+                }
+            }
+        }
+        let src = &self.src[sb..self.pos];
+        let body = &src[3..src.len() - 3];
+        let decoded = process_multiline_string(body);
+        Ok(self.make(Tok::StringMulti(Str::from(src), decoded), start, sb))
+    }
+
+    fn lex_quote(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
+        // char literal: ' @char ' (#)?
+        let save = self.snapshot();
+        self.bump();
+        let ch = match self.char_at(self.pos) {
+            Some('\\') => {
+                self.bump();
+                if self.char_at(self.pos) == Some('&') {
+                    None
+                } else {
+                    self.lex_escape()?
+                }
+            }
+            Some('\'') | Some('\n') | None => None,
+            Some(c) if is_graphic(c) || c == ' ' => {
+                self.bump();
+                Some(c)
+            }
+            Some(_) => None,
+        };
+        if let Some(c) = ch {
+            if self.char_at(self.pos) == Some('\'') {
+                self.bump();
+                if self.exts.has(Ext::MagicHash) && self.byte_at(self.pos) == b'#' {
+                    self.bump();
+                    let src = Str::from(&self.src[sb..self.pos]);
+                    return Ok(self.make(Tok::PrimChar(src, c), start, sb));
+                }
+                let src = Str::from(&self.src[sb..self.pos]);
+                return Ok(self.make(Tok::Char(src, c), start, sb));
+            }
+        }
+        self.restore(save);
+        // '' type quote
+        if self.byte_at(self.pos + 1) == b'\'' {
+            self.bump_n(2);
+            return Ok(self.make(Tok::TyQuote, start, sb));
+        }
+        // simple quote: followed by graphic (not backslash) or space
+        match self.char_at(self.pos + 1) {
+            Some(c) if (is_graphic(c) && c != '\\') || c == ' ' => {
+                self.bump();
+                Ok(self.make(Tok::SimpleQuote, start, sb))
+            }
+            _ => self.err(start, "lexical error in string/character literal at character '\\''"),
+        }
+    }
+}
+
+fn is_pragmachar(c: char) -> bool {
+    if c.is_ascii() {
+        c.is_ascii_alphanumeric() || c == '_'
+    } else {
+        matches!(uni_class(c), UniClass::Upper | UniClass::Lower | UniClass::IdChar | UniClass::Digit)
+    }
+}
+
+fn canonical_prag(s: &str) -> String {
+    match s {
+        "noinline" => "notinline".to_string(),
+        "specialise" => "specialize".to_string(),
+        "constructorlike" => "conlike".to_string(),
+        _ => s.to_string(),
+    }
+}
+
+fn parse_int(digits: &str, radix: u32, negative: bool) -> Integer {
+    let mut v: i128 = 0;
+    for c in digits.chars() {
+        if c == '_' {
+            continue;
+        }
+        if let Some(d) = c.to_digit(radix) {
+            v = v.wrapping_mul(radix as i128).wrapping_add(d as i128);
+        }
+    }
+    if negative { -v } else { v }
+}
+
+/// Decode a multiline string body (GHC proposal 569), approximately:
+/// common indentation is removed and a leading/trailing newline dropped.
+fn process_multiline_string(body: &str) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let indent = lines
+        .iter()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start_matches([' ', '\t']).len())
+        .min()
+        .unwrap_or(0);
+    let mut out: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i == 0 {
+            out.push(l.to_string());
+        } else if l.len() >= indent {
+            out.push(l[indent..].to_string());
+        } else {
+            out.push(l.trim_start().to_string());
+        }
+    }
+    let mut s = out.join("\n");
+    if s.starts_with('\n') {
+        s.remove(0);
+    }
+    if s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}

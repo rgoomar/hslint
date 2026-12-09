@@ -1,0 +1,485 @@
+//! Running hints over a module: a port of HLint's `Apply` and `Hint.All`.
+
+pub mod matching;
+
+use crate::ast::*;
+use crate::config::{get_severity, word1, Classify, HintRule, Note, Setting, Severity};
+use crate::idea::{ISpan, Idea, RSpan, Refactoring};
+use crate::module::ModuleEx;
+use crate::scope::Scope;
+use crate::span::Span;
+use std::sync::Arc;
+
+/// Everything about a module that the hints use.
+pub struct Ctx<'a> {
+    pub settings: &'a [Setting],
+    pub scope: &'a Scope,
+    pub m: &'a ModuleEx,
+}
+
+impl<'a> Ctx<'a> {
+    pub fn ispan(&self, s: Span) -> ISpan {
+        self.m.ispan(s)
+    }
+
+    /// `rawIdea`
+    pub fn raw_idea(&self, sev: Severity, hint: &str, span: Span, from: String, to: Option<String>, notes: Vec<Note>, refact: Vec<Refactoring>) -> Idea {
+        Idea { module: vec![], decl: vec![], severity: sev, hint: hint.to_string(), span: self.ispan(span), from, to, notes, refactorings: refact }
+    }
+}
+
+pub fn rspan(s: Span) -> RSpan {
+    RSpan::of(s)
+}
+
+/// The compiled hints, shared by every module.
+pub struct Hints {
+    pub matcher: matching::Matcher,
+    pub rebindable_matcher: matching::Matcher,
+    pub classifiers: Vec<Classify>,
+    pub builtin: Vec<Builtin>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Builtin {
+    List,
+    ListRec,
+    Monad,
+    Lambda,
+    Fixities,
+    Negation,
+    Bracket,
+    Naming,
+    Pattern,
+    Import,
+    Export,
+    Pragma,
+    Extensions,
+    Unsafe,
+    Duplicate,
+    Restrict,
+    Comment,
+    NewType,
+    Smell,
+    NumLiteral,
+    Stutter,
+}
+
+pub const ALL_BUILTINS: [Builtin; 21] = [
+    Builtin::List,
+    Builtin::ListRec,
+    Builtin::Monad,
+    Builtin::Lambda,
+    Builtin::Fixities,
+    Builtin::Negation,
+    Builtin::Bracket,
+    Builtin::Naming,
+    Builtin::Pattern,
+    Builtin::Import,
+    Builtin::Export,
+    Builtin::Pragma,
+    Builtin::Extensions,
+    Builtin::Unsafe,
+    Builtin::Duplicate,
+    Builtin::Restrict,
+    Builtin::Comment,
+    Builtin::NewType,
+    Builtin::Smell,
+    Builtin::NumLiteral,
+    Builtin::Stutter,
+];
+
+impl Builtin {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Builtin::List => "List",
+            Builtin::ListRec => "ListRec",
+            Builtin::Monad => "Monad",
+            Builtin::Lambda => "Lambda",
+            Builtin::Fixities => "Fixities",
+            Builtin::Negation => "Negation",
+            Builtin::Bracket => "Bracket",
+            Builtin::Naming => "Naming",
+            Builtin::Pattern => "Pattern",
+            Builtin::Import => "Import",
+            Builtin::Export => "Export",
+            Builtin::Pragma => "Pragma",
+            Builtin::Extensions => "Extensions",
+            Builtin::Unsafe => "Unsafe",
+            Builtin::Duplicate => "Duplicate",
+            Builtin::Restrict => "Restrict",
+            Builtin::Comment => "Comment",
+            Builtin::NewType => "NewType",
+            Builtin::Smell => "Smell",
+            Builtin::NumLiteral => "NumLiteral",
+            Builtin::Stutter => "Stutter",
+        }
+    }
+}
+
+impl Hints {
+    /// `allHints`, plus the classifiers from the settings.
+    pub fn new(settings: &[Setting]) -> Hints {
+        let rules: Vec<HintRule> = settings
+            .iter()
+            .filter_map(|s| match s {
+                Setting::MatchExp(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        let rebindable: Vec<HintRule> = rules.iter().filter(|r| !matching::uses_rebindable_syntax(r)).cloned().collect();
+        let mut builtin = Vec::new();
+        for s in settings {
+            if let Setting::Builtin(x) = s {
+                let names: Vec<Builtin> =
+                    if x == "All" { ALL_BUILTINS.to_vec() } else { ALL_BUILTINS.iter().copied().filter(|b| b.name() == x).collect() };
+                for b in names {
+                    if !builtin.contains(&b) {
+                        builtin.push(b);
+                    }
+                }
+            }
+        }
+        for b in ALL_BUILTINS {
+            if !builtin.contains(&b) {
+                builtin.push(b);
+            }
+        }
+        let classifiers = settings
+            .iter()
+            .filter_map(|s| match s {
+                Setting::Classify(c) => Some(c.clone()),
+                _ => None,
+            })
+            .collect();
+        Hints { matcher: matching::Matcher::new(&rules), rebindable_matcher: matching::Matcher::new(&rebindable), classifiers, builtin }
+    }
+}
+
+/// `modName`
+pub fn mod_name(m: &Module) -> String {
+    match &m.name {
+        Some(n) => n.node.to_string(),
+        None => "Main".to_string(),
+    }
+}
+
+/// Apply all hints to one module: `applyHintsReal` for a single module.
+pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Idea> {
+    let scope = Scope::create(&m.module.imports);
+    let ctx = Ctx { settings, scope: &scope, m };
+    let mut classifiers = hints.classifiers.clone();
+    for d in &m.module.decls {
+        if let Decl::Ann(a) = &d.node {
+            if let Some(c) = read_pragma(a) {
+                classifiers.push(c);
+            }
+        }
+    }
+    for c in &m.comments {
+        classifiers.extend(read_comment(m, c));
+    }
+    let name = mod_name(&m.module);
+    let modu_ideas = module_hints(hints, &ctx);
+    let mut module_ideas = order(&name, &[], modu_ideas);
+    let mut decl_ideas: Vec<Idea> = Vec::new();
+    for d in &m.module.decls {
+        let ideas = decl_hints(hints, &ctx, d);
+        let dn: Vec<String> = crate::hs::decl_name(d).into_iter().collect();
+        decl_ideas.extend(order(&name, &dn, ideas));
+    }
+    module_ideas = merge_ideas(module_ideas, decl_ideas);
+    let unsound = unsound_hints(m);
+    let exts: Vec<String> = crate::pragmas::language_pragma_names(m);
+    module_ideas
+        .into_iter()
+        .filter(|i| !unsound.contains(&i.hint.as_str()))
+        .map(|mut i| {
+            i.notes.retain(|n| match n {
+                Note::RequiresExtension(x) => !exts.contains(x),
+                _ => true,
+            });
+            classify(&classifiers, &mut i);
+            i
+        })
+        .collect()
+}
+
+fn unsound_hints(m: &ModuleEx) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if crate::pragmas::pragma_on("Strict", m) {
+        v.extend(["Eta reduce", "Avoid lambda", "Avoid lambda using `infix`"]);
+    }
+    if crate::pragmas::pragma_on("RebindableSyntax", m) {
+        v.push("Use guards");
+    }
+    v
+}
+
+fn nub_nonempty(xs: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in xs {
+        if !x.is_empty() && !out.contains(&x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// `order`: set the module and declaration, and sort by span (stably).
+fn order(module: &str, decl: &[String], mut ideas: Vec<Idea>) -> Vec<Idea> {
+    for i in ideas.iter_mut() {
+        let mut ms = vec![module.to_string()];
+        ms.extend(std::mem::take(&mut i.module));
+        i.module = nub_nonempty(ms);
+        let mut ds = decl.to_vec();
+        ds.extend(std::mem::take(&mut i.decl));
+        i.decl = nub_nonempty(ds);
+    }
+    ideas.sort_by(|a, b| compare_ispan(&a.span, &b.span));
+    ideas
+}
+
+pub fn compare_ispan(a: &ISpan, b: &ISpan) -> std::cmp::Ordering {
+    if !a.is_real() || !b.is_real() {
+        return std::cmp::Ordering::Equal;
+    }
+    (&*a.file, a.sl, a.sc, a.el, a.ec).cmp(&(&*b.file, b.sl, b.sc, b.el, b.ec))
+}
+
+/// `mergeBy`: merge two lists, taking from the left on ties.
+fn merge_ideas(a: Vec<Idea>, b: Vec<Idea>) -> Vec<Idea> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ai = a.into_iter().peekable();
+    let mut bi = b.into_iter().peekable();
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (Some(x), Some(y)) => {
+                if compare_ispan(&x.span, &y.span) != std::cmp::Ordering::Greater {
+                    out.push(ai.next().unwrap());
+                } else {
+                    out.push(bi.next().unwrap());
+                }
+            }
+            (Some(_), None) => out.push(ai.next().unwrap()),
+            (None, Some(_)) => out.push(bi.next().unwrap()),
+            (None, None) => break,
+        }
+    }
+    out
+}
+
+/// `classify`
+pub fn classify(cls: &[Classify], i: &mut Idea) {
+    let mut sev = i.severity;
+    for c in cls {
+        let hint_ok = c.hint.is_empty() || c.hint == i.hint || i.hint.starts_with(&format!("{}:", c.hint));
+        let module_ok = c.module.is_empty() || i.module.iter().any(|m| wildcard_match(&c.module, m));
+        let decl_ok = c.decl.is_empty() || i.decl.iter().any(|d| wildcard_match(&c.decl, d));
+        if hint_ok && module_ok && decl_ok {
+            sev = c.severity;
+        }
+    }
+    i.severity = sev;
+}
+
+/// `wildcardMatch`: a file pattern match with `.` as the separator.
+pub fn wildcard_match(p: &str, m: &str) -> bool {
+    let p = p.replace('.', "/");
+    let m = m.replace('.', "/");
+    let ps: Vec<&str> = p.split('/').collect();
+    let ms: Vec<&str> = m.split('/').collect();
+    fn go(ps: &[&str], ms: &[&str]) -> bool {
+        match ps.first() {
+            None => ms.is_empty(),
+            Some(&"**") => (0..=ms.len()).any(|k| go(&ps[1..], &ms[k..])),
+            Some(p) => !ms.is_empty() && star_match(p.as_bytes(), ms[0].as_bytes()) && go(&ps[1..], &ms[1..]),
+        }
+    }
+    go(&ps, &ms)
+}
+
+fn star_match(p: &[u8], s: &[u8]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some(b'*') => (0..=s.len()).any(|k| star_match(&p[1..], &s[k..])),
+        Some(c) => !s.is_empty() && s[0] == *c && star_match(&p[1..], &s[1..]),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Classification from the source (Config.Haskell)
+
+fn read_pragma(a: &AnnDecl) -> Option<Classify> {
+    let name = match &a.provenance {
+        AnnProvenance::Value(n) | AnnProvenance::Type(n) => n.node.occ.to_string(),
+        AnnProvenance::Module => String::new(),
+    };
+    fn f(e: &LExpr, name: &str) -> Option<Classify> {
+        match &e.node {
+            Expr::Lit(Lit::String(_, s)) | Expr::OverLit(OverLit { val: OverLitVal::IsString(_, s) }) => {
+                if s.to_lowercase().starts_with("hlint:") {
+                    let rest = s.chars().skip(6).collect::<String>();
+                    let rest = rest.trim_start();
+                    let (a, b) = match rest.find(char::is_whitespace) {
+                        Some(i) => (&rest[..i], &rest[i..]),
+                        None => (rest, ""),
+                    };
+                    match get_severity(a) {
+                        None => {
+                            eprintln!("Error while reading hint file, bad classify pragma");
+                            std::process::exit(1)
+                        }
+                        Some(sev) => Some(Classify { severity: sev, hint: b.trim_start().to_string(), module: String::new(), decl: name.to_string() }),
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Par(x) => f(x, name),
+            Expr::ExprWithTySig(x, _) => f(x, name),
+            _ => None,
+        }
+    }
+    f(&a.expr, &name)
+}
+
+/// `commentText`
+pub fn comment_text(c: &crate::lexer::Comment) -> &str {
+    let s = c.text.as_str();
+    let s = s.strip_prefix("{-").or_else(|| s.strip_prefix("--")).unwrap_or(s);
+    s.strip_suffix("-}").unwrap_or(s)
+}
+
+fn read_comment(m: &ModuleEx, c: &crate::lexer::Comment) -> Vec<Classify> {
+    if c.kind != crate::lexer::CommentKind::Block {
+        return vec![];
+    }
+    let x = comment_text(c);
+    let (hash, x) = match x.strip_prefix('#') {
+        Some(r) => (true, r),
+        None => (false, x),
+    };
+    let x = x.trim();
+    let (hlint, x) = word1(x);
+    if hlint.to_lowercase() != "hlint" {
+        return vec![];
+    }
+    let bad = || -> ! {
+        let h = if hash { "#" } else { "" };
+        eprintln!(
+            "{}: Error while reading hint file, bad HLINT pragma, expected:\n    {{-{} HLINT <severity> <identifier> \"Hint name\" {}-}}\n{}",
+            crate::idea::show_src_span(&m.ispan(c.span)),
+            h,
+            h,
+            c.text
+        );
+        std::process::exit(1)
+    };
+    let x = if hash {
+        match x.strip_suffix('#') {
+            Some(r) => r,
+            None => bad(),
+        }
+    } else {
+        x
+    };
+    let (sev, mut x) = word1(x);
+    let sev = match get_severity(sev) {
+        Some(s) => s,
+        None => bad(),
+    };
+    let mut things = Vec::new();
+    loop {
+        let (s, rest) = word1(x);
+        if !s.is_empty() && !s.starts_with('"') {
+            things.push(if s == "module" { String::new() } else { s.to_string() });
+            x = rest;
+        } else {
+            break;
+        }
+    }
+    let hint = if x.is_empty() {
+        String::new()
+    } else {
+        match read_haskell_string(x) {
+            Some(h) => h,
+            None => bad(),
+        }
+    };
+    if things.is_empty() {
+        things.push(String::new());
+    }
+    things.into_iter().map(|t| Classify { severity: sev, hint: hint.clone(), module: String::new(), decl: t }).collect()
+}
+
+/// `readMaybe :: String -> Maybe String` for a Haskell string literal
+/// surrounded by optional whitespace.
+pub fn read_haskell_string(s: &str) -> Option<String> {
+    let s = s.trim();
+    let inner = s.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars().peekable();
+    loop {
+        let c = chars.next()?;
+        match c {
+            '"' => break,
+            '\\' => {
+                let e = chars.next()?;
+                match e {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'r' => out.push('\r'),
+                    '&' => {}
+                    c if c.is_ascii_digit() => {
+                        let mut n = c.to_digit(10)?;
+                        while let Some(d) = chars.peek().and_then(|c| c.to_digit(10)) {
+                            n = n * 10 + d;
+                            chars.next();
+                        }
+                        out.push(char::from_u32(n)?);
+                    }
+                    _ => return None,
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------
+// Dispatch
+
+fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
+    let mut out = Vec::new();
+    for b in &hints.builtin {
+        match b {
+            _ => {}
+        }
+    }
+    out.extend(Vec::<Idea>::new());
+    out
+}
+
+fn decl_hints(hints: &Hints, ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
+    let mut out = Vec::new();
+    let matcher = if crate::pragmas::pragma_on("RebindableSyntax", ctx.m) { &hints.rebindable_matcher } else { &hints.matcher };
+    out.extend(matcher.find_ideas(ctx, d));
+    for b in &hints.builtin {
+        match b {
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn file_arc(s: &str) -> Arc<str> {
+    Arc::from(s)
+}
