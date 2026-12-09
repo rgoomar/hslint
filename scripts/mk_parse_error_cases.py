@@ -75,6 +75,8 @@ add("{-# OPTIONS_GHC -XTypeFamilies #-}\n", [' %1 f :: Int\nf = 1', ' %1 f\nf = 
   'yyy = (Tfo (-0.0018#)  (-0.8207#)\n  (-0.7904      (0.9634#)   (0.1517#)   (0.2209#)   (0.0073#)   (8.4030#)   (0.6232#)   (0.6232#)   (0.6232#)   (0.6232#)) = 1'])
 for h in ['{-# OPTIONS_GHC -fforce-recomp -O2\u2200 -fmax-worker-args=1 #-}', '{-# OPTIONS_GHC -DX="\u00e9" -Wno- #-}']:
     cases.append(h + "\nmodule M where\nx = 1\n")
+add("{-# LANGUAGE LambdaCase, ExplicitNamespaces, TemplateHaskell #-}\n", ['f = \\cases -\nx = 1', 'f = \\cases - 1 -> 2', 'f = \\cases\n  -\nx = 1', "x = ''(*)", 'type (*) :: Type'])
+cases.append('{-# LANGUAGE ExplicitNamespaces #-}\nmodule M (type (*)) where\n')
 d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):

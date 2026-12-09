@@ -582,8 +582,13 @@ impl<'a> Parser<'a> {
         Ok(Located::new(span, alts))
     }
 
+    /// Whether an alternative can start here: `pats1` is an expression,
+    /// `argpats` a sequence of `aexp`s (so not `-`).
     fn starts_alt(&self, multi: bool) -> bool {
-        self.starts_exp10() || (multi && matches!(self.t(), Tok::TypeApp | Tok::RArrow | Tok::Vbar)) || *self.t() == Tok::Type
+        if multi {
+            return self.starts_aexp() || matches!(self.t(), Tok::TypeApp | Tok::RArrow | Tok::Vbar | Tok::Type);
+        }
+        self.starts_exp10() || *self.t() == Tok::Type
     }
 
     fn alt(&mut self, ctxt: MatchContext, multi: bool) -> PResult<LMatch> {

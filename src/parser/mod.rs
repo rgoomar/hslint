@@ -822,6 +822,10 @@ impl<'a> Parser<'a> {
         let start = self.start();
         if *self.t() == Tok::OParen {
             self.advance()?;
+            // with StarIsType `*` is not an operator
+            if let Tok::Star(_) = self.t() {
+                return self.parse_error_here();
+            }
             let n = self.qtyconsym()?;
             self.expect(Tok::CParen)?;
             return Ok(Located::new(self.span_from(start), n.node));
