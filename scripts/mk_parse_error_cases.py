@@ -1,0 +1,52 @@
+# Writes the inputs of tests/parse_errors. Regenerate the expected output
+# with the reference HLint: cd tests/parse_errors && hlint inputs --json -j1 > expected.json
+import os
+cases = []
+def add(pre, srcs):
+    for s in srcs:
+        cases.append(pre + "module M where\n" + s + "\n")
+ORD = "{-# LANGUAGE OverloadedRecordDot, LambdaCase, RecursiveDo #-}\n"
+add(ORD, ['f [x | x <- y] = 1', 'f (mdo { x }) = 1', 'f (do { x }) = 1', 'f (do { x; y.z }) = 1', 'f (\\x -> y.z) = 1',
+  'f (case x of { _ -> y.z }) = 1', 'f (if a.b then c else d.e) = 1', 'f (let x = a.b in y) = 1', 'f [a.b ..] = 1',
+  'f (\\case { _ | a.b -> c }) = 1', 'f (R { a = b.c, d = (\\x -> x) }) = 1', 'f (x { a = b.c }) = 1', 'f (do { rec { a.b } }) = 1',
+  'f = )', 'f = "abc', 'f x = x +', 'fooooooooooooooooooooo = )', 'foooooooooooooooooooooooooo = )'])
+PAT = "{-# LANGUAGE OverloadedRecordDot, LambdaCase, RecursiveDo, ViewPatterns, BangPatterns, TupleSections #-}\n"
+add(PAT, ['f (x { a = 1, .. }) = 1', 'f (R { a.b = 1 }) = 1', 'f (x { a.b = 1 }) = 1', 'f (R { M.a = 1 }) = 1', 'g = x { a = 1, .. }',
+  'g = R { a.b = 1 }', 'f [g x, h y] = 1', 'f (a, g x) = 1', 'f (a, , g x) = 1', 'f (g x, ) = 1', 'f x@(g y) = 1', 'f ~(g y) = 1',
+  'f !(g y) = 1', 'f (v -> g y) = 1', 'f (g y :: Int) = 1', 'f (R { a = g y }) = 1', 'f (x : g y) = 1', 'f [x + 1] = 1',
+  'f (Just (-x)) = 1', 'f [a] [g x] = 1', 'f (g x) [g y] = 1', 'x `op` [g y] = 1', 'f [(g x)] = 1',
+  'main = do { [g x] <- y; return () }', 'main = case x of { [g y] -> 1 }', 'main = \\[g x] -> 1',
+  'main = do { x { a = 1, .. } <- y; z }', 'main = do { x { a.b = 1 } <- y; z }', 'g = x { a = 1, .. } where h = )',
+  'g = case x { a = 1, .. } of { _ -> 1 }', 'g = [x | x { a = 1, .. } <- y]', 'g = \\(x { a.b = 1 }) -> 1',
+  'g = do { x { a = 1, .. }; y }', 'g = f (x { a = 1, ..}) (y { a.b = 2 })'])
+ORU = "{-# LANGUAGE OverloadedRecordUpdate, RebindableSyntax, OverloadedRecordDot #-}\n"
+add(ORU, ['f (x { a = 1, .. }) = 1', 'f (x { a.b = 1 }) = 1', 'f (x { M.a = 1 }) = 1', 'g = x { M.a = 1 }', 'g = x { a.b = 1 }'])
+add("", ['too_much :: [`Int] -> Bool', 'type CInt = #{C Int', 'type CInt = +{C Int', 'type T = + Int', 'type T = `Foo` Int',
+  'type T = A.+ Int', 'type T = (+)', 'type T = a + (+ b)', 'f :: + -> Int', 'data T = + Int', 'data T = Int + ', 'type T = M.`Foo`',
+  "type T = ': Int", "type T = ':+ Int", 'bar = (+ 1, +)', 'bar = (1, +)', 'bar = (1, + 2)', 'bar = (# 1, #)', 'bar = [1, +]',
+  'bar = [+]', 'bar = (1, +, 2)', 'bar = (- 1, -)', 'insertAfter cur@(N (v, prev,#{ val, next)) i = 1', 'bar = (1, `f`)',
+  'bar = [x | x <- +]', 'bar = (+ +)', 'f :: Extens family ion -> String', 'f :: role -> Int', 'f family = family',
+  'data T family = T', 'class C a | a -> family', 'f :: forall k1 k2 (a.. :: k1 -> k2) (b :: k1) . a', 'f :: forall (A :: k) . a',
+  'f x = ( -> error)', 'f x = (->)', 'f ( -> a) = 1', 'x = "ab\\on"', 'x = "ab\\o"', 'x = "ab\\xg"', 'x = "ab\\SX"', 'x = "ab\\^1"',
+  'x = case x of { return x; }', 'f x = case x of { A; f y; B -> 1 }', 'f (A; B) = 1'])
+add("{-# LANGUAGE DataKinds #-}\n", ["f = g :: ' (MkAge i)", "type T = '(Int)", "type T = '(Int,)"])
+add("{-# LANGUAGE Haskell2010 #-}\n", ['f x = case x of { A; B -> 1 }', 'f (A; B) = 1'])
+add("{-# LANGUAGE RecordWildCards, TransformListComp #-}\n", ['recs3 = [a | Rec {..} <- [Rec 1], then group b \\cases y a using groupWith]',
+  'x = [a | a <- b, then group by a using groupWith]', 'x = [a | a <- b, then group x]'])
+add("{-# LANGUAGE TypeFamilies #-}\n", ['instance Foo X where\n  data Bar X : a }', 'data T : a = T', 'class a : b', 'type family a : b',
+  'data instance a : b = X', 'type instance a : b = X', 'type instance (a, b) = X', 'data LlvmStatement * ordering : Ordering requirement'])
+add("{-# LANGUAGE MultilineStrings #-}\n", ['x = """-- asdf"""\ny = 1', 'x = """   """', 'x = """a" """', 'x = """ \tfoo"""',
+  'x = """a\tb"""', 'x = """a "b"-- c"""\ny = "d"', 'x = """--- x"""\ny = 2', 'x = """a\\qb"""', 'x = """\\1234567"""',
+  'x = """a""""', 'x = """\n   SELECT 1 -- c\n   FROM t\n   """'])
+add("{-# LANGUAGE Arrows, QualifiedDo #-}\n", ['ifA c t e = proc i -> do x <- empty c -< i; if x then e -< i else t -< i\n  mapL :: ([b] -> [c]) -> (a `arr` b) -> (a `arr` c)',
+  'f = proc x -> (g -< x) :: Int', 'f = proc x -> -(g -< x)', 'f = proc x -> mdo { g -< x }', 'f = proc x -> [y | y <- x]', 'f = proc x -> y@(g -< x)'])
+for h in ['{-# LANGUAGE ExplicitLevelImports #-}\n{-# LANGUAGE Te module #-}\n', '{-# LANGUAGE Safe, Unsafe #-}\n{-# LANGUAGE Te module #-}\n',
+          '{-# LANGUAGE Impr-- edicativeTypes #-}\n{-# OPTIONS_GHC -Wno-x-partial #-}\n', '{-# LANGUAGE QuantifiedConstrai}nts #-}\n',
+          '{-# LANGUAGE ExplicitLevelImports #-}\n{-# OPTIONS_GHC "a #-}\n', '{-# LANGUAGE CPP #-}\n#if ;__GLASGOW_HASKELL__ >= 1001\n#endif\n']:
+    cases.append(h + "module M where\nx = 1\n")
+cases.append('{-# LANGUAGE TemplateHaskell #-}\nmodule M where\n$([d| f = 1\n       where\n       g :: Int\n    |])\n')
+d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
+for f in os.listdir(d): os.remove(os.path.join(d, f))
+for i, c in enumerate(cases):
+    open(os.path.join(d, f'E{i:03d}.hs'), 'w').write(c)
+print(len(cases))

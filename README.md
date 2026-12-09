@@ -128,12 +128,17 @@ linting files in parallel.
 mise exec -- cargo test --release
 ```
 
-runs two test suites that need nothing but this repository:
+runs three test suites that need nothing but this repository:
 
 - `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
   copied from HLint) and checks the output against HLint's expectations.
 - `tests/hints.rs` lints the test cases from HLint's hint sources
   (`tests/hints/inputs/`) and compares the JSON output with HLint's.
+- `tests/parse_errors.rs` lints small files that GHC's parser rejects
+  (`tests/parse_errors/inputs/`, written by
+  `scripts/mk_parse_error_cases.py`) and compares the JSON output with
+  HLint's. It covers which error GHC reports first, the error positions
+  and the message layout.
 
 The `scripts/` directory has the comparison tools used during
 development. They expect a reference HLint 3.10 binary (the path is set
