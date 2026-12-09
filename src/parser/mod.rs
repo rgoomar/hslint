@@ -599,22 +599,27 @@ impl<'a> Parser<'a> {
     fn export_list(&mut self) -> PResult<Located<Vec<LIE>>> {
         let start = self.start();
         self.expect(Tok::OParen)?;
-        let mut items = Vec::new();
-        loop {
-            while *self.t() == Tok::Comma {
-                self.advance()?;
-            }
-            if *self.t() == Tok::CParen {
-                break;
-            }
-            items.push(self.export_item(true)?);
-            if *self.t() == Tok::Comma {
-                continue;
-            }
-            break;
-        }
+        let items = self.ie_list(true)?;
         self.expect(Tok::CParen)?;
         Ok(Located::new(self.span_from(start), items))
+    }
+
+    /// `exportlist`/`importlist`: items separated by single commas, with an
+    /// optional trailing comma, or a lone comma.
+    fn ie_list(&mut self, is_export: bool) -> PResult<Vec<LIE>> {
+        let mut items = Vec::new();
+        if *self.t() == Tok::Comma {
+            self.advance()?;
+            return Ok(items);
+        }
+        while *self.t() != Tok::CParen {
+            items.push(self.export_item(is_export)?);
+            if *self.t() != Tok::Comma {
+                break;
+            }
+            self.advance()?;
+        }
+        Ok(items)
     }
 
     /// An export or import item.
@@ -670,6 +675,20 @@ impl<'a> Parser<'a> {
             }
             self.expect(Tok::CParen)?;
             let span = self.span_from(start);
+            // `mkModuleImpExp`
+            if matches!(wildcard, IEWildcard::Wildcard(_)) && !subs.is_empty() && !self.lex.exts.has(crate::exts::Ext::PatternSynonyms) {
+                return Err(ParseError::new(w.span, 89515, "Illegal export form"));
+            }
+            if let IEWrappedName::Name(n) = &w.node {
+                if matches!(n.node.ns, NameSpace::Var) && !n.node.exact {
+                    let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
+                    let mut msg = format!("Expecting a type constructor but found a variable, `{}'.", shown);
+                    if n.node.is_sym() {
+                        msg.push_str(&format!("\nIf `{}' is a type constructor then enable ExplicitNamespaces and use the 'type' keyword.", shown));
+                    }
+                    return Err(ParseError::new(w.span, 18208, msg));
+                }
+            }
             if matches!(wildcard, IEWildcard::Wildcard(_)) && subs.is_empty() {
                 return Ok(Located::new(span, IE::ThingAll(w)));
             }
@@ -874,12 +893,36 @@ impl<'a> Parser<'a> {
         }
         let mut pkg_qual = None;
         if let Tok::String(src, s) = self.t().clone() {
-            self.advance()?;
+            let t = self.advance()?;
+            // `looksLikePackageName`
+            if !s.split('-').all(|c| c.chars().all(|x| x.is_alphanumeric()) && !c.chars().all(|x| x.is_ascii_digit())) {
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: t.span.start(),
+                    end: t.span.end(),
+                    file: t.span.file,
+                    msg: format!("Parse error: `{}'\nVersion number or non-alphanumeric character in package name", s),
+                    code: 21926,
+                });
+            }
             pkg_qual = Some((src, s));
         }
         let module = self.modid()?;
         if *self.t() == Tok::Qualified {
-            self.advance()?;
+            let t = self.advance()?;
+            // `checkImportDecl`
+            let err = |msg: &str, code: u32| crate::lexer::LexError {
+                loc: t.span.start(),
+                end: t.span.end(),
+                file: t.span.file,
+                msg: msg.to_string(),
+                code,
+            };
+            if !self.lex.exts.has(crate::exts::Ext::ImportQualifiedPost) {
+                self.lex.nonfatal.push(err("Found `qualified' in postpositive position. ", 87491));
+            }
+            if qualified == ImportQualified::Pre {
+                self.lex.nonfatal.push(err("Multiple occurrences of 'qualified'", 5661));
+            }
             qualified = ImportQualified::Post;
         }
         let mut as_ = None;
@@ -897,21 +940,16 @@ impl<'a> Parser<'a> {
                 ImportListKind::Exactly
             };
             self.expect(Tok::OParen)?;
-            let mut items = Vec::new();
-            loop {
-                while *self.t() == Tok::Comma {
-                    self.advance()?;
-                }
-                if *self.t() == Tok::CParen {
-                    break;
-                }
-                items.push(self.export_item(false)?);
-                if *self.t() == Tok::Comma {
-                    continue;
-                }
-                break;
-            }
+            let items = self.ie_list(false)?;
             self.expect(Tok::CParen)?;
+            // `checkImportSpec`: no wildcard with other names
+            if let Some(it) = items.iter().find(|i| matches!(i.node, IE::ThingWith(_, IEWildcard::Wildcard(_), _))) {
+                return Err(ParseError::new(
+                    it.span,
+                    81284,
+                    "Illegal import form, this syntax can only be used to bundle\npattern synonyms with types in module exports.",
+                ));
+            }
             list = Some((kind, Located::new(self.span_from(ls), items)));
         }
         let span = self.span_from(start);

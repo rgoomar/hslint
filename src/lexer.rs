@@ -423,6 +423,12 @@ fn is_smart_quote(c: char) -> bool {
     is_double_smart_quote(c) || is_single_smart_quote(c)
 }
 
+/// GHC's `$whitechar`, which does not include tabs (they are lexed by a
+/// separate rule).
+fn is_gap_white(c: char) -> bool {
+    c != '\t' && is_whitechar(c)
+}
+
 fn is_whitechar(c: char) -> bool {
     matches!(c, ' ' | '\n' | '\r' | '\x0c' | '\x0b' | '\t') || (!c.is_ascii() && uni_class(c) == UniClass::Space)
 }
@@ -2321,6 +2327,10 @@ impl<'a> Lexer<'a> {
                     self.bump_n(q - self.pos);
                     return Ok(self.make(t, start, sb));
                 }
+                // `tok_prim_num_ext` with an unknown suffix: `srcParseFail`
+                let text = self.src[self.pos..q].to_string();
+                self.bump_n(q - self.pos);
+                return self.err_code(start, self.loc(), 58481, format!("parse error on input `{}'", text));
             }
         }
         let underscores = !exts.has(Ext::NumericUnderscores) && self.src[self.pos..end].contains('_');
@@ -2377,10 +2387,10 @@ impl<'a> Lexer<'a> {
                 Some('\\') => {
                     // gap or escape
                     if let Some(n) = self.char_at(self.pos + 1) {
-                        if is_whitechar(n) {
+                        if is_gap_white(n) {
                             self.bump();
                             while let Some(c) = self.char_at(self.pos) {
-                                if is_whitechar(c) {
+                                if is_gap_white(c) {
                                     self.bump();
                                 } else {
                                     break;
@@ -2404,12 +2414,20 @@ impl<'a> Lexer<'a> {
                         None => return Ok(None),
                     }
                 }
+                // not a `@stringchar`: the lexer is stuck here
+                Some(c) if !(is_graphic(c) || c == ' ' || (!c.is_ascii() && uni_class(c) == UniClass::Space)) => return Ok(None),
                 Some(c) => {
                     self.bump();
                     out.push(c);
                 }
             }
         }
+    }
+
+    /// GHC's `LexNumEscapeRange`, at the digit that is out of range.
+    fn escape_range_error<T>(&self, d: char) -> Result<T, LexError> {
+        let l = self.loc();
+        self.err_code(l, l, 21231, format!("numeric escape sequence out of range at character {}", hs_show_char(d)))
     }
 
     /// After a backslash: decode an escape.
@@ -2452,6 +2470,9 @@ impl<'a> Lexer<'a> {
             while let Some(d) = self.char_at(self.pos) {
                 if let Some(x) = d.to_digit(10) {
                     v = v.saturating_mul(10).saturating_add(x);
+                    if v > 0x10FFFF {
+                        return self.escape_range_error(d);
+                    }
                     self.bump();
                 } else {
                     break;
@@ -2469,6 +2490,9 @@ impl<'a> Lexer<'a> {
             while let Some(d) = self.char_at(self.pos) {
                 if let Some(x) = d.to_digit(radix) {
                     v = v.saturating_mul(radix).saturating_add(x);
+                    if v > 0x10FFFF {
+                        return self.escape_range_error(d);
+                    }
                     self.bump();
                 } else {
                     break;
@@ -2525,6 +2549,8 @@ impl<'a> Lexer<'a> {
 
     fn lex_multiline_string(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
         self.bump_n(3);
+        // in the leading whitespace of a line, where tabs are allowed
+        let mut line_start = false;
         loop {
             match self.char_at(self.pos) {
                 None => {
@@ -2553,21 +2579,47 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 Some('\\') => {
+                    let here = self.loc();
+                    let save = self.snapshot();
                     self.bump();
-                    if self.char_at(self.pos).is_some_and(is_whitechar) {
+                    if self.char_at(self.pos).is_some_and(is_gap_white) {
                         // a string gap: whitespace up to the closing backslash
-                        while self.char_at(self.pos).is_some_and(is_whitechar) {
+                        while self.char_at(self.pos).is_some_and(is_gap_white) {
                             self.bump();
                         }
                         if self.char_at(self.pos) == Some('\\') {
                             self.bump();
+                            continue;
                         }
-                    } else {
+                    } else if self.char_at(self.pos) == Some('&') {
                         self.bump();
+                        line_start = false;
+                        continue;
+                    } else if self.lex_escape()?.is_some() {
+                        line_start = false;
+                        continue;
                     }
+                    // no rule matches at the backslash
+                    self.restore(save);
+                    return self.err_code(here, here, 21231, "lexical error at character '\\\\'");
+                }
+                Some('\n') => {
+                    self.bump();
+                    line_start = true;
+                }
+                Some(' ') => {
+                    self.bump();
+                }
+                Some('\t') if line_start => {
+                    self.bump();
+                }
+                Some('\t') => {
+                    let here = self.loc();
+                    return self.err_code(here, here, 21231, "lexical error at character '\\t'");
                 }
                 Some(_) => {
                     self.bump();
+                    line_start = false;
                 }
             }
         }

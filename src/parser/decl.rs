@@ -300,6 +300,19 @@ impl<'a> Parser<'a> {
         let start = self.start();
         let (decls, span) = self.block(|p| p.decl_in(DeclCtx::Local))?;
         let span = if explicit { self.span_from(start) } else { span };
+        // `cvBindGroup`'s `drop_bad_decls`
+        for d in &decls {
+            if let Decl::Splice(s) = &d.node {
+                let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_splice(&s.splice, true));
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: d.span.start(),
+                    end: d.span.end(),
+                    file: d.span.file,
+                    msg: format!("Declaration splices are allowed only at the top level:\n  {}", shown),
+                    code: 8451,
+                });
+            }
+        }
         let (binds, sigs) = partition_binds(decls)?;
         if binds.is_empty() && sigs.is_empty() {
             return Ok(LocalBinds::Val(Located::new(span, ()), vec![], vec![]));
@@ -321,9 +334,10 @@ impl<'a> Parser<'a> {
             _ => FixityDir::InfixR,
         };
         self.advance()?;
+        let mut prec_span = None;
         let prec = if let Tok::Integer(_, v) = self.t() {
             let v = *v as i64;
-            self.advance()?;
+            prec_span = Some(self.advance()?.span);
             v
         } else {
             9
@@ -343,6 +357,12 @@ impl<'a> Parser<'a> {
         while *self.t() == Tok::Comma {
             self.advance()?;
             names.push(self.op_name()?);
+        }
+        // `checkPrecP`: only `->` may have any precedence
+        if let Some(ps) = prec_span {
+            if !(0..=9).contains(&prec) && !names.iter().all(|n| n.node.exact && &*n.node.occ == "->") {
+                return Err(ParseError::new(ps, 25078, format!("Precedence out of range: {}", prec)));
+            }
         }
         Ok(Located::new(self.span_from(start), Decl::Sig(Sig::FixSig(FixitySig { namespace, names, prec, dir }))))
     }
@@ -856,32 +876,44 @@ impl<'a> Parser<'a> {
         } else if explicit && *self.t() == Tok::Where {
             self.advance()?;
             let (decls, span) = self.block(|p| p.decl_in(DeclCtx::Local))?;
-            let decls = getmonobind_decls(decls);
+            // `mkPatSynMatchGroup`: each declaration is a constructor pattern
+            // binding of the pattern synonym's name
+            use crate::pretty::ppr::{show, show_decl, show_pat};
             let mut alts = Vec::new();
             for d in decls {
-                match d.node {
-                    Decl::Val(Bind::Fun { matches, .. }) => alts.extend(matches.alts.node),
-                    // `mkPatSynMatchGroup`: a constructor pattern binding is a
-                    // match of the builder
-                    Decl::Val(Bind::Pat { lhs, rhs, .. }) => {
-                        let lhs = crate::hs::from_pparen(&lhs).clone();
-                        if let Pat::Con(ln, details) = lhs.node {
-                            let (pats, infix) = match details {
-                                ConPatDetails::Prefix(_, ps) => (ps, false),
-                                ConPatDetails::Infix(a, b) => (vec![*a, *b], true),
-                                ConPatDetails::Rec(_) => return self.parse_error_here(),
-                            };
-                            let pspan = list_span(&pats);
-                            let m = Match {
-                                ctxt: MatchContext::FunRhs { fun: ln, infix, strict: false },
-                                pats: Located::new(pspan, pats),
-                                grhss: rhs,
-                            };
-                            alts.push(Located::new(d.span, m));
+                let bad = |code: u32, msg: String| Err(ParseError::new(d.span, code, msg));
+                match &d.node {
+                    Decl::Val(Bind::Pat { lhs, rhs, .. }) if matches!(lhs.node, Pat::Con(..)) => {
+                        let Pat::Con(ln, details) = &lhs.node else { unreachable!() };
+                        if ln.node != id.node {
+                            let name = show(&crate::pretty::ppr::ppr_rdr(&id.node));
+                            return bad(24737, format!("pattern synonym 'where' clause must bind the pattern synonym's name `{}'\n{}", name, show_decl(&d)));
                         }
+                        let (pats, infix) = match details {
+                            ConPatDetails::Prefix(_, ps) => (ps.clone(), false),
+                            ConPatDetails::Infix(a, b) => (vec![(**a).clone(), (**b).clone()], true),
+                            ConPatDetails::Rec(_) => {
+                                return bad(28021, format!("record syntax not supported for pattern synonym declarations:\n{}", show_pat(lhs)));
+                            }
+                        };
+                        let pspan = list_span(&pats);
+                        let m = Match {
+                            ctxt: MatchContext::FunRhs { fun: ln.clone(), infix, strict: false },
+                            pats: Located::new(pspan, pats),
+                            grhss: rhs.clone(),
+                        };
+                        alts.push(Located::new(d.span, m));
                     }
-                    _ => {}
+                    _ => return bad(65536, format!("pattern synonym 'where' clause must contain a single binding:\n{}", show_decl(&d))),
                 }
+            }
+            if alts.is_empty() {
+                let name = show(&crate::pretty::ppr::ppr_rdr(&id.node));
+                return Err(ParseError::new(
+                    id.span,
+                    13248,
+                    format!("pattern synonym 'where' clause cannot be empty\nIn the pattern synonym declaration for:  {}", name),
+                ));
             }
             PatSynDir::ExplicitBidirectional(MatchGroup { origin: Origin::FromSource, alts: Located::new(span, alts), ann: ListAnn::default() })
         } else {
@@ -1106,19 +1138,26 @@ impl<'a> Parser<'a> {
         }
         if *self.t() == Tok::Instance {
             self.advance()?;
-            let d = self.data_fam_inst(is_newtype)?;
+            let d = self.data_fam_inst(is_newtype, start)?;
             return Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::DataFamInst(d))));
         }
         let ctype = self.capi_ctype()?;
         let (ctxt, hdr) = self.tycl_hdr()?;
         let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, if is_newtype { "newtype" } else { "data" }, "= ...")?;
-        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt, start, &name.node)?;
         defn.ctype = ctype;
         Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
     }
 
     /// Constructors, an optional kind signature and deriving clauses.
-    fn data_defn_rest(&mut self, is_newtype: bool, type_data: bool, ctxt: Option<Located<Vec<LType>>>) -> PResult<DataDefn> {
+    fn data_defn_rest(
+        &mut self,
+        is_newtype: bool,
+        type_data: bool,
+        ctxt: Option<Located<Vec<LType>>>,
+        start: Span,
+        name: &RdrName,
+    ) -> PResult<DataDefn> {
         let mut kind_sig = None;
         let mut cons = Vec::new();
         if *self.t() == Tok::Equal {
@@ -1142,6 +1181,33 @@ impl<'a> Parser<'a> {
             }
         }
         let derivs = self.derivings()?;
+        // `checkNewOrData`
+        if is_newtype && cons.len() != 1 {
+            const N: [&str; 11] = ["none", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+            let n = N.get(cons.len()).map(|s| s.to_string()).unwrap_or_else(|| cons.len().to_string());
+            let tc = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(name));
+            return Err(ParseError::new(
+                self.span_from(start),
+                5380,
+                format!("A newtype must have exactly one constructor, but `{}' has {}\nIn the newtype declaration for `{}'", tc, n, tc),
+            ));
+        }
+        // `checkDatatypeContext`
+        if let Some(c) = &ctxt {
+            if !self.lex.exts.has(crate::exts::Ext::DatatypeContexts) {
+                let d = match c.node.as_slice() {
+                    [t] => crate::pretty::ppr::show_type(t),
+                    ts => format!("({})", ts.iter().map(crate::pretty::ppr::show_type).collect::<Vec<_>>().join(", ")),
+                };
+                self.lex.nonfatal.push(crate::lexer::LexError {
+                    loc: c.span.start(),
+                    end: c.span.end(),
+                    file: c.span.file,
+                    msg: format!("Illegal datatype context: {} =>", d),
+                    code: 87429,
+                });
+            }
+        }
         let cons = if is_newtype && cons.len() == 1 {
             DataDefnCons::NewTypeCon(cons.pop().unwrap())
         } else {
@@ -1225,6 +1291,31 @@ impl<'a> Parser<'a> {
         Ok(Some((name, ConDetails::Prefix(vec![ScaledType { mult: Arrow::Unrestricted, ty }]))))
     }
 
+    /// `tyConToDataCon` and `checkNotPromotedDataCon`.
+    fn to_data_con(&mut self, n: LName, promoted: bool) -> PResult<LName> {
+        let mut n = n;
+        let occ = &n.node.occ;
+        let is_con = (n.node.exact && &**occ != "->") || occ.starts_with(':') || occ.starts_with('(') || occ.chars().next().is_some_and(crate::lexer::is_large) || &**occ == "[]";
+        if !is_con {
+            let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
+            return Err(ParseError::new(n.span, 25742, format!("Not a data constructor: `{}'", shown)));
+        }
+        if !n.node.exact {
+            n.node.ns = NameSpace::Data;
+        }
+        if promoted {
+            let shown = crate::pretty::ppr::show(&crate::pretty::ppr::ppr_prefix_occ(&n.node));
+            self.lex.nonfatal.push(crate::lexer::LexError {
+                loc: n.span.start(),
+                end: n.span.end(),
+                file: n.span.file,
+                msg: format!("Illegal promotion quote mark in the declaration of\ndata/newtype constructor {}", shown),
+                code: 80236,
+            });
+        }
+        Ok(n)
+    }
+
     /// GHC's `DataConBuilder`: read a constructor and its arguments from a
     /// type.
     fn data_con_builder(&mut self, t: LType) -> PResult<(LName, ConDetails)> {
@@ -1275,9 +1366,22 @@ impl<'a> Parser<'a> {
             }
         }
         match t.node {
-            Type::Op(_, l, op, r) => {
-                let mut n = op;
-                n.node.ns = NameSpace::Data;
+            Type::Op(prom, l, op, r) => {
+                // `mkHsOpTyPV`: `check_no_ops` on the right
+                let mut rr = &*r;
+                while let Type::Bang(_, x) = &rr.node {
+                    rr = x;
+                }
+                if let Type::Op(..) = rr.node {
+                    let d = hang(
+                        text("Cannot parse an infix data constructor in a data/newtype declaration:"),
+                        2,
+                        crate::pretty::doc::hsep(vec![ppr_ltype(&l), crate::pretty::ppr::ppr_infix_occ(&op.node), ppr_ltype(&r)]),
+                    );
+                    let sp = l.span.combine(r.span);
+                    self.lex.nonfatal.push(crate::lexer::LexError { loc: sp.start(), end: sp.end(), file: sp.file, msg: show(&d), code: 30670 });
+                }
+                let n = self.to_data_con(op, prom == Promoted::IsPromoted)?;
                 Ok((n, ConDetails::Infix(ScaledType { mult: Arrow::Unrestricted, ty: *l }, ScaledType { mult: Arrow::Unrestricted, ty: *r })))
             }
             Type::Bang(b, inner) => {
@@ -1305,13 +1409,7 @@ impl<'a> Parser<'a> {
                 }
                 args.reverse();
                 let name = match cur.node {
-                    Type::TyVar(_, n) => {
-                        let mut n = n;
-                        if !n.node.exact {
-                            n.node.ns = NameSpace::Data;
-                        }
-                        n
-                    }
+                    Type::TyVar(prom, n) => self.to_data_con(n, prom == Promoted::IsPromoted)?,
                     Type::Tuple(TupleSort::BoxedOrConstraint, ts) => {
                         let n = Located::new(cur.span, RdrName::exact(&format!("({})", ",".repeat(ts.len().saturating_sub(1))), NameSpace::Data));
                         let mut all = ts;
@@ -1533,6 +1631,14 @@ impl<'a> Parser<'a> {
                         _ => break,
                     }
                 }
+                // `mkRoleAnnotDecl`
+                for r in &roles {
+                    if let Some(s) = &r.node {
+                        if !matches!(&**s, "nominal" | "representational" | "phantom") {
+                            return Err(ParseError::new(r.span, 9009, format!("Illegal role name `{}'", s)));
+                        }
+                    }
+                }
                 Ok(Located::new(self.span_from(start), Decl::RoleAnnot(RoleAnnotDecl { name, roles })))
             }
             Tok::Data => {
@@ -1540,7 +1646,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let (ctxt, hdr) = self.tycl_hdr()?;
                 let (name, tyvars, infix) = self.check_tycl_hdr(&hdr, "data", "= ...")?;
-                let defn = self.data_defn_rest(false, true, ctxt)?;
+                let defn = self.data_defn_rest(false, true, ctxt, start, &name.node)?;
                 Ok(Located::new(self.span_from(start), Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn })))
             }
             _ => {
@@ -1566,6 +1672,25 @@ impl<'a> Parser<'a> {
                 if is_sks {
                     self.advance()?;
                     let kind = self.sigktype()?;
+                    // `mkStandaloneKindSig`
+                    let show_n = |n: &LName| crate::pretty::ppr::show(&crate::pretty::ppr::ppr_rdr(&n.node));
+                    for n in &names {
+                        if n.node.qual.is_some() || n.node.exact {
+                            return Err(ParseError::new(n.span, 73413, format!("Expected an unqualified type constructor: {}", show_n(n))));
+                        }
+                    }
+                    if names.len() > 1 {
+                        let span = names[0].span.combine(names[names.len() - 1].span);
+                        let list: Vec<String> = names.iter().map(show_n).collect();
+                        return Err(ParseError::new(
+                            span,
+                            42569,
+                            format!(
+                                "Standalone kind signatures do not support multiple names at the moment:\n  {}\nSee https://gitlab.haskell.org/ghc/ghc/issues/16754 for details.",
+                                list.join(", ")
+                            ),
+                        ));
+                    }
                     let name = names.into_iter().next().unwrap();
                     return Ok(Located::new(self.span_from(start), Decl::KindSig(StandaloneKindSig { name, kind })));
                 }
@@ -1651,7 +1776,7 @@ impl<'a> Parser<'a> {
         Ok(Located::new(self.span_from(start), TyFamInstEqn { tycon, bndrs, pats, infix, rhs }))
     }
 
-    fn data_fam_inst(&mut self, is_newtype: bool) -> PResult<DataFamInstDecl> {
+    fn data_fam_inst(&mut self, is_newtype: bool, start: Span) -> PResult<DataFamInstDecl> {
         let ctype = self.capi_ctype()?;
         let mut bndrs = None;
         if *self.t() == Tok::Forall {
@@ -1661,7 +1786,7 @@ impl<'a> Parser<'a> {
         }
         let (ctxt, hdr) = self.tycl_hdr()?;
         let (tycon, pats, infix) = split_fam_head(&hdr).ok_or_else(|| ParseError::new(hdr.span, 85316, "Malformed data family instance"))?;
-        let mut defn = self.data_defn_rest(is_newtype, false, ctxt)?;
+        let mut defn = self.data_defn_rest(is_newtype, false, ctxt, start, &tycon.node)?;
         defn.ctype = ctype;
         Ok(DataFamInstDecl { tycon, bndrs, pats, infix, defn })
     }
@@ -1737,7 +1862,7 @@ impl<'a> Parser<'a> {
         let is_newtype = *self.t() == Tok::Newtype;
         self.advance()?;
         self.eat(&Tok::Instance)?;
-        let d = self.data_fam_inst(is_newtype)?;
+        let d = self.data_fam_inst(is_newtype, start)?;
         Ok(Located::new(self.span_from(start), Decl::Inst(InstDecl::DataFamInst(d))))
     }
 

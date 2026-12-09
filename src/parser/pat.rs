@@ -21,7 +21,7 @@ pub fn is_data_con(n: &RdrName) -> bool {
             if n.exact {
                 return true;
             }
-            n.occ.starts_with(':') || n.occ.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
+            n.occ.starts_with(':') || n.occ.chars().next().map(crate::lexer::is_large).unwrap_or(false)
         }
     }
 }
@@ -36,8 +36,37 @@ impl<'a> Parser<'a> {
         expr_to_pat_ctx(e, self.lex.exts.has(Ext::NPlusKPatterns), infix_fun)
     }
 
-    pub fn expr_to_cmd(&self, e: LExpr) -> PResult<LCmd> {
-        expr_to_cmd(e)
+    pub fn expr_to_cmd(&mut self, e: LExpr) -> PResult<LCmd> {
+        let c = expr_to_cmd(e)?;
+        // Errors raised while the commands were read as expressions are
+        // the command forms of those errors.
+        fn ifs(c: &LCmd, out: &mut Vec<Span>) {
+            match &c.node {
+                Cmd::If(e, a, b) => {
+                    out.push(e.span.combine(b.span));
+                    ifs(a, out);
+                    ifs(b, out);
+                }
+                Cmd::Par(x) | Cmd::App(x, _) | Cmd::Let(_, x) => ifs(x, out),
+                Cmd::Do(ss) => {
+                    for s in &ss.node {
+                        match &s.node {
+                            CmdStmt::Body(x) | CmdStmt::Bind(_, x) => ifs(x, out),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut spans = Vec::new();
+        ifs(&c, &mut spans);
+        for e in self.lex.nonfatal.iter_mut() {
+            if e.code == 75254 && spans.iter().any(|s| s.start() == e.loc && s.end() == e.end) {
+                e.code = 18910;
+            }
+        }
+        Ok(c)
     }
 }
 

@@ -85,12 +85,7 @@ impl<'a> Parser<'a> {
         if let Tok::SccPrag(src) = self.t().clone() {
             // exp_prag(exp_gen)
             self.advance()?;
-            let label = match self.t().clone() {
-                Tok::String(s, _) => s,
-                Tok::VarId(s) => s,
-                _ => return self.parse_error_here(),
-            };
-            self.advance()?;
+            let label = self.scc_label()?;
             self.expect(Tok::ClosePrag)?;
             let e = self.exp_gen(infix2)?;
             let span = self.span_from(start);
@@ -102,6 +97,9 @@ impl<'a> Parser<'a> {
             return Ok(Located::new(self.span_from(start), Expr::EmbTy(t)));
         }
         let e = if infix2 { self.infixexp2()? } else { self.infixexp(false)? };
+        if *self.t() == Tok::DColon {
+            self.reject_pragma(&e);
+        }
         match self.t() {
             Tok::LArrowTail | Tok::RArrowTail | Tok::LLArrowTail | Tok::RRArrowTail => {
                 let (ho, ltr) = match self.t() {
@@ -190,22 +188,54 @@ impl<'a> Parser<'a> {
                 }
             }
             let rhs = self.exp10p()?;
+            self.reject_pragma(&e);
             let span = self.span_from(start);
             e = Located::new(span, Expr::OpApp(bx(e), bx(op), bx(rhs)));
         }
         Ok(e)
     }
 
+    /// The label of an SCC pragma (`getSCC` for strings).
+    fn scc_label(&mut self) -> PResult<Str> {
+        let label = match self.t().clone() {
+            Tok::String(src, s) => {
+                if s.contains(' ') {
+                    return Err(super::ParseError::new(self.tok.span, 76176, "Spaces are not allowed in SCCs"));
+                }
+                src
+            }
+            Tok::VarId(s) => s,
+            _ => return self.parse_error_here(),
+        };
+        self.advance()?;
+        Ok(label)
+    }
+
+    /// `rejectPragmaPV`: a pragma may not be the left operand of an
+    /// operator or a signature (a non-fatal error).
+    fn reject_pragma(&mut self, e: &LExpr) {
+        match &e.node {
+            Expr::OpApp(_, _, r) => self.reject_pragma(r),
+            Expr::PragE(..) => {
+                let d = crate::pretty::ppr::ppr_lexpr(e);
+                let msg = match &e.node {
+                    Expr::PragE(PragE::Scc(src, lbl), _) => {
+                        let open = if src.is_empty() { "{-# SCC".to_string() } else { src.to_string() };
+                        format!("A pragma is not allowed in this position: {} {} #-}}", open, lbl)
+                    }
+                    _ => crate::pretty::ppr::show(&d),
+                };
+                self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg, code: 85314 });
+            }
+            _ => {}
+        }
+    }
+
     fn exp10p(&mut self) -> PResult<LExpr> {
         let start = self.start();
         if let Tok::SccPrag(src) = self.t().clone() {
             self.advance()?;
-            let label = match self.t().clone() {
-                Tok::String(s, _) => s,
-                Tok::VarId(s) => s,
-                _ => return self.parse_error_here(),
-            };
-            self.advance()?;
+            let label = self.scc_label()?;
             self.expect(Tok::ClosePrag)?;
             let e = self.exp10p()?;
             return Ok(Located::new(self.span_from(start), Expr::PragE(PragE::Scc(src, label), bx(e))));
@@ -225,6 +255,33 @@ impl<'a> Parser<'a> {
     }
 
     /// `fexp`: application.
+    /// `checkExpBlockArguments`: a block in a function application needs
+    /// `BlockArguments` (a non-fatal error).
+    fn check_block_argument(&mut self, e: &LExpr) {
+        if self.lex.exts.has(Ext::BlockArguments) {
+            return;
+        }
+        let (what, code) = match &e.node {
+            Expr::Do(DoFlavour::DoExpr(m), ..) => (format!("{}do block", m.as_ref().map(|m| format!("{}.", m)).unwrap_or_default()), 52095),
+            Expr::Do(DoFlavour::MDoExpr(m), ..) => (format!("{}mdo block", m.as_ref().map(|m| format!("{}.", m)).unwrap_or_default()), 67630),
+            Expr::Case(..) => ("case expression".to_string(), 25037),
+            Expr::Lam(v, _) => {
+                let kw = match v {
+                    LamVariant::Single => "lambda",
+                    LamVariant::Case => "\\case",
+                    LamVariant::Cases => "\\cases",
+                };
+                (format!("{} expression", kw), 6074)
+            }
+            Expr::Let(..) => ("let expression".to_string(), 90355),
+            Expr::If(..) => ("if expression".to_string(), 1239),
+            Expr::Proc(..) => ("proc expression".to_string(), 4807),
+            _ => return,
+        };
+        let msg = format!("Unexpected {} in function application:\n    {}", what, crate::pretty::ppr::show_expr(e).replace('\n', "\n    "));
+        self.lex.nonfatal.push(crate::lexer::LexError { loc: e.span.start(), end: e.span.end(), file: e.span.file, msg, code });
+    }
+
     pub fn fexp(&mut self) -> PResult<LExpr> {
         let start = self.start();
         let mut e = if *self.t() == Tok::Static {
@@ -238,9 +295,12 @@ impl<'a> Parser<'a> {
             if *self.t() == Tok::TypeApp {
                 self.advance()?;
                 let t = self.atype()?;
+                self.check_block_argument(&e);
                 e = Located::new(self.span_from(start), Expr::AppType(bx(e), t));
             } else if self.starts_aexp() {
                 let a = self.aexp()?;
+                self.check_block_argument(&e);
+                self.check_block_argument(&a);
                 e = Located::new(self.span_from(start), Expr::App(bx(e), bx(a)));
             } else {
                 break;
@@ -423,13 +483,28 @@ impl<'a> Parser<'a> {
             return Ok(Located::new(span, Expr::MultiIf(grhss)));
         }
         let c = self.exp()?;
-        self.eat(&Tok::Semi)?;
+        let semi1 = self.eat(&Tok::Semi)?;
         self.expect(Tok::Then)?;
         let t = self.exp()?;
-        self.eat(&Tok::Semi)?;
+        let semi2 = self.eat(&Tok::Semi)?;
         self.expect(Tok::Else)?;
         let e = self.exp()?;
-        Ok(Located::new(self.span_from(start), Expr::If(bx(c), bx(t), bx(e))))
+        let span = self.span_from(start);
+        // `checkDoAndIfThenElse`
+        if (semi1 || semi2) && !self.lex.exts.has(Ext::DoAndIfThenElse) {
+            use crate::pretty::ppr::show_expr;
+            let msg = format!(
+                "Unexpected semi-colons in conditional:\n    if {}{} then {}{} else {}",
+                show_expr(&c),
+                if semi1 { ";" } else { "" },
+                show_expr(&t),
+                if semi2 { ";" } else { "" },
+                show_expr(&e)
+            );
+            let at = c.span.combine(e.span);
+            self.lex.nonfatal.push(crate::lexer::LexError { loc: at.start(), end: at.end(), file: at.file, msg, code: 75254 });
+        }
+        Ok(Located::new(span, Expr::If(bx(c), bx(t), bx(e))))
     }
 
     /// `gdpat`: `| guardquals -> exp` (or `=` when `eq` is false... see gdrh).
@@ -666,8 +741,18 @@ impl<'a> Parser<'a> {
         // mkRecConstrOrUpdate
         if let Expr::Var(n) = &e.node {
             if n.node.is_con() || (n.node.exact && n.node.ns == NameSpace::Data) {
+                if let Some(p) = proj_fields.first() {
+                    return Err(super::ParseError::new(
+                        p.span,
+                        26832,
+                        "Use of OverloadedRecordDot '.' not valid ('.' isn't allowed when constructing records or in record patterns)",
+                    ));
+                }
                 return Ok(Located::new(span, Expr::RecordCon(n.clone(), RecFields { fields, dotdot })));
             }
+        }
+        if let Some(dd) = &dotdot {
+            return Err(super::ParseError::new(dd.span, 70712, "You cannot use `..' in a record update"));
         }
         // mkRdrRecordUpd
         if self.lex.exts.has(Ext::OverloadedRecordUpdate) {
