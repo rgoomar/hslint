@@ -1,15 +1,31 @@
 # GHC compatibility
 
-This document explains which GHC versions hslint-rs works with, why, and
-what is missing for GHC 9.14.
+This document explains which GHC versions hslint-rs works with, how to
+select GHC 9.14, and what changes when you do.
 
 ## Summary
 
 | GHC | hslint-rs | HLint 3.10 |
 |---|---|---|
-| 9.10 | Supported. Code written for GHC 9.10 parses. | Supported. It also builds with GHC 9.10. |
-| 9.12 | Supported. The parser is a port of GHC 9.12.1's. | Supported. It parses with GHC 9.12.1's parser. |
-| 9.14 | Partly supported. Code parses unless it uses syntax that GHC 9.14 added, which is a parse error. | The same parsing. It cannot be built with GHC 9.14 ([hlint#1672](https://github.com/ndmitchell/hlint/issues/1672)). |
+| 9.10 | Supported. Code written for GHC 9.10 parses with the default parser. | Supported. It also builds with GHC 9.10. |
+| 9.12 | Supported. The default parser is a port of GHC 9.12.1's. | Supported. It parses with GHC 9.12.1's parser. |
+| 9.14 | Supported with `--ghc-version=9.14`, which selects a port of GHC 9.14.1's parser. | Not supported. Syntax new in GHC 9.14 is a parse error, and HLint 3.10 cannot be built with GHC 9.14 ([hlint#1672](https://github.com/ndmitchell/hlint/issues/1672)). |
+
+To lint a GHC 9.14 code base, add the option to the command line:
+
+```sh
+hslint-rs src --ghc-version=9.14
+```
+
+or to `.hlint.yaml`, so that every run uses it:
+
+```yaml
+- arguments: [--ghc-version=9.14]
+```
+
+A `--ghc-version` on the command line overrides the one in `.hlint.yaml`.
+The default stays 9.12, because then the output is the same as HLint 3.10's,
+byte for byte.
 
 ## How it works
 
@@ -22,11 +38,12 @@ release and the [rgoomar fork](https://github.com/rgoomar/hlint)) uses
 `ghc-lib-parser` 9.12.1.20250105, so it accepts the syntax of GHC 9.12.1,
 whichever GHC builds your code.
 
-hslint-rs is a port of that same parser to Rust: the lexer, the layout
-rule, the grammar, the checks that GHC makes after parsing, and the error
-messages. Neither tool type-checks or renames code, so only syntax
-matters. A type error, an unknown name or a missing import never affects
-the result.
+hslint-rs is a port of that parser to Rust: the lexer, the layout rule,
+the grammar, the checks that GHC makes after parsing, and the error
+messages. It also has the changes that GHC 9.14.1 makes to each of these,
+and `--ghc-version` selects which version it follows. Neither tool
+type-checks or renames code, so only syntax matters. A type error, an
+unknown name or a missing import never affects the result.
 
 ### Two questions for each GHC version
 
@@ -34,18 +51,19 @@ Whether a GHC version works depends on two separate things:
 
 1. **Can the tool run next to that GHC?** HLint is a Haskell program, and
    `ghc-lib-parser` 9.12 only builds with GHC 9.8, 9.10 and 9.12. So
-   `cabal install hlint` fails with GHC 9.14, and a project on GHC 9.14
-   needs an HLint binary that was built with an older GHC. hslint-rs is a
-   Rust binary. It does not depend on any GHC installation.
-2. **Can the parser read that version's code?** The parser accepts GHC
-   9.12.1's syntax. GHC rarely removes syntax, so code for an older GHC
-   parses. Code for a newer GHC parses unless it uses syntax that the
-   newer GHC added.
+   `cabal install hlint` fails with GHC 9.14. hslint-rs is a Rust binary.
+   It does not depend on any GHC installation.
+2. **Can the parser read that version's code?** GHC rarely removes
+   syntax, so the 9.12 parser reads code written for GHC 9.10, and the 9.14
+   parser reads code written for 9.12 and 9.10. Syntax that GHC 9.14 added
+   needs the 9.14 parser.
 
 ### Extensions
 
-The parser knows the 133 extensions of GHC 9.12.1. A `LANGUAGE` pragma
-that names any other extension is a parse error (`Unsupported extension`).
+The 9.12 parser knows the 133 extensions of GHC 9.12.1, and the 9.14
+parser also knows `ExplicitLevelImports` and `ImplicitStagePersistence`. A
+`LANGUAGE` pragma that names any other extension is a parse error
+(`Unsupported extension`).
 
 HLint parses with most extensions on, so that a file parses whatever its
 pragmas say. It leaves off the extensions that change the meaning of
@@ -56,17 +74,20 @@ ordinary code: `Arrows`, `UnboxedTuples`, `UnboxedSums`, `QuasiQuotes`,
 (`StarIsType` is also on this list, but it is part of the default
 language, GHC2021, so it stays on.) A file's own `LANGUAGE` pragmas, `-X`
 options in `.hlint.yaml` and `-X` flags on the command line change this
-set. hslint-rs uses the same set.
+set. hslint-rs uses the same set. With `--ghc-version=9.14`, the set
+includes the two new extensions, so `splice` and `quote` are keywords in
+imports.
 
 ### CPP
 
 When a file uses CPP, both tools run [cpphs](https://hackage.haskell.org/package/cpphs),
 not GHC's C preprocessor, with these macros:
 
-- `__GLASGOW_HASKELL__` is `910`. HLint defines it as the version of the
-  GHC that compiled HLint, and the HLint 3.10 builds that hslint-rs is
-  checked against were compiled with GHC 9.10.1. It is not the version of
-  the parser (9.12) or of your compiler. hslint-rs uses the same value.
+- `__GLASGOW_HASKELL__`. HLint defines it as the version of the GHC that
+  compiled HLint, not the version of its parser or of your compiler. It is
+  `910` by default, because the HLint 3.10 builds that hslint-rs is checked
+  against were compiled with GHC 9.10.1, and `914` with
+  `--ghc-version=9.14`, as in HLint built with GHC 9.14.
 - `__HLINT__` is `1`.
 - `MIN_VERSION_GLASGOW_HASKELL` and the `MIN_VERSION_<package>` macros
   are not defined, so a condition such as `#if MIN_VERSION_base(4,20,0)`
@@ -75,17 +96,17 @@ not GHC's C preprocessor, with these macros:
 `--cpp-define` changes these, as in HLint:
 
 ```sh
-hslint-rs src --cpp-define=__GLASGOW_HASKELL__=914
+hslint-rs src --cpp-define=__GLASGOW_HASKELL__=912
 hslint-rs src '--cpp-define=MIN_VERSION_base(a,b,c)=1'
 ```
 
 ## GHC 9.10
 
-GHC 9.12.1's parser reads code written for GHC 9.10. The GHC 9.12 release
-notes list new syntax but no removed syntax. The 46,321-file production
-code base that hslint-rs is tested on is built with GHC 9.10.1, and none
-of its files fails to parse because of the GHC version. (Its one parse
-error comes from its configuration, which turns off
+GHC 9.12.1's parser reads code written for GHC 9.10, and the GHC 9.12
+release notes list new syntax but no removed syntax. The 46,321-file
+production code base that hslint-rs is tested on is built with GHC 9.10.1,
+and none of its files fails to parse because of the GHC version. (Its one
+parse error comes from its configuration, which turns off
 `ForeignFunctionInterface`.)
 
 GHC 9.12 added three extensions, which HLint turns on by default:
@@ -94,12 +115,9 @@ starts a multiline string, and `;` separates the alternatives of an
 or-pattern in parentheses, as in `(Left 0; Right 0)`. Code written for
 GHC 9.10 does not normally contain these forms.
 
-Because `__GLASGOW_HASKELL__` is `910`, CPP takes the branches for GHC
-9.10.
-
 ## GHC 9.12
 
-This is the version that HLint 3.10 and hslint-rs implement. hslint-rs
+This is the default, and the version that HLint 3.10 implements. hslint-rs
 gives the same result as HLint 3.10 on GHC 9.12 code, including the parse
 errors, their positions and their messages, which are GHC 9.12.1's.
 
@@ -140,49 +158,87 @@ crashes, and `tests/lexer_crashes/` checks the behaviour.
 
 ## GHC 9.14
 
-hslint-rs lints a GHC 9.14 code base the way HLint 3.10 would if it could
-be installed: files that do not use syntax new in GHC 9.14 give the same
-hints, and files that do give a parse error. This table lists the new
-syntax and the error that both tools report:
+`--ghc-version=9.14` makes hslint-rs follow GHC 9.14.1's parser
+(`ghc-lib-parser` 9.14.1.20251220) and HLint's port to GHC 9.14.
 
-| GHC 9.14 syntax | Example | Result |
-|---|---|---|
-| `ExplicitLevelImports` and `ImplicitStagePersistence` | `{-# LANGUAGE ExplicitLevelImports #-}` | Parse error: `Unsupported extension` |
-| Level imports | `import splice Data.List`, `import Data.List quote` | Parse error at `splice` or `quote` |
-| Expressions in `SPECIALISE` pragmas | `{-# SPECIALISE f @Int False :: Int -> Char #-}` | Parse error at `@` |
-| The `data` namespace in import and export lists | `import Data.List (data foldl)` | Parse error at `data` |
-| Multiplicities on record fields | `data R = R { x %'Many :: Int }` | Parse error at `%` |
-| A multiline string as a foreign import's entity | `foreign import ccall """f""" f :: Int` | Parse error at `"""` |
-| A tab in a string gap | `"a\<tab>\b"` | Lexical error at the tab |
+### What it accepts
 
-Other changes in GHC 9.14 do not affect parsing, so they make no
-difference: visible `forall` in GADT constructors, type abstractions in
-patterns needing `TypeAbstractions`, the order of `setField`'s arguments,
-`-Wincomplete-record-selectors` in `-Wall`, and the deprecation of the
-`pattern` namespace in import and export lists. `MonadComprehensions` now
-implies `ParallelListComp`, which HLint turns on anyway.
+| GHC 9.14 change | Example |
+|---|---|
+| Level imports (`ExplicitLevelImports`) | `import splice Data.List`, `import Data.List quote` |
+| The `data` namespace in import and export lists | `import Data.List (data foldl)`, `module M (data x) where` |
+| Multiplicities on record fields | `data R = R { x %'Many :: Int, y %1 :: Char }` |
+| Expressions in `SPECIALISE` pragmas | `{-# SPECIALISE f @Int False :: Int -> Char #-}`, `{-# SPECIALISE forall a. g (x :: [a]) #-}` |
+| A multiline string as a foreign import's entity | `foreign import ccall """f""" f :: Int` |
+| Type arguments after value arguments in patterns | `f (C x @t) = x` |
+| Tabs as white space in string gaps and after `{-#` | `"a\<tab>\b"` |
+| Multiline strings lexed by GHC 9.12.3's separate lexer | `"""-- not a comment"""` |
+| Two new extensions: `ExplicitLevelImports`, `ImplicitStagePersistence` | `{-# LANGUAGE ExplicitLevelImports #-}` |
+| New implications: `MonadComprehensions` implies `ParallelListComp`, and `ExplicitLevelImports` turns off `ImplicitStagePersistence` | "Unused LANGUAGE pragma" on `{-# LANGUAGE MonadComprehensions, ParallelListComp #-}` |
+| New `OPTIONS_GHC` flags | `-ddump-stg-from-js-sinker`, `-mssse3` |
 
-### What full GHC 9.14 support needs
+The errors are GHC 9.14's too: for example `Multiple occurrences of a
+splice or quote keyword` (26105), `SPECIALISE expression doesn't support
+multiple type ascriptions` (62037), and `Illegal keyword` naming the
+`type` or `data` keyword at the keyword.
 
-No HLint release parses GHC 9.14 syntax yet. HLint's port to
-`ghc-lib-parser` 9.14 is in open pull requests
-([hlint#1673](https://github.com/ndmitchell/hlint/pull/1673) and
-[hlint#1713](https://github.com/ndmitchell/hlint/pull/1713)). Support in
-hslint-rs needs:
+### How the hints change
 
-1. The parser changes between `ghc-lib-parser` 9.12.1 and 9.14.1: the
-   `splice` and `quote` keywords and the import declarations that use
-   them, expressions in `SPECIALISE` pragmas, `data` items in import and
-   export lists, field multiplicities, multiline strings in foreign
-   imports, tabs in string gaps, and the two new extensions. The grammar,
-   post-processing and lexer differ by about 900 lines between the two
-   versions, and most of the difference is in the syntax tree rather than
-   the syntax.
-2. A reference to check the output against, as HLint 3.10 is now: a build
-   of HLint from the pull requests above, or the first HLint release that
-   uses `ghc-lib-parser` 9.14. Without one, there is no way to know which
-   hints HLint gives on the new syntax, for example on an import with a
-   level.
-3. A choice of default. HLint 3.10 rejects the new syntax, so accepting it
-   changes the output for those files. The new parser would be selected
-   by an option until an HLint release makes it the default.
+The hints are HLint's, with the changes that come from GHC 9.14 and from
+HLint's port to it:
+
+- **Rules that use braces match code that uses layout.** The port ignores
+  the annotations of alternatives and statements in unification, so a rule
+  such as "Use if" (`case a of {True -> t; False -> f}`) also matches a
+  `case` written with layout. On GHC's `compiler/`, this adds 45 "Use if"
+  and 5 "Replace case with fromMaybe" or "Replace case with maybe" ideas.
+- **`SPECIALISE` pragmas are linted.** GHC 9.14 keeps the expression of a
+  pragma such as `{-# SPECIALISE (f :: Int -> Int) #-}`, so hints such as
+  "Redundant bracket" see it.
+- **Quasi-quoters can be restricted functions.** GHC 9.14 gives a
+  quasi-quoter's name a location, so a quasi-quoter listed in a
+  `functions` restriction gives "Avoid restricted function".
+- **`\cases` counts as using `LambdaCase`.**
+- **GADT constructors with nested `forall`s.** GHC 9.14 splits off the
+  `forall`s after the first (`K :: forall k. forall a. Maybe a -> T a`), so
+  the argument types are separate, as for other constructors. "Redundant
+  bracket" no longer fires on `(Maybe a)` in that example.
+- **Strict unboxed tuples.** GHC 9.14 keeps a field's `!` apart from its
+  type, so `data T = T !(# Int #)` is no longer suggested as a newtype.
+- **Record fields are printed by GHC 9.14.** An operator field name is
+  printed in prefix form, as `(+++) :: Int`, and a multiplicity is shown.
+- **Imports are printed without their level.** GHC 9.14 does not print
+  `splice` or `quote`, and HLint's import hints ignore the level, as in
+  HLint's port.
+
+Hints otherwise behave as in 9.12 mode. Where the port changes behaviour
+only by accident (for example, it inverts the "decreases laziness" note
+of "Use newtype instead of data"), hslint-rs keeps HLint 3.10's behaviour.
+
+### How it is checked
+
+No HLint release supports GHC 9.14 yet. HLint's port is in open pull
+requests ([hlint#1673](https://github.com/ndmitchell/hlint/pull/1673) and
+[hlint#1713](https://github.com/ndmitchell/hlint/pull/1713)). hslint-rs's
+9.14 mode is checked against a reference built for this purpose:
+
+- the rgoomar fork of HLint 3.10, with hlint#1713 merged in;
+- the conflicts resolved to keep the fork's hint behaviour, and two
+  accidental changes in the pull request undone (the inverted "decreases
+  laziness" note, and type arguments counted as constructor arguments in
+  "Use record patterns");
+- built with GHC 9.14.1 against `ghc-lib-parser` 9.14.1.20251220 and
+  `ghc-lib-parser-ex` 9.14.2.0. It passes all 1,176 of HLint's own tests.
+
+On these inputs, hslint-rs `--ghc-version=9.14` gives byte-identical
+output to that reference:
+
+- All of GHC's source tree: `compiler/`, `libraries/`, `utils/`,
+  `hadrian/`, `nofib/` and `testsuite/`. The checkout is newer than GHC
+  9.14, so its testsuite has many files that use GHC 9.14 syntax.
+- The 46,321-file production code base with its own configuration.
+- HLint's 202 input/output tests.
+- The roughly 80,000 fuzzed files used for GHC 9.12, and about 70,000
+  more that mutate files using GHC 9.14 syntax. The only difference is the
+  known `pprDeeper` case listed in the README.
+- `tests/ghc_versions/`, which `cargo test` runs in both modes.

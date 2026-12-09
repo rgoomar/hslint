@@ -55,19 +55,27 @@ linted with its own `.hlint.yaml` and 40 extra hint files.
 ## GHC versions
 
 Like HLint, hslint-rs does not use your GHC. It parses with its own port
-of GHC 9.12.1's parser, the one in HLint 3.10, so the GHC version only
-matters for the syntax that your code uses.
+of GHC's parser, so the GHC version only matters for the syntax that your
+code uses. By default the parser is GHC 9.12.1's, the one in HLint 3.10.
+`--ghc-version=9.14` selects GHC 9.14.1's parser, for code that uses
+syntax new in GHC 9.14, such as `import splice M`.
 [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md) explains this in detail.
 
 | GHC | hslint-rs | HLint 3.10 |
 |---|---|---|
 | 9.10 | Supported | Supported |
 | 9.12 | Supported | Supported |
-| 9.14 | Code that uses syntax new in GHC 9.14 is a parse error (for example `import splice M`) | The same parsing, but HLint 3.10 cannot be built with GHC 9.14 |
+| 9.14 | Supported with `--ghc-version=9.14` | Not supported: GHC 9.14 syntax is a parse error, and HLint 3.10 cannot be built with GHC 9.14 |
+
+To use GHC 9.14 for every run, put the option in `.hlint.yaml`:
+
+```yaml
+- arguments: [--ghc-version=9.14]
+```
 
 hslint-rs has no dependency on a GHC installation, so one binary works
 with every GHC version. CPP sees `__GLASGOW_HASKELL__` as `910`, as in the
-HLint 3.10 builds.
+HLint 3.10 builds, or `914` with `--ghc-version=9.14`.
 
 ## Compatibility with HLint
 
@@ -91,6 +99,12 @@ inputs. Each one is byte-identical, including the exit code:
   position and layout, and the same choice of error when a file has
   several. Some of the edits keep the code valid but add brackets, `$`
   and lambdas, which check the hints.
+
+With `--ghc-version=9.14`, the output is checked on the same inputs, and
+on about 70,000 more mutated files that use GHC 9.14 syntax, against
+HLint built for GHC 9.14: the rgoomar fork with HLint's port to GHC 9.14
+merged in. Each one is byte-identical too.
+[GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-914) describes that build.
 
 These output modes are all identical: text (plain and coloured), `--json`,
 `--serialise`, `--cc`, `--sarif`, `--report`, `--show`, `--find`,
@@ -121,6 +135,11 @@ Known differences:
   [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-912) gives the causes.
 - Where HLint never finishes, because a CPP macro expands to itself
   (`#define A A`), hslint-rs stops expanding the macro and goes on.
+- Where HLint stops with a divide-by-zero exception in a CPP condition
+  (`#if 1/0`), hslint-rs takes the condition as false and goes on.
+- GHC shortens very deeply nested expressions in some parse error
+  messages to `...`, and hslint-rs prints them in full. This happens in
+  about 1 in 10,000 of the mutated files.
 
 ## Building
 
@@ -145,6 +164,7 @@ hslint-rs src --report                # write report.html
 hslint-rs --git                       # lint the files git tracks
 hslint-rs src --refactor --refactor-options="-i"   # apply hints with apply-refact
 hslint-rs --default > .hlint.yaml     # a starting configuration file
+hslint-rs src --ghc-version=9.14      # parse as GHC 9.14
 ```
 
 Configuration is read from `.hlint.yaml` in the current directory, its
@@ -183,6 +203,7 @@ pretty-printing, so each module follows its Haskell original closely:
 | `hint/` | HLint's 21 built-in hints, rule matching and classification |
 | `idea.rs`, `output.rs`, `report.rs`, `hscolour.rs` | Output formats, including a port of HsColour |
 | `cli.rs` | HLint's command line |
+| `ghc.rs` | The GHC version (9.12 or 9.14) that the parser follows |
 
 The speed comes from a hand-written parser, a pre-built index of the
 configured rules, building only the ideas that will be reported, and
@@ -194,7 +215,7 @@ linting files in parallel.
 mise exec -- cargo test --release
 ```
 
-runs four test suites that need nothing but this repository:
+runs five test suites that need nothing but this repository:
 
 - `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
   copied from HLint) and checks the output against HLint's expectations.
@@ -208,6 +229,10 @@ runs four test suites that need nothing but this repository:
 - `tests/lexer_crashes.rs` lints the two kinds of file on which HLint 3.10
   crashes (`tests/lexer_crashes/inputs/`). HLint has no output for these,
   so the expected output was checked by hand.
+- `tests/ghc_versions.rs` lints files that use syntax new in GHC 9.14, and
+  files where GHC 9.12 and 9.14 differ (`tests/ghc_versions/inputs/`), in
+  both modes. It compares the JSON output with HLint 3.10's and with that
+  of HLint built for GHC 9.14.
 
 The `scripts/` directory has the comparison tools used during
 development. They expect a reference HLint 3.10 binary (the path is set
@@ -217,6 +242,16 @@ at the top of each script):
   `--json` and summarises any differences with `compare.py`.
 - `iotests.py HLINT_SOURCE_DIR` runs HLint's `tests/*.test` cases with
   both linters.
+
+The environment variable `REF` selects another reference binary, and
+`NEWARGS` gives arguments to hslint-rs only. For example, to compare the
+GHC 9.14 mode:
+
+```sh
+REF=path/to/hlint-for-ghc-9.14 NEWARGS=--ghc-version=9.14 TAG=914 scripts/cmpdir.sh src src
+```
+
+`TAG` keeps the cached reference output of each binary apart.
 
 ## Licence
 
