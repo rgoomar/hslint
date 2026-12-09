@@ -799,8 +799,28 @@ impl<'a> Parser<'a> {
             let decls = getmonobind_decls(decls);
             let mut alts = Vec::new();
             for d in decls {
-                if let Decl::Val(Bind::Fun { matches, .. }) = d.node {
-                    alts.extend(matches.alts.node);
+                match d.node {
+                    Decl::Val(Bind::Fun { matches, .. }) => alts.extend(matches.alts.node),
+                    // `mkPatSynMatchGroup`: a constructor pattern binding is a
+                    // match of the builder
+                    Decl::Val(Bind::Pat { lhs, rhs }) => {
+                        let lhs = crate::hs::from_pparen(&lhs).clone();
+                        if let Pat::Con(ln, details) = lhs.node {
+                            let (pats, infix) = match details {
+                                ConPatDetails::Prefix(_, ps) => (ps, false),
+                                ConPatDetails::Infix(a, b) => (vec![*a, *b], true),
+                                ConPatDetails::Rec(_) => return self.parse_error_here(),
+                            };
+                            let pspan = list_span(&pats);
+                            let m = Match {
+                                ctxt: MatchContext::FunRhs { fun: ln, infix, strict: false },
+                                pats: Located::new(pspan, pats),
+                                grhss: rhs,
+                            };
+                            alts.push(Located::new(d.span, m));
+                        }
+                    }
+                    _ => {}
                 }
             }
             PatSynDir::ExplicitBidirectional(MatchGroup { origin: Origin::FromSource, alts: Located::new(span, alts), ann: ListAnn::default() })

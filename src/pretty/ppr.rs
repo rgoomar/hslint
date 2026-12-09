@@ -56,18 +56,43 @@ fn ppr_with_commas(xs: Vec<Doc>) -> Doc {
 // ---------------------------------------------------------------------
 // Names
 
+thread_local! {
+    static RENAMES: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Print with some names replaced, as HLint's `replaceNames` does to every
+/// `OccName`.
+pub fn with_renames<R>(map: std::collections::HashMap<String, String>, f: impl FnOnce() -> R) -> R {
+    RENAMES.with(|r| *r.borrow_mut() = Some(map));
+    let res = f();
+    RENAMES.with(|r| *r.borrow_mut() = None);
+    res
+}
+
+fn occ_doc(occ: &str) -> Doc {
+    RENAMES.with(|r| match &*r.borrow() {
+        Some(m) => match m.get(occ) {
+            Some(x) => t(x),
+            None => t(occ),
+        },
+        None => t(occ),
+    })
+}
+
 /// `ppr` of a RdrName.
 pub fn ppr_rdr(n: &RdrName) -> Doc {
     match &n.qual {
-        Some(m) => bs(bs(t(m), char('.')), t(&n.occ)),
-        None => t(&n.occ),
+        Some(m) => bs(bs(t(m), char('.')), occ_doc(&n.occ)),
+        None => occ_doc(&n.occ),
     }
 }
 
 /// GHC's `isSymOcc` for a RdrName, taking its namespace into account.
 pub fn is_sym_rdr(n: &RdrName) -> bool {
     let s: &str = &n.occ;
-    if n.ns == NameSpace::Data {
+    // `replaceNames` makes every non-exact name a data constructor name.
+    let renaming = !n.exact && RENAMES.with(|r| r.borrow().is_some());
+    if n.ns == NameSpace::Data || renaming {
         return s == "->" || s.starts_with(':');
     }
     is_lex_sym(s)
@@ -847,7 +872,7 @@ pub fn ppr_lpat(p: &LPat) -> Doc {
     ppr_pat(&p.node)
 }
 
-fn pat_needs_parens(p: u8, pat: &Pat) -> bool {
+pub fn pat_needs_parens(p: u8, pat: &Pat) -> bool {
     match pat {
         Pat::NPlusK(..) => p > OP_PREC,
         Pat::Or(_) => p > TOP_PREC,

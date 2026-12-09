@@ -1,6 +1,9 @@
 //! Running hints over a module: a port of HLint's `Apply` and `Hint.All`.
 
+pub mod bracket;
+pub mod lambda;
 pub mod matching;
+pub mod naming;
 
 use crate::ast::*;
 use crate::config::{get_severity, word1, Classify, HintRule, Note, Setting, Severity};
@@ -180,11 +183,12 @@ pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Ide
         classifiers.extend(read_comment(m, c));
     }
     let name = mod_name(&m.module);
+    let env = ModEnv::new(&ctx);
     let modu_ideas = module_hints(hints, &ctx);
     let mut module_ideas = order(&name, &[], modu_ideas);
     let mut decl_ideas: Vec<Idea> = Vec::new();
     for d in &m.module.decls {
-        let ideas = decl_hints(hints, &ctx, d);
+        let ideas = decl_hints(hints, &ctx, &env, d);
         let dn: Vec<String> = crate::hs::decl_name(d).into_iter().collect();
         decl_ideas.extend(order(&name, &dn, ideas));
     }
@@ -468,12 +472,27 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
     out
 }
 
-fn decl_hints(hints: &Hints, ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
+/// Work shared by every declaration of a module.
+pub struct ModEnv {
+    pub seen_names: std::collections::HashSet<String>,
+    pub rebindable: bool,
+}
+
+impl ModEnv {
+    fn new(ctx: &Ctx) -> ModEnv {
+        ModEnv { seen_names: naming::seen_names(&ctx.m.module), rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m) }
+    }
+}
+
+fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
-    let matcher = if crate::pragmas::pragma_on("RebindableSyntax", ctx.m) { &hints.rebindable_matcher } else { &hints.matcher };
+    let matcher = if env.rebindable { &hints.rebindable_matcher } else { &hints.matcher };
     out.extend(matcher.find_ideas(ctx, d));
     for b in &hints.builtin {
         match b {
+            Builtin::Naming => out.extend(naming::naming_hint(ctx, &env.seen_names, d)),
+            Builtin::Bracket => out.extend(bracket::bracket_hint(ctx, d)),
+            Builtin::Lambda => out.extend(lambda::lambda_hint(ctx, d)),
             _ => {}
         }
     }

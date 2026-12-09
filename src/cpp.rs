@@ -1214,9 +1214,16 @@ fn parse_macro_call(ws: &[WordStyle]) -> Option<(Vec<Vec<WordStyle>>, usize)> {
     let mut args: Vec<Vec<WordStyle>> = Vec::new();
     let mut w: Vec<WordStyle> = Vec::new();
     let mut depth = 0;
-    let trim = |w: Vec<WordStyle>| -> Vec<WordStyle> {
-        let k = skip(&w, 0);
-        w[k..].to_vec()
+    // `addone`: drop the trailing whitespace of an argument
+    let trim = |mut w: Vec<WordStyle>| -> Vec<WordStyle> {
+        while let Some(WordStyle::Other(x)) = w.last() {
+            if x.chars().all(|c| c.is_whitespace()) {
+                w.pop();
+            } else {
+                break;
+            }
+        }
+        w
     };
     loop {
         match ws.get(i)? {

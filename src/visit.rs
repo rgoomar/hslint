@@ -1218,14 +1218,26 @@ pub fn walk_pat_mut<V: MutVisitor>(v: &mut V, p: &mut LPat) {
 
 pub fn walk_type_mut<V: MutVisitor>(v: &mut V, t: &mut LType) {
     match &mut t.node {
-        Type::ForAll(_, body) => v.visit_type(body),
+        Type::ForAll(tele, body) => {
+            match &mut **tele {
+                ForAllTelescope::Vis(bs) | ForAllTelescope::Invis(bs) => bndrs_mut(v, bs),
+            }
+            v.visit_type(body)
+        }
         Type::Qual(ctx, body) => {
             for c in ctx.node.iter_mut() {
                 v.visit_type(c);
             }
             v.visit_type(body);
         }
-        Type::App(a, b) | Type::AppKind(a, b) | Type::KindSig(a, b) | Type::Fun(_, a, b) | Type::Op(_, a, _, b) => {
+        Type::Fun(arr, a, b) => {
+            if let Arrow::Explicit(m) = arr {
+                v.visit_type(m);
+            }
+            v.visit_type(a);
+            v.visit_type(b);
+        }
+        Type::App(a, b) | Type::AppKind(a, b) | Type::KindSig(a, b) | Type::Op(_, a, _, b) => {
             v.visit_type(a);
             v.visit_type(b);
         }

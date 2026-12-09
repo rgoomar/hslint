@@ -9,6 +9,7 @@ pub mod freevars;
 pub mod header;
 pub mod hint;
 pub mod hs;
+pub mod hschar;
 pub mod idea;
 pub mod lexer;
 pub mod module;
