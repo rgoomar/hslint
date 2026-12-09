@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static LOUD: AtomicBool = AtomicBool::new(false);
+
+/// `--verbose`: print each phase as it is timed.
+pub fn enable_loud() {
+    LOUD.store(true, Ordering::Relaxed);
+    enable();
+}
 static TIMES: Mutex<Option<HashMap<(String, String), f64>>> = Mutex::new(None);
 
 /// Start recording timings.
@@ -31,9 +38,19 @@ pub fn timed<T>(category: &str, item: &str, f: impl FnOnce() -> T) -> T {
     if !on() {
         return f();
     }
+    let loud = LOUD.load(Ordering::Relaxed) && category != "Hint";
+    if loud {
+        use std::io::Write;
+        print!("# {} of {}... ", category, item);
+        let _ = std::io::stdout().flush();
+    }
     let start = std::time::Instant::now();
     let r = f();
-    record(category, item, start.elapsed().as_secs_f64());
+    let secs = start.elapsed().as_secs_f64();
+    record(category, item, secs);
+    if loud {
+        println!("took {}", show_duration(secs));
+    }
     r
 }
 

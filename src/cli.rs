@@ -48,6 +48,7 @@ pub struct Cmd {
     pub refactor_options: String,
     pub with_refactor: String,
     pub quiet: bool,
+    pub verbose: bool,
     pub cross: bool,
     pub find: Vec<String>,
     pub generate_md: Vec<String>,
@@ -246,6 +247,7 @@ fn set_bool(cmd: &mut Cmd, name: &str) {
         "default" => cmd.default = true,
         "refactor" => cmd.refactor = true,
         "quiet" => cmd.quiet = true,
+        "verbose" => cmd.verbose = true,
         "cross" => cmd.cross = true,
         _ => {}
     }
@@ -730,9 +732,12 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
-    if cmd.timing {
+    if cmd.verbose {
+        crate::timing::enable_loud();
+    }
+    if cmd.timing || cmd.verbose {
         crate::timing::enable();
-        crate::timing::record("Initialise", "global flags", 0.0);
+        crate::timing::timed("Initialise", "global flags", || ());
     }
     if let Some(f) = args.iter().position(|a| a == "--dump-cpp").and_then(|k| args.get(k + 1)) {
         let src = std::fs::read_to_string(f).unwrap_or_default();
@@ -835,7 +840,7 @@ pub fn run(args: Vec<String>) -> i32 {
         print!("{}", crate::timing::report());
         println!("Took {}", crate::timing::show_duration(start.elapsed().as_secs_f64()));
     }
-    if !cmd.no_exit_code && !ideas.is_empty() {
+    if INTERNAL_ERROR.load(std::sync::atomic::Ordering::Relaxed) || (!cmd.no_exit_code && !ideas.is_empty()) {
         1
     } else {
         0
@@ -881,6 +886,9 @@ fn add_git_files(mut cmd: Cmd) -> Result<Cmd, String> {
     Ok(cmd)
 }
 
+/// Set when linting a file panicked.
+static INTERNAL_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Lint the files of a command, returning the command after the settings
 /// files' arguments are applied, and the ideas to show.
 fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
@@ -916,7 +924,16 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
             .par_iter()
             .map(|f| {
                 let t = std::time::Instant::now();
-                let (r, failed) = lint_file(&flags, &settings, &hints, f);
+                // a bug on one file should not stop the others being linted
+                let linted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lint_file(&flags, &settings, &hints, f)));
+                let (r, failed) = match linted {
+                    Ok(x) => x,
+                    Err(_) => {
+                        eprintln!("hslint-rs: internal error while linting {}; please report it", f);
+                        INTERNAL_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+                        (Vec::new(), false)
+                    }
+                };
                 let r: Vec<Idea> = r.into_iter().filter(|i| keep(i)).collect();
                 if timing {
                     eprintln!("TIMING {:.3} {}", t.elapsed().as_secs_f64(), f);
