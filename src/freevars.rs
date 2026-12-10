@@ -2,9 +2,9 @@
 
 use crate::ast::*;
 use crate::hs::{expr_children, pat_children};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
-pub type VarSet = HashSet<String>;
+pub type VarSet = FxHashSet<String>;
 
 #[derive(Default, Clone, Debug)]
 pub struct Vars {
@@ -19,12 +19,12 @@ impl Vars {
         self
     }
     fn free_only(free: VarSet) -> Vars {
-        Vars { bound: VarSet::new(), free }
+        Vars { bound: VarSet::default(), free }
     }
     fn bound_one(n: &RdrName) -> Vars {
-        let mut b = VarSet::new();
+        let mut b = VarSet::default();
         b.insert(n.occ.to_string());
-        Vars { bound: b, free: VarSet::new() }
+        Vars { bound: b, free: VarSet::default() }
     }
 }
 
@@ -61,8 +61,8 @@ pub fn free_vars_expr(e: &LExpr) -> VarSet {
         Expr::Case(of_, mg) => plus(free_vars_expr(of_), all_vars_matches(&mg.alts.node).free),
         Expr::Let(binds, body) => in_free(all_vars_local_binds(binds), free_vars_expr(body)),
         Expr::Do(_, stmts, _) => {
-            let mut acc_bound = VarSet::new();
-            let mut acc_free = VarSet::new();
+            let mut acc_bound = VarSet::default();
+            let mut acc_free = VarSet::default();
             for s in &stmts.node {
                 let sv = all_vars_stmt(s);
                 let new_bound = sv.bound;
@@ -73,7 +73,7 @@ pub fn free_vars_expr(e: &LExpr) -> VarSet {
             acc_free
         }
         Expr::RecordCon(_, flds) => {
-            let mut s = VarSet::new();
+            let mut s = VarSet::default();
             for f in &flds.fields {
                 s.extend(free_vars_field(&f.node));
             }
@@ -105,9 +105,9 @@ pub fn free_vars_expr(e: &LExpr) -> VarSet {
         Expr::TypedBracket(x) => free_vars_expr(x),
         Expr::UntypedBracket(Quote::ExpBr(x, _)) => free_vars_expr(x),
         Expr::UntypedBracket(Quote::VarBr(_, n)) => [n.node.occ.to_string()].into_iter().collect(),
-        Expr::OverLabel(..) | Expr::IPVar(_) | Expr::OverLit(_) | Expr::Lit(_) => VarSet::new(),
+        Expr::OverLabel(..) | Expr::IPVar(_) | Expr::OverLit(_) | Expr::Lit(_) => VarSet::default(),
         _ => {
-            let mut s = VarSet::new();
+            let mut s = VarSet::default();
             for c in expr_children(e) {
                 s.extend(free_vars_expr(c));
             }
@@ -259,7 +259,7 @@ pub fn vars(e: &LExpr) -> VarSet {
 
 /// `vars` of a list of expressions.
 pub fn vars_list(es: &[&LExpr]) -> VarSet {
-    let mut s = VarSet::new();
+    let mut s = VarSet::default();
     for e in es {
         s.extend(free_vars_expr(e));
     }

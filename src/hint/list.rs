@@ -45,6 +45,23 @@ fn use_cons(b: bool, x: &LExpr) -> Option<Check> {
 
 /// `useList`
 fn use_list(x: &LExpr) -> Option<Check> {
+    // Fast bail-out: must start with `a : b`
+    let (c, _, _) = view_app2(x)?;
+    if var_to_str(c) != ":" {
+        return None;
+    }
+    // Check chain ends in `[]` before allocating anything
+    let mut cur = x;
+    loop {
+        if var_to_str(cur) == "[]" {
+            break;
+        }
+        let (c, _, b) = view_app2(cur)?;
+        if var_to_str(c) != ":" {
+            return None;
+        }
+        cur = b;
+    }
     fn f(first: bool, cs: &mut dyn Iterator<Item = String>, x: &LExpr) -> Option<Vec<(LExpr, (String, LExpr))>> {
         if var_to_str(x) == "[]" {
             return if first { None } else { Some(vec![]) };
@@ -82,9 +99,7 @@ fn list_exp(ctx: &Ctx, overloaded_lists: bool, b: bool, x: &LExpr, out: &mut Vec
         }
         None => {
             let ap = is_append(x);
-            for c in expr_children(x) {
-                list_exp(ctx, overloaded_lists, ap, c, out);
-            }
+            for_each_expr_child(x, |c| list_exp(ctx, overloaded_lists, ap, c, out));
         }
     }
 }
@@ -105,6 +120,22 @@ fn pat_to_str(p: &LPat) -> &str {
 
 /// `usePList`
 fn use_plist(x: &LPat) -> Option<(LPat, Vec<(String, RSpan)>, String)> {
+    // Fast bail-out: must start with `a : b`
+    let (":", args) = view_papp(x)? else { return None };
+    if args.len() != 2 {
+        return None;
+    }
+    let mut cur = args[1];
+    loop {
+        if pat_to_str(cur) == "[]" {
+            break;
+        }
+        let (":", a) = view_papp(cur)? else { return None };
+        if a.len() != 2 {
+            return None;
+        }
+        cur = a[1];
+    }
     fn f(first: bool, cs: &mut dyn Iterator<Item = String>, x: &LPat) -> Option<Vec<(LPat, (String, crate::span::Span), LPat)>> {
         if pat_to_str(x) == "[]" {
             return if first { None } else { Some(vec![]) };
@@ -137,9 +168,7 @@ fn list_pat(ctx: &Ctx, x: &LPat, out: &mut Vec<Idea>) {
             out.push(ctx.raw_idea(Severity::Suggestion, "Use list literal pattern", x.span, show_pat(x), Some(show_pat(&x2)), vec![], vec![r]));
         }
         None => {
-            for c in pat_children(x) {
-                list_pat(ctx, c, out);
-            }
+            for_each_pat_child(x, |c| list_pat(ctx, c, out));
         }
     }
 }

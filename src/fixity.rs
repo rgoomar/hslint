@@ -3,7 +3,7 @@
 
 use crate::ast::*;
 use crate::visit::{walk_expr_mut, walk_pat_mut, MutVisitor};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Assoc {
@@ -128,21 +128,46 @@ pub fn fixity_info_to_fixity(f: &FixityInfo) -> (String, Fixity) {
 }
 
 /// A fixity table: the first fixity for a name wins.
+#[derive(Clone, Debug)]
 pub struct FixityTable {
-    map: HashMap<String, Fixity>,
+    map: FxHashMap<String, Fixity>,
 }
 
 impl FixityTable {
     pub fn new(fixities: &[(String, Fixity)]) -> FixityTable {
         let src: Vec<(String, Fixity)> = if fixities.is_empty() { base_fixities() } else { fixities.to_vec() };
-        let mut map = HashMap::with_capacity(src.len());
+        let mut map = FxHashMap::with_capacity_and_hasher(src.len(), Default::default());
         for (n, f) in src {
             map.entry(n).or_insert(f);
         }
         FixityTable { map }
     }
+    #[inline]
     pub fn lookup(&self, name: &str) -> Fixity {
         *self.map.get(name).unwrap_or(&DEFAULT_FIXITY)
+    }
+}
+
+/// Lookup combining module-local fixity declarations (checked first) with a
+/// shared pre-built `FixityTable` — zero HashMap rebuilding per file.
+pub struct FixityLookup<'a> {
+    local: &'a [(String, Fixity)],
+    base: &'a FixityTable,
+}
+
+impl<'a> FixityLookup<'a> {
+    #[inline]
+    pub fn new(local: &'a [(String, Fixity)], base: &'a FixityTable) -> Self {
+        Self { local, base }
+    }
+    #[inline]
+    pub fn lookup(&self, name: &str) -> Fixity {
+        for (n, f) in self.local {
+            if n == name {
+                return *f;
+            }
+        }
+        self.base.lookup(name)
     }
 }
 
@@ -173,14 +198,14 @@ fn compare_fixity(f1: Fixity, f2: Fixity) -> (bool, bool) {
     }
 }
 
-fn op_fixity(table: &FixityTable, op: &LExpr) -> Fixity {
+fn op_fixity(table: &FixityLookup<'_>, op: &LExpr) -> Fixity {
     match &op.node {
         Expr::Var(n) => table.lookup(&n.node.occ),
         _ => DEFAULT_FIXITY,
     }
 }
 
-fn mk_op_app(table: &FixityTable, span: crate::span::Span, e1: LExpr, op2: LExpr, fix2: Fixity, e2: LExpr) -> LExpr {
+fn mk_op_app(table: &FixityLookup<'_>, span: crate::span::Span, e1: LExpr, op2: LExpr, fix2: Fixity, e2: LExpr) -> LExpr {
     match e1.node {
         Expr::OpApp(e11, op1, e12) => {
             let (nofix, assoc_right) = compare_fixity(op_fixity(table, &op1), fix2);
@@ -209,7 +234,7 @@ fn mk_op_app(table: &FixityTable, span: crate::span::Span, e1: LExpr, op2: LExpr
     }
 }
 
-fn mk_con_op_pat(table: &FixityTable, op2: LName, fix2: Fixity, p1: LPat, p2: LPat) -> Pat {
+fn mk_con_op_pat(table: &FixityLookup<'_>, op2: LName, fix2: Fixity, p1: LPat, p2: LPat) -> Pat {
     match p1.node {
         Pat::Con(op1, ConPatDetails::Infix(p11, p12)) => {
             let fix1 = table.lookup(&op1.node.occ);
@@ -233,7 +258,7 @@ fn mk_con_op_pat(table: &FixityTable, op2: LName, fix2: Fixity, p1: LPat, p2: LP
 }
 
 struct ExpFix<'a> {
-    table: &'a FixityTable,
+    table: &'a FixityLookup<'a>,
 }
 
 impl<'a> MutVisitor for ExpFix<'a> {
@@ -251,7 +276,7 @@ impl<'a> MutVisitor for ExpFix<'a> {
 }
 
 struct PatFix<'a> {
-    table: &'a FixityTable,
+    table: &'a FixityLookup<'a>,
 }
 
 impl<'a> MutVisitor for PatFix<'a> {
@@ -269,26 +294,33 @@ impl<'a> MutVisitor for PatFix<'a> {
 
 /// Re-associate operators in expressions, then in patterns.
 pub fn apply_fixities_module(table: &FixityTable, m: &mut Module) {
-    let mut ef = ExpFix { table };
+    apply_fixities_module_with_local(&[], table, m);
+}
+
+pub fn apply_fixities_module_with_local(local: &[(String, Fixity)], base: &FixityTable, m: &mut Module) {
+    let lookup = FixityLookup::new(local, base);
+    let mut ef = ExpFix { table: &lookup };
     for d in m.decls.iter_mut() {
         ef.visit_decl(d);
     }
-    let mut pf = PatFix { table };
+    let mut pf = PatFix { table: &lookup };
     for d in m.decls.iter_mut() {
         pf.visit_decl(d);
     }
 }
 
 pub fn apply_fixities_expr(table: &FixityTable, e: &mut LExpr) {
-    let mut ef = ExpFix { table };
+    let lookup = FixityLookup::new(&[], table);
+    let mut ef = ExpFix { table: &lookup };
     ef.visit_expr(e);
-    let mut pf = PatFix { table };
+    let mut pf = PatFix { table: &lookup };
     pf.visit_expr(e);
 }
 
 pub fn apply_fixities_decl(table: &FixityTable, d: &mut LDecl) {
-    let mut ef = ExpFix { table };
+    let lookup = FixityLookup::new(&[], table);
+    let mut ef = ExpFix { table: &lookup };
     ef.visit_decl(d);
-    let mut pf = PatFix { table };
+    let mut pf = PatFix { table: &lookup };
     pf.visit_decl(d);
 }

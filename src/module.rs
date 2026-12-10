@@ -4,7 +4,7 @@
 use crate::ast::Module;
 use crate::cpp::{run_cpp, CppOptions};
 use crate::exts::{Ext, ExtFlags, ExtSet};
-use crate::fixity::{apply_fixities_module, fixities_from_module, Fixity, FixityTable};
+use crate::fixity::{apply_fixities_module_with_local, fixities_from_module, Fixity, FixityTable};
 use crate::header::{file_flags_at, BaseFlags};
 use crate::lexer::Comment;
 use crate::parser;
@@ -22,6 +22,7 @@ pub struct ParseFlags {
     pub base: BaseFlags,
     /// Fixities, earlier ones winning.
     pub fixities: Vec<(String, Fixity)>,
+    pub fixity_table: FixityTable,
 }
 
 /// A parsed module with everything the hints need.
@@ -211,9 +212,8 @@ fn read_pragmas(base: &BaseFlags, file: &str, src: &str) -> Result<crate::header
 pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<ModuleEx, ParseFailure> {
     let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let mut ff = read_pragmas(&flags.base, file, src)?;
-    let mut text = src.to_string();
-    if ff.exts.has(Ext::Cpp) {
-        text = match &flags.cpp {
+    let pre_owned: Option<String> = if ff.exts.has(Ext::Cpp) {
+        let out = match &flags.cpp {
             CppMode::Simple => {
                 let mut out = String::with_capacity(src.len());
                 for (i, l) in src.split('\n').enumerate() {
@@ -245,36 +245,37 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
                 }
             },
         };
-        ff = read_pragmas(&flags.base, file, &text)?;
-    }
-    // `takeExtension file == ".lhs"`; the error context shows the text
-    // before unlit
-    let pre = text;
-    let text = if file.ends_with(".lhs") {
-        match crate::unlit::unlit(file, &pre) {
-            Ok(t) => t,
+        ff = read_pragmas(&flags.base, file, &out)?;
+        Some(out)
+    } else {
+        None
+    };
+    let pre: &str = pre_owned.as_deref().unwrap_or(src);
+    let unlit_owned: Option<String> = if file.ends_with(".lhs") {
+        match crate::unlit::unlit(file, pre) {
+            Ok(t) => Some(t),
             Err(msg) => {
                 return Err(ParseFailure {
                     file: file.to_string(),
                     loc: Loc::new(1, 1),
                     end: Loc::new(1, 1),
-                    context: error_context(1, &pre),
+                    context: error_context(1, pre),
                     msg,
                     fatal: true,
                 });
             }
         }
     } else {
-        pre.clone()
+        None
     };
-    match parser::parse_module(&text, file, ff.exts) {
+    let text_ref: &str = unlit_owned.as_deref().unwrap_or(pre);
+    match parser::parse_module(text_ref, file, ff.exts) {
         Ok(pm) => {
             let mut module = pm.module;
             crate::annotate::annotate_module(&mut module, &pm.comments);
-            let mut fixes = fixities_from_module(&module);
-            fixes.extend(flags.fixities.iter().cloned());
-            let table = FixityTable::new(&fixes);
-            apply_fixities_module(&table, &mut module);
+            let fixes = fixities_from_module(&module);
+            apply_fixities_module_with_local(&fixes, &flags.fixity_table, &mut module);
+            let source = unlit_owned.or(pre_owned).unwrap_or_else(|| src.to_string());
             Ok(ModuleEx {
                 module,
                 comments: pm.comments,
@@ -282,13 +283,13 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
                 exts: ff.exts,
                 ext_flags: ff.flags,
                 configured: flags.base.enabled.clone(),
-                source: text,
+                source,
             })
         }
         Err((e, efile)) => {
             let line = e.span.sl;
             let msg = ghc_error(&efile, e.span.sl, e.span.sc, e.code, &e.msg);
-            Err(ParseFailure { file: efile, loc: e.span.start(), end: e.span.end(), context: error_context(line, &pre), msg, fatal: false })
+            Err(ParseFailure { file: efile, loc: e.span.start(), end: e.span.end(), context: error_context(line, pre), msg, fatal: false })
         }
     }
 }

@@ -9,6 +9,10 @@ use crate::span::Str;
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     pub imports: std::sync::Arc<Vec<ImportDecl>>,
+    /// True iff `imports` contains an unqualified `import Prelude` with no
+    /// import/hiding list, in which case `"Prelude"` is always in
+    /// `poss_modules(self, x)` for any non-special unqualified `x`.
+    has_open_prelude: bool,
 }
 
 fn simple_import(m: &str) -> ImportDecl {
@@ -24,28 +28,43 @@ fn simple_import(m: &str) -> ImportDecl {
     }
 }
 
+fn check_open_prelude(imports: &[ImportDecl]) -> bool {
+    imports.iter().any(|i| i.module.node == "Prelude" && i.qualified == ImportQualified::Not && i.list.is_none())
+}
+
 impl Scope {
     /// `scopeCreate`
     pub fn create(imports: &[LImportDecl]) -> Scope {
-        let res: Vec<ImportDecl> =
-            imports.iter().filter(|i| !matches!(&i.node.pkg_qual, Some((_, p)) if p == "hint")).map(|i| i.node.clone()).collect();
-        let mut out = Vec::with_capacity(res.len() + 1);
-        if !res.iter().any(|i| i.module.node == "Prelude") {
-            out.push(simple_import("Prelude"));
+        let mut out = Vec::with_capacity(imports.len() + 1);
+        let mut has_prelude = false;
+        for i in imports {
+            if matches!(&i.node.pkg_qual, Some((_, p)) if p == "hint") {
+                continue;
+            }
+            if i.node.module.node == "Prelude" {
+                has_prelude = true;
+            }
+            out.push(i.node.clone());
         }
-        out.extend(res);
-        Scope { imports: std::sync::Arc::new(out) }
+        if !has_prelude {
+            out.insert(0, simple_import("Prelude"));
+        }
+        let has_open_prelude = check_open_prelude(&out);
+        Scope { imports: std::sync::Arc::new(out), has_open_prelude }
     }
 
     pub fn from_decls(imports: Vec<ImportDecl>) -> Scope {
-        Scope { imports: std::sync::Arc::new(imports) }
+        let has_open_prelude = check_open_prelude(&imports);
+        Scope { imports: std::sync::Arc::new(imports), has_open_prelude }
     }
 
     pub fn append(&mut self, o: &Scope) {
         std::sync::Arc::make_mut(&mut self.imports).extend(o.imports.iter().cloned());
+        self.has_open_prelude |= o.has_open_prelude;
     }
 }
 
+#[inline]
 pub fn is_special(n: &RdrName) -> bool {
     n.exact
 }
@@ -57,26 +76,25 @@ enum IsImported {
     NotImported,
 }
 
+#[inline]
 fn unwrap_name(w: &IEWrappedName) -> &str {
     &w.name().node.occ
 }
 
 /// `possImport`: could the name come from this import?
+#[inline]
 fn poss_import(i: &ImportDecl, n: &RdrName) -> IsImported {
-    poss_import_(i, n, false)
-}
-
-/// `as_unqualified`: treat the import as not qualified, as HLint does by
-/// rewriting the import before recursing.
-fn poss_import_(i: &ImportDecl, n: &RdrName, as_unqualified: bool) -> IsImported {
     if is_special(n) {
         return IsImported::NotImported;
     }
-    match &n.qual {
+    poss_import_raw(i, n.qual.as_deref(), n.occ.as_str(), false)
+}
+
+fn poss_import_raw(i: &ImportDecl, qual: Option<&str>, tag: &str, as_unqualified: bool) -> IsImported {
+    match qual {
         Some(m) => {
-            let matches_mod = i.module.node == *m || i.as_.as_ref().map(|a| a.node == *m).unwrap_or(false);
-            let un = RdrName { qual: None, occ: n.occ.clone(), ns: n.ns, exact: false };
-            if matches_mod && poss_import_(i, &un, true) != IsImported::NotImported {
+            let matches_mod = i.module.node.as_str() == m || i.as_.as_ref().is_some_and(|a| a.node.as_str() == m);
+            if matches_mod && poss_import_raw(i, None, tag, true) != IsImported::NotImported {
                 IsImported::Imported
             } else {
                 IsImported::NotImported
@@ -90,29 +108,31 @@ fn poss_import_(i: &ImportDecl, n: &RdrName, as_unqualified: bool) -> IsImported
                 None => IsImported::PossiblyImported,
                 Some((kind, xs)) => {
                     let hide = *kind == ImportListKind::EverythingBut;
-                    let tag: &str = &n.occ;
                     let mut any_true = false;
                     let mut any_none = false;
                     for x in xs.node.iter() {
-                        let m = match &x.node {
-                            IE::Var(y) => Some(tag == unwrap_name(&y.node)),
-                            IE::ThingAbs(y) => Some(tag == unwrap_name(&y.node)),
+                        match &x.node {
+                            IE::Var(y) | IE::ThingAbs(y) => {
+                                if tag == unwrap_name(&y.node) {
+                                    any_true = true;
+                                    break;
+                                }
+                            }
                             IE::ThingAll(y) => {
                                 if tag == unwrap_name(&y.node) {
-                                    Some(true)
+                                    any_true = true;
+                                    break;
                                 } else {
-                                    None
+                                    any_none = true;
                                 }
                             }
                             IE::ThingWith(y, _, ys) => {
-                                Some(tag == unwrap_name(&y.node) || ys.iter().any(|z| tag == unwrap_name(&z.node)))
+                                if tag == unwrap_name(&y.node) || ys.iter().any(|z| tag == unwrap_name(&z.node)) {
+                                    any_true = true;
+                                    break;
+                                }
                             }
-                            IE::Module(_) => Some(false),
-                        };
-                        match m {
-                            Some(true) => any_true = true,
-                            None => any_none = true,
-                            _ => {}
+                            IE::Module(_) => {}
                         }
                     }
                     if hide {
@@ -133,32 +153,33 @@ fn poss_import_(i: &ImportDecl, n: &RdrName, as_unqualified: bool) -> IsImported
 /// `possModules`: which modules a name could come from. Prelude is added
 /// unless we are certain.
 pub fn poss_modules(scope: &Scope, x: &RdrName) -> Vec<Str> {
-    let res0: Vec<(Str, bool)> = scope
-        .imports
-        .iter()
-        .filter_map(|i| {
-            let r = poss_import(i, x);
-            if r != IsImported::NotImported { Some((i.module.node.clone(), r == IsImported::Imported)) } else { None }
-        })
-        .collect();
-    let res: Vec<(Str, bool)> = if is_special(x) {
-        vec![(Str::from(""), true)]
-    } else if let Some(m) = &x.qual {
-        let mut v = Vec::new();
-        if res0.is_empty() {
-            v.push((m.clone(), true));
-        }
-        v.extend(res0);
-        v
-    } else {
-        res0
-    };
-    let prelude = Str::from("Prelude");
-    let mut out = Vec::new();
-    if !res.iter().any(|(m, _)| *m == prelude) && !res.iter().any(|(_, b)| *b) {
-        out.push(prelude);
+    if is_special(x) {
+        return vec![Str::from("")];
     }
-    out.extend(res.into_iter().map(|x| x.0));
+    let mut out: Vec<Str> = Vec::new();
+    let mut any_certain = false;
+    let mut has_prelude = false;
+    for i in scope.imports.iter() {
+        let r = poss_import_raw(i, x.qual.as_deref(), x.occ.as_str(), false);
+        if r != IsImported::NotImported {
+            if r == IsImported::Imported {
+                any_certain = true;
+            }
+            if i.module.node == "Prelude" {
+                has_prelude = true;
+            }
+            out.push(i.module.node.clone());
+        }
+    }
+    if let Some(m) = &x.qual {
+        if out.is_empty() {
+            out.push(m.clone());
+            any_certain = true;
+        }
+    }
+    if !has_prelude && !any_certain {
+        out.insert(0, Str::from("Prelude"));
+    }
     out
 }
 
@@ -168,6 +189,7 @@ pub fn imported_unqualified(scope: &Scope, x: &RdrName) -> Vec<Str> {
 }
 
 /// `scopeMatch`: could two names in two scopes refer to the same thing?
+#[inline]
 pub fn scope_match(a: &Scope, x: &RdrName, b: &Scope, y: &RdrName) -> bool {
     if is_special(x) && is_special(y) {
         return x.occ == y.occ;
@@ -178,6 +200,14 @@ pub fn scope_match(a: &Scope, x: &RdrName, b: &Scope, y: &RdrName) -> bool {
     if x.occ != y.occ {
         return false;
     }
+    // Fast path: two unqualified names when both scopes have an open `import Prelude`.
+    if x.qual.is_none() && y.qual.is_none() && a.has_open_prelude && b.has_open_prelude {
+        return true;
+    }
+    scope_match_slow(a, x, b, y)
+}
+
+fn scope_match_slow(a: &Scope, x: &RdrName, b: &Scope, y: &RdrName) -> bool {
     let pa = poss_modules(a, x);
     let pb = poss_modules(b, y);
     pa.iter().any(|m| pb.contains(m))

@@ -295,6 +295,33 @@ impl<'a> Visitor<'a> for CollectExprs<'a> {
     }
 }
 
+/// Visit each direct sub-expression child of `e` in `Data` order without allocating.
+#[inline]
+pub fn for_each_expr_child<'a>(e: &'a LExpr, mut f: impl FnMut(&'a LExpr)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LExpr)> Visitor<'a> for V<F> {
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            (self.0)(e);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_expr(&mut v, e);
+}
+
+/// Visit `e` and all its sub-expressions in pre-order without allocating.
+#[inline]
+pub fn visit_universe_expr<'a>(e: &'a LExpr, mut f: impl FnMut(&'a LExpr)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LExpr)> Visitor<'a> for V<F> {
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            (self.0)(e);
+            visit::walk_expr(self, e);
+        }
+    }
+    let mut v = V(&mut f);
+    v.visit_expr(e);
+}
+
 /// `children` of an expression: the maximal proper sub-expressions, in
 /// `Data` order.
 pub fn expr_children(e: &LExpr) -> Vec<&LExpr> {
@@ -313,33 +340,34 @@ pub fn decl_exprs(d: &LDecl) -> Vec<&LExpr> {
 /// `universe` of an expression: itself and all sub-expressions, pre-order.
 pub fn universe_expr(e: &LExpr) -> Vec<&LExpr> {
     let mut out = Vec::new();
-    fn go<'a>(e: &'a LExpr, out: &mut Vec<&'a LExpr>) {
-        out.push(e);
-        for c in expr_children(e) {
-            go(c, out);
-        }
-    }
-    go(e, &mut out);
+    visit_universe_expr(e, |x| out.push(x));
     out
 }
 
 /// `universeBi decl :: [LHsExpr]`
 pub fn universe_decl_exprs(d: &LDecl) -> Vec<&LExpr> {
-    let mut out = Vec::new();
-    for e in decl_exprs(d) {
-        out.extend(universe_expr(e));
+    struct U<'a>(Vec<&'a LExpr>);
+    impl<'a> Visitor<'a> for U<'a> {
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            self.0.push(e);
+            visit::walk_expr(self, e);
+        }
     }
-    out
+    let mut u = U(Vec::new());
+    visit::walk_decl(&mut u, d);
+    u.0
 }
 
 /// `universeParentExp`: every expression with its parent and index.
 pub fn universe_parent_exprs<'a>(roots: Vec<&'a LExpr>) -> Vec<(Option<(usize, &'a LExpr)>, &'a LExpr)> {
     let mut out = Vec::new();
     fn go<'a>(p: &'a LExpr, out: &mut Vec<(Option<(usize, &'a LExpr)>, &'a LExpr)>) {
-        for (i, c) in expr_children(p).into_iter().enumerate() {
+        let mut i = 0;
+        for_each_expr_child(p, |c| {
             out.push((Some((i, p)), c));
+            i += 1;
             go(c, out);
-        }
+        });
     }
     for r in roots {
         out.push((None, r));
@@ -357,6 +385,18 @@ impl<'a> Visitor<'a> for CollectPats<'a> {
     }
 }
 
+#[inline]
+pub fn for_each_pat_child<'a>(p: &'a LPat, mut f: impl FnMut(&'a LPat)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LPat)> Visitor<'a> for V<F> {
+        fn visit_pat(&mut self, p: &'a LPat) {
+            (self.0)(p);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_pat(&mut v, p);
+}
+
 pub fn pat_children(p: &LPat) -> Vec<&LPat> {
     let mut c = CollectPats { out: Vec::new() };
     visit::walk_pat(&mut c, p);
@@ -370,15 +410,16 @@ pub fn decl_pats(d: &LDecl) -> Vec<&LPat> {
 }
 
 pub fn universe_pat(p: &LPat) -> Vec<&LPat> {
-    let mut out = Vec::new();
-    fn go<'a>(p: &'a LPat, out: &mut Vec<&'a LPat>) {
-        out.push(p);
-        for c in pat_children(p) {
-            go(c, out);
+    struct U<'a>(Vec<&'a LPat>);
+    impl<'a> Visitor<'a> for U<'a> {
+        fn visit_pat(&mut self, p: &'a LPat) {
+            self.0.push(p);
+            visit::walk_pat(self, p);
         }
     }
-    go(p, &mut out);
-    out
+    let mut u = U(Vec::new());
+    u.visit_pat(p);
+    u.0
 }
 
 struct CollectTypes<'a> {
@@ -388,6 +429,18 @@ impl<'a> Visitor<'a> for CollectTypes<'a> {
     fn visit_type(&mut self, t: &'a LType) {
         self.out.push(t);
     }
+}
+
+#[inline]
+pub fn for_each_type_child<'a>(t: &'a LType, mut f: impl FnMut(&'a LType)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LType)> Visitor<'a> for V<F> {
+        fn visit_type(&mut self, t: &'a LType) {
+            (self.0)(t);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_type(&mut v, t);
 }
 
 pub fn type_children(t: &LType) -> Vec<&LType> {
@@ -403,15 +456,16 @@ pub fn decl_types(d: &LDecl) -> Vec<&LType> {
 }
 
 pub fn universe_type(t: &LType) -> Vec<&LType> {
-    let mut out = Vec::new();
-    fn go<'a>(t: &'a LType, out: &mut Vec<&'a LType>) {
-        out.push(t);
-        for c in type_children(t) {
-            go(c, out);
+    struct U<'a>(Vec<&'a LType>);
+    impl<'a> Visitor<'a> for U<'a> {
+        fn visit_type(&mut self, t: &'a LType) {
+            self.0.push(t);
+            visit::walk_type(self, t);
         }
     }
-    go(t, &mut out);
-    out
+    let mut u = U(Vec::new());
+    u.visit_type(t);
+    u.0
 }
 
 struct CollectNames<'a> {
@@ -432,10 +486,8 @@ pub fn decl_names(d: &LDecl) -> Vec<&LName> {
 
 pub fn expr_names(e: &LExpr) -> Vec<&LName> {
     let mut c = CollectNames { out: Vec::new() };
-    c.visit_expr(e);
-    let mut c2 = CollectNames { out: Vec::new() };
-    visit::walk_expr(&mut c2, e);
-    c2.out
+    visit::walk_expr(&mut c, e);
+    c.out
 }
 
 // ---------------------------------------------------------------------

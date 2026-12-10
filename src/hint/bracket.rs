@@ -14,7 +14,7 @@ trait Br: Sized + Clone {
     fn rem_paren(&self) -> Option<&Self>;
     fn is_atom(&self) -> bool;
     fn need_bracket(i: usize, parent: &Self, child: &Self) -> bool;
-    fn children(&self) -> Vec<&Self>;
+    fn for_each_child<'a>(&'a self, f: impl FnMut(usize, &'a Self));
     fn replace_child(&self, i: usize, x: &Self) -> Self;
     fn show(&self) -> String;
     fn pretty(&self) -> String {
@@ -29,11 +29,31 @@ trait Br: Sized + Clone {
 struct HasSplicePat(bool);
 impl<'a> Visitor<'a> for HasSplicePat {
     fn visit_pat(&mut self, p: &'a LPat) {
+        if self.0 {
+            return;
+        }
         if matches!(p.node, Pat::Splice(_)) {
             self.0 = true;
+            return;
         }
         walk_pat(self, p)
     }
+    fn visit_expr(&mut self, e: &'a LExpr) {
+        if !self.0 {
+            walk_expr(self, e)
+        }
+    }
+    fn visit_type(&mut self, t: &'a LType) {
+        if !self.0 {
+            walk_type(self, t)
+        }
+    }
+}
+
+fn decl_has_splice_pat(d: &LDecl) -> bool {
+    let mut v = HasSplicePat(false);
+    v.visit_decl(d);
+    v.0
 }
 
 struct NthPat<'x> {
@@ -65,17 +85,25 @@ impl<'x> MutVisitor for NthType<'x> {
 }
 
 impl Br for LExpr {
+    #[inline]
     fn rem_paren(&self) -> Option<&Self> {
         rem_paren(self)
     }
+    #[inline]
     fn is_atom(&self) -> bool {
         is_atom(self)
     }
+    #[inline]
     fn need_bracket(i: usize, parent: &Self, child: &Self) -> bool {
         need_bracket(i, parent, child)
     }
-    fn children(&self) -> Vec<&Self> {
-        expr_children(self)
+    #[inline]
+    fn for_each_child<'a>(&'a self, mut f: impl FnMut(usize, &'a Self)) {
+        let mut i = 0;
+        for_each_expr_child(self, |c| {
+            f(i, c);
+            i += 1;
+        });
     }
     fn replace_child(&self, i: usize, x: &Self) -> Self {
         let mut e = self.clone();
@@ -98,6 +126,7 @@ impl Br for LExpr {
     fn span(&self) -> Span {
         self.span
     }
+    #[inline]
     fn is_partial_atom(parent: Option<&Self>, x: &Self) -> bool {
         if matches!(x.node, Expr::UntypedSplice(Splice::Expr(_))) {
             return true;
@@ -117,20 +146,28 @@ impl Br for LExpr {
 }
 
 impl Br for LPat {
+    #[inline]
     fn rem_paren(&self) -> Option<&Self> {
         match &self.node {
             Pat::Par(x) => Some(x),
             _ => None,
         }
     }
+    #[inline]
     fn is_atom(&self) -> bool {
         pat_is_atom(self)
     }
+    #[inline]
     fn need_bracket(_: usize, parent: &Self, child: &Self) -> bool {
         pat_need_bracket(parent, child)
     }
-    fn children(&self) -> Vec<&Self> {
-        pat_children(self)
+    #[inline]
+    fn for_each_child<'a>(&'a self, mut f: impl FnMut(usize, &'a Self)) {
+        let mut i = 0;
+        for_each_pat_child(self, |c| {
+            f(i, c);
+            i += 1;
+        });
     }
     fn replace_child(&self, i: usize, x: &Self) -> Self {
         let mut p = self.clone();
@@ -147,6 +184,7 @@ impl Br for LPat {
     fn span(&self) -> Span {
         self.span
     }
+    #[inline]
     fn is_partial_atom(_: Option<&Self>, _: &Self) -> bool {
         false
     }
@@ -158,20 +196,28 @@ impl Br for LPat {
 }
 
 impl Br for LType {
+    #[inline]
     fn rem_paren(&self) -> Option<&Self> {
         match &self.node {
             Type::Par(x) => Some(x),
             _ => None,
         }
     }
+    #[inline]
     fn is_atom(&self) -> bool {
         type_is_atom(self)
     }
+    #[inline]
     fn need_bracket(_: usize, parent: &Self, child: &Self) -> bool {
         type_need_bracket(parent, child)
     }
-    fn children(&self) -> Vec<&Self> {
-        type_children(self)
+    #[inline]
+    fn for_each_child<'a>(&'a self, mut f: impl FnMut(usize, &'a Self)) {
+        let mut i = 0;
+        for_each_type_child(self, |c| {
+            f(i, c);
+            i += 1;
+        });
     }
     fn replace_child(&self, i: usize, x: &Self) -> Self {
         let mut t = self.clone();
@@ -188,6 +234,7 @@ impl Br for LType {
     fn span(&self) -> Span {
         self.span
     }
+    #[inline]
     fn is_partial_atom(_: Option<&Self>, _: &Self) -> bool {
         false
     }
@@ -199,6 +246,7 @@ impl Br for LType {
 }
 
 /// `remParens'`: remove all the brackets, if there is at least one.
+#[inline]
 fn rem_parens<T: Br>(x: &T) -> Option<&T> {
     let mut cur = x.rem_paren()?;
     while let Some(y) = cur.rem_paren() {
@@ -211,15 +259,19 @@ fn replace_x<T: Br>(o: &T, x: &T) -> Refactoring {
     Refactoring::Replace { rtype: T::rtype(), pos: rspan(o.span()), subts: vec![("x".to_string(), rspan(x.span()))], orig: "x".to_string() }
 }
 
-struct Bracket<'c, 'a> {
+struct Bracket<'c, 'a, 'd> {
     ctx: &'c Ctx<'a>,
+    decl: &'d LDecl,
+    /// Cached `decl_has_splice_pat(decl)`, computed lazily only when a
+    /// non-atomic redundant bracket is found.
+    decl_splice: &'d mut Option<bool>,
     root: bool,
-    out: Vec<Idea>,
+    out: &'d mut Vec<Idea>,
 }
 
 const MSG: &str = "Redundant bracket";
 
-impl<'c, 'a> Bracket<'c, 'a> {
+impl<'c, 'a, 'd> Bracket<'c, 'a, 'd> {
     fn idea<T: Br>(&mut self, sev: Severity, o: &T, x: &T) {
         if !self.ctx.wanted(sev, MSG) {
             return;
@@ -229,7 +281,7 @@ impl<'c, 'a> Bracket<'c, 'a> {
         self.out.push(i);
     }
 
-    fn f<T: Br>(&mut self, parent: Option<(usize, &T)>, o: &T) {
+    fn f<T: Br>(&mut self, parent: Option<(usize, &T, &mut Option<String>)>, o: &T) {
         match parent {
             None => {
                 if let Some(x) = rem_parens(o) {
@@ -241,22 +293,26 @@ impl<'c, 'a> Bracket<'c, 'a> {
                     }
                 }
             }
-            Some((i, p)) => {
+            Some((i, p, p_pretty)) => {
                 if let Some(x) = rem_parens(o) {
                     if x.is_atom() && !T::is_partial_atom(Some(p), x) {
                         self.idea(Severity::Warning, o, x);
                         self.g(x);
                         return;
                     }
-                    if !T::need_bracket(i, p, x) && !T::is_partial_atom(Some(p), x) && !p.has_splice_pat() {
-                        if self.ctx.wanted(Severity::Suggestion, MSG) {
-                            let r = replace_x(o, x);
-                            let to = p.replace_child(i, x).pretty();
-                            let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), p.pretty(), Some(to), vec![], vec![r]);
-                            self.out.push(idea);
+                    if !T::need_bracket(i, p, x) && !T::is_partial_atom(Some(p), x) {
+                        let has_sp = *self.decl_splice.get_or_insert_with(|| decl_has_splice_pat(self.decl));
+                        if !has_sp || !p.has_splice_pat() {
+                            if self.ctx.wanted(Severity::Suggestion, MSG) {
+                                let r = replace_x(o, x);
+                                let from = p_pretty.get_or_insert_with(|| p.pretty()).clone();
+                                let to = p.replace_child(i, x).pretty();
+                                let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), from, Some(to), vec![], vec![r]);
+                                self.out.push(idea);
+                            }
+                            self.g(x);
+                            return;
                         }
-                        self.g(x);
-                        return;
                     }
                 }
             }
@@ -265,9 +321,10 @@ impl<'c, 'a> Bracket<'c, 'a> {
     }
 
     fn g<T: Br>(&mut self, o: &T) {
-        for (i, c) in o.children().into_iter().enumerate() {
-            self.f(Some((i, o)), c);
-        }
+        let mut p_pretty: Option<String> = None;
+        o.for_each_child(|i, c| {
+            self.f(Some((i, o, &mut p_pretty)), c);
+        });
     }
 }
 
@@ -280,81 +337,91 @@ fn suggest(ctx: &Ctx, hint: &str, x: &LExpr, y: &LExpr, r: Refactoring) -> Optio
 
 /// `dollar`
 fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
-    for x in universe_expr(root) {
-        if let Expr::OpApp(a, d, b) = &x.node {
-            if is_dol(d) {
-                let y = app((**a).clone(), (**b).clone());
-                if !need_bracket(0, &y, a) && !need_bracket(1, &y, b) && !<LExpr as Br>::is_partial_atom(Some(x), b) {
+    visit_universe_expr(root, |x| {
+        match &x.node {
+            Expr::OpApp(a, d, b) => {
+                // Redundant $: `need_bracket(0, App, a)` is `!is_atom(a) && !is_app(a)`,
+                // `need_bracket(1, App, b)` is `!is_atom(b)`.
+                if is_dol(d)
+                    && (is_atom(a) || is_app(a))
+                    && is_atom(b)
+                    && !<LExpr as Br>::is_partial_atom(Some(x), b)
+                    && ctx.wanted(Severity::Suggestion, "Redundant $")
+                {
+                    let y = app((**a).clone(), (**b).clone());
                     let r = Refactoring::Replace {
                         rtype: RType::Expr,
                         pos: rspan(x.span),
                         subts: vec![("a".into(), rspan(a.span)), ("b".into(), rspan(b.span))],
                         orig: "a b".into(),
                     };
-                    if let Some(mut i) = suggest(ctx, "Redundant $", x, &y, r) {
-                        i.span = ctx.ispan(d.span);
-                        out.push(i);
+                    let mut i = ctx.raw_idea(Severity::Suggestion, "Redundant $", x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
+                    i.span = ctx.ispan(d.span);
+                    out.push(i);
+                }
+                for (which, e) in [(1, b), (0, a)] {
+                    if let Expr::Par(inner) = &e.node {
+                        if let Expr::OpApp(a1, op1, a2) = &inner.node {
+                            if is_dol(op1)
+                                && (is_var(a1) || is_app(a1) || is_par(a1))
+                                && !is_atom(a2)
+                                && var_to_str(a1) != "select"
+                                && ctx.wanted(Severity::Suggestion, "Move brackets to avoid $")
+                            {
+                                let y = app((**a1).clone(), add_paren((**a2).clone()));
+                                let ty = if which == 1 {
+                                    Located::new(x.span, Expr::OpApp(a.clone(), d.clone(), bx(y)))
+                                } else {
+                                    Located::new(x.span, Expr::OpApp(bx(y), d.clone(), b.clone()))
+                                };
+                                let r = Refactoring::Replace {
+                                    rtype: RType::Expr,
+                                    pos: rspan(e.span),
+                                    subts: vec![("a".into(), rspan(a1.span)), ("b".into(), rspan(a2.span))],
+                                    orig: "a (b)".into(),
+                                };
+                                out.extend(suggest(ctx, "Move brackets to avoid $", x, &ty, r));
+                            }
+                        }
                     }
                 }
-            }
-        }
-        if let Expr::OpApp(lhs, op, rhs) = &x.node {
-            for (which, e) in [(1, rhs), (0, lhs)] {
-                if let Expr::Par(inner) = &e.node {
-                    if let Expr::OpApp(a1, op1, a2) = &inner.node {
-                        if is_dol(op1) && (is_var(a1) || is_app(a1) || is_par(a1)) && !is_atom(a2) && var_to_str(a1) != "select" {
-                            let y = app((**a1).clone(), add_paren((**a2).clone()));
-                            let ty = if which == 1 {
-                                Located::new(x.span, Expr::OpApp(lhs.clone(), op.clone(), bx(y)))
-                            } else {
-                                Located::new(x.span, Expr::OpApp(bx(y), op.clone(), rhs.clone()))
-                            };
+                if let Expr::Par(o1) = &a.node {
+                    if let Expr::OpApp(_, dot, _) = &o1.node {
+                        if is_dot(dot) && var_to_str(d) == "<$>" && ctx.wanted(Severity::Suggestion, "Redundant bracket") {
+                            let y = op_app((**o1).clone(), (**d).clone(), (**b).clone());
                             let r = Refactoring::Replace {
                                 rtype: RType::Expr,
-                                pos: rspan(e.span),
-                                subts: vec![("a".into(), rspan(a1.span)), ("b".into(), rspan(a2.span))],
-                                orig: "a (b)".into(),
+                                pos: rspan(a.span),
+                                subts: vec![("a".into(), rspan(o1.span))],
+                                orig: "a".into(),
                             };
-                            out.extend(suggest(ctx, "Move brackets to avoid $", x, &ty, r));
+                            if let Some(mut i) = suggest(ctx, "Redundant bracket", x, &y, r) {
+                                i.span = ctx.ispan(a.span);
+                                out.push(i);
+                            }
                         }
                     }
                 }
             }
-        }
-        if let Expr::OpApp(p, o2, v3) = &x.node {
-            if let Expr::Par(o1) = &p.node {
-                if let Expr::OpApp(_, dot, _) = &o1.node {
-                    if is_dot(dot) && var_to_str(o2) == "<$>" {
-                        let y = op_app((**o1).clone(), (**o2).clone(), (**v3).clone());
-                        let r = Refactoring::Replace {
-                            rtype: RType::Expr,
-                            pos: rspan(p.span),
-                            subts: vec![("a".into(), rspan(o1.span))],
-                            orig: "a".into(),
-                        };
-                        if let Some(mut i) = suggest(ctx, "Redundant bracket", x, &y, r) {
-                            i.span = ctx.ispan(p.span);
-                            out.push(i);
+            Expr::App(f, c) => {
+                if let Expr::Par(s) = &f.node {
+                    if let Expr::SectionL(a, b) = &s.node {
+                        if ctx.wanted(Severity::Suggestion, "Redundant section") {
+                            let y = op_app((**a).clone(), (**b).clone(), (**c).clone());
+                            let r = Refactoring::Replace {
+                                rtype: RType::Expr,
+                                pos: rspan(x.span),
+                                subts: vec![("x".into(), rspan(a.span)), ("op".into(), rspan(b.span)), ("y".into(), rspan(c.span))],
+                                orig: "x op y".into(),
+                            };
+                            out.extend(suggest(ctx, "Redundant section", x, &y, r));
                         }
                     }
                 }
             }
+            _ => {}
         }
-        if let Expr::App(f, c) = &x.node {
-            if let Expr::Par(s) = &f.node {
-                if let Expr::SectionL(a, b) = &s.node {
-                    let y = op_app((**a).clone(), (**b).clone(), (**c).clone());
-                    let r = Refactoring::Replace {
-                        rtype: RType::Expr,
-                        pos: rspan(x.span),
-                        subts: vec![("x".into(), rspan(a.span)), ("op".into(), rspan(b.span)), ("y".into(), rspan(c.span))],
-                        orig: "x op y".into(),
-                    };
-                    out.extend(suggest(ctx, "Redundant section", x, &y, r));
-                }
-            }
-        }
-    }
+    });
 }
 
 /// Strip the brackets at the root of annotation and splice declarations.
@@ -377,8 +444,63 @@ fn strip_root_parens(d: &LDecl) -> Option<LDecl> {
     }
 }
 
+fn has_single_atom_ctx_opt(c: &Option<Located<Vec<LType>>>) -> bool {
+    c.as_ref().is_some_and(|c| c.node.len() == 1 && type_is_atom(&c.node[0]))
+}
+
+/// Fast read-only check so we avoid cloning declarations that have no
+/// single-atom contexts (the vast majority of declarations).
+fn has_single_atom_context(d: &LDecl) -> bool {
+    match &d.node {
+        Decl::TyCl(TyClDecl::Class { ctxt, .. }) if has_single_atom_ctx_opt(ctxt) => return true,
+        Decl::TyCl(TyClDecl::Data { defn, .. }) => {
+            if has_single_atom_ctx_opt(&defn.ctxt) {
+                return true;
+            }
+            for c in defn.cons.cons() {
+                match &c.node {
+                    ConDecl::H98 { ctxt, .. } | ConDecl::GADT { ctxt, .. } if has_single_atom_ctx_opt(ctxt) => return true,
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    struct C(bool);
+    impl<'a> Visitor<'a> for C {
+        fn visit_type(&mut self, t: &'a LType) {
+            if self.0 {
+                return;
+            }
+            if let Type::Qual(ctx, _) = &t.node {
+                if ctx.node.len() == 1 && type_is_atom(&ctx.node[0]) {
+                    self.0 = true;
+                    return;
+                }
+            }
+            walk_type(self, t);
+        }
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            if !self.0 {
+                walk_expr(self, e);
+            }
+        }
+        fn visit_pat(&mut self, p: &'a LPat) {
+            if !self.0 {
+                walk_pat(self, p);
+            }
+        }
+    }
+    let mut c = C(false);
+    c.visit_decl(d);
+    c.0
+}
+
 /// Remove contexts that are a single atomic type.
-fn remove_single_atom_contexts(d: &LDecl) -> LDecl {
+fn remove_single_atom_contexts(d: &LDecl) -> Option<LDecl> {
+    if !has_single_atom_context(d) {
+        return None;
+    }
     struct R;
     impl MutVisitor for R {
         fn visit_type(&mut self, t: &mut LType) {
@@ -396,7 +518,7 @@ fn remove_single_atom_contexts(d: &LDecl) -> LDecl {
     }
     let mut d2 = d.clone();
     R.visit_decl(&mut d2);
-    d2
+    Some(d2)
 }
 
 /// Contexts that are not inside a type (class, data and instance heads).
@@ -463,36 +585,37 @@ fn show_field(f: &ConDeclField, ty: &LType) -> String {
 
 pub fn bracket_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
+    let mut decl_splice: Option<bool> = None;
     let stripped = strip_root_parens(d);
     let dd = stripped.as_ref().unwrap_or(d);
     for e in decl_exprs(dd) {
-        let mut b = Bracket { ctx, root: true, out: Vec::new() };
+        let mut b = Bracket { ctx, decl: dd, decl_splice: &mut decl_splice, root: true, out: &mut out };
         b.f(None, e);
-        out.extend(b.out);
         dollar(ctx, e, &mut out);
     }
-    let pre = remove_single_atom_contexts(d);
-    for t in decl_types(&pre) {
-        let mut b = Bracket { ctx, root: false, out: Vec::new() };
+    let pre_owned = remove_single_atom_contexts(d);
+    let pre = pre_owned.as_ref().unwrap_or(d);
+    for t in decl_types(pre) {
+        let mut b = Bracket { ctx, decl: pre, decl_splice: &mut decl_splice, root: false, out: &mut out };
         b.f(None, t);
-        out.extend(b.out);
     }
     for p in decl_pats(d) {
-        let mut b = Bracket { ctx, root: false, out: Vec::new() };
+        let mut b = Bracket { ctx, decl: d, decl_splice: &mut decl_splice, root: false, out: &mut out };
         b.f(None, p);
-        out.extend(b.out);
     }
-    for f in collect_fields(d) {
-        if let Type::Par(c) = &f.node.ty.node {
-            let r = Refactoring::Replace {
-                rtype: RType::Type,
-                pos: rspan(f.node.ty.span),
-                subts: vec![("x".into(), rspan(c.span))],
-                orig: "x".into(),
-            };
-            let from = show_field(&f.node, &f.node.ty);
-            let to = show_field(&f.node, c);
-            out.push(ctx.raw_idea(Severity::Suggestion, MSG, f.node.ty.span, from, Some(to), vec![], vec![r]));
+    if ctx.wanted(Severity::Suggestion, MSG) {
+        for f in collect_fields(d) {
+            if let Type::Par(c) = &f.node.ty.node {
+                let r = Refactoring::Replace {
+                    rtype: RType::Type,
+                    pos: rspan(f.node.ty.span),
+                    subts: vec![("x".into(), rspan(c.span))],
+                    orig: "x".into(),
+                };
+                let from = show_field(&f.node, &f.node.ty);
+                let to = show_field(&f.node, c);
+                out.push(ctx.raw_idea(Severity::Suggestion, MSG, f.node.ty.span, from, Some(to), vec![], vec![r]));
+            }
         }
     }
     out

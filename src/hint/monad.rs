@@ -13,38 +13,31 @@ use crate::span::{Span, NO_SPAN};
 const BAD_FUNCS: [&str; 9] = ["mapM", "foldM", "forM", "replicateM", "sequence", "zipWithM", "traverse", "for", "sequenceA"];
 const UNIT_FUNCS: [&str; 3] = ["when", "unless", "void"];
 
-/// A way to rebuild an expression around a sub-expression.
-#[derive(Clone)]
-enum Frame {
+/// A way to rebuild an expression around a sub-expression (borrowed, zero cloning during descent).
+#[derive(Clone, Copy)]
+enum Frame<'a> {
     /// `nlHsPar`: brackets with no location
     NoLocPar,
     /// `\x -> L l (HsApp x y)`
-    AppFun(Span, LExpr),
+    AppFun(Span, &'a LExpr),
     /// `\x -> L l (OpApp x op y)`
-    OpLeft(Span, LExpr, LExpr),
+    OpLeft(Span, &'a LExpr, &'a LExpr),
     /// `\y -> L l (OpApp x op y)`
-    OpRight(Span, LExpr, LExpr),
+    OpRight(Span, &'a LExpr, &'a LExpr),
 }
 
-/// Frames are innermost first.
-fn rewrap(frames: &[Frame], x: LExpr) -> LExpr {
+/// Frames are outermost first (stack), so rewrap iterates in reverse (innermost first).
+fn rewrap(frames: &[Frame<'_>], x: LExpr) -> LExpr {
     let mut cur = x;
-    for f in frames.iter() {
+    for f in frames.iter().rev() {
         cur = match f {
             Frame::NoLocPar => add_paren(cur),
-            Frame::AppFun(l, y) => Located::new(*l, Expr::App(bx(cur), bx(y.clone()))),
-            Frame::OpLeft(l, op, y) => Located::new(*l, Expr::OpApp(bx(cur), bx(op.clone()), bx(y.clone()))),
-            Frame::OpRight(l, x, op) => Located::new(*l, Expr::OpApp(bx(x.clone()), bx(op.clone()), bx(cur))),
+            Frame::AppFun(l, y) => Located::new(*l, Expr::App(bx(cur), bx((*y).clone()))),
+            Frame::OpLeft(l, op, y) => Located::new(*l, Expr::OpApp(bx(cur), bx((*op).clone()), bx((*y).clone()))),
+            Frame::OpRight(l, x, op) => Located::new(*l, Expr::OpApp(bx((*x).clone()), bx((*op).clone()), bx(cur))),
         };
     }
     cur
-}
-
-fn push(frames: &[Frame], f: Frame) -> Vec<Frame> {
-    // the new frame is applied before the existing ones
-    let mut v = vec![f];
-    v.extend(frames.iter().cloned());
-    v
 }
 
 fn warn(ctx: &Ctx, hint: &str, from: &LExpr, to: &LExpr, rs: Vec<Refactoring>) -> Option<Idea> {
@@ -95,13 +88,18 @@ fn returns_unit(x: &LExpr) -> bool {
     }
 }
 
-/// `fromRet`
-fn from_ret(e: &LExpr) -> Option<(String, LExpr)> {
-    match &e.node {
-        Expr::Par(x) => from_ret(x),
-        Expr::OpApp(x, op, z) if matches!(&op.node, Expr::Var(n) if n.node.occ == "$") => from_ret(&app((**x).clone(), (**z).clone())),
-        Expr::App(x, y) if is_return(x) => Some((show_expr(x), (**y).clone())),
-        _ => None,
+/// `fromRet` without cloning `x` or `y`.
+fn from_ret(e: &LExpr) -> Option<(String, &LExpr)> {
+    let mut cur = e;
+    loop {
+        match &cur.node {
+            Expr::Par(x) => cur = x,
+            Expr::OpApp(x, op, z) if matches!(&op.node, Expr::Var(n) if n.node.occ == "$") => {
+                return if is_return(x) { Some((show_expr(x), z)) } else { None };
+            }
+            Expr::App(x, y) if is_return(x) => return Some((show_expr(x), y)),
+            _ => return None,
+        }
     }
 }
 
@@ -140,17 +138,33 @@ fn branches(e: &LExpr) -> Vec<&LExpr> {
 }
 
 /// `monadNoResult`
-fn monad_no_result(ctx: &Ctx, inside: &str, frames: &[Frame], x: &LExpr, out: &mut Vec<Idea>) {
+fn monad_no_result<'a>(ctx: &Ctx, inside: &str, frames: &mut Vec<Frame<'a>>, x: &'a LExpr, out: &mut Vec<Idea>) {
     match &x.node {
-        Expr::Par(y) => return monad_no_result(ctx, inside, &push(frames, Frame::NoLocPar), y, out),
-        Expr::App(f, y) => return monad_no_result(ctx, inside, &push(frames, Frame::AppFun(x.span, (**y).clone())), f, out),
+        Expr::Par(y) => {
+            frames.push(Frame::NoLocPar);
+            monad_no_result(ctx, inside, frames, y, out);
+            frames.pop();
+            return;
+        }
+        Expr::App(f, y) => {
+            frames.push(Frame::AppFun(x.span, y));
+            monad_no_result(ctx, inside, frames, f, out);
+            frames.pop();
+            return;
+        }
         Expr::OpApp(a, tag, b) => {
             if let Expr::Var(op) = &tag.node {
                 if is_dol(tag) {
-                    return monad_no_result(ctx, inside, &push(frames, Frame::OpLeft(x.span, (**tag).clone(), (**b).clone())), a, out);
+                    frames.push(Frame::OpLeft(x.span, tag, b));
+                    monad_no_result(ctx, inside, frames, a, out);
+                    frames.pop();
+                    return;
                 }
                 if op.node.occ == ">>=" {
-                    return monad_no_result(ctx, inside, &push(frames, Frame::OpRight(x.span, (**a).clone(), (**tag).clone())), b, out);
+                    frames.push(Frame::OpRight(x.span, a, tag));
+                    monad_no_result(ctx, inside, frames, b, out);
+                    frames.pop();
+                    return;
                 }
             }
         }
@@ -159,16 +173,24 @@ fn monad_no_result(ctx: &Ctx, inside: &str, frames: &[Frame], x: &LExpr, out: &m
     if let Some(x2) = BAD_FUNCS.iter().find(|b| is_tag(b, x)) {
         let x3 = format!("{}_", x2);
         if inside != x3 {
-            let from = rewrap(frames, x.clone());
-            let to = rewrap(frames, str_to_var(&x3));
-            let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: vec![], orig: x3.clone() };
-            out.extend(warn(ctx, &format!("Use {}", x3), &from, &to, vec![r]));
+            let hint = format!("Use {}", x3);
+            if ctx.wanted(Severity::Warning, &hint) {
+                let from = rewrap(frames, x.clone());
+                let to = rewrap(frames, str_to_var(&x3));
+                let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: vec![], orig: x3 };
+                out.extend(warn(ctx, &hint, &from, &to, vec![r]));
+            }
         }
         return;
     }
-    for b in branches(x) {
+    let bs = branches(x);
+    if bs.is_empty() {
+        return;
+    }
+    let mut sub_frames = Vec::new();
+    for b in bs {
         let mut sub = Vec::new();
-        monad_no_result(ctx, inside, &[], b, &mut sub);
+        monad_no_result(ctx, inside, &mut sub_frames, b, &mut sub);
         for mut i in sub {
             let mut notes = vec![Note::Note("May require adding void to other branches".to_string())];
             notes.extend(i.notes.drain(..));
@@ -178,7 +200,6 @@ fn monad_no_result(ctx: &Ctx, inside: &str, frames: &[Frame], x: &LExpr, out: &m
                     uniq.push(n);
                 }
             }
-            // nubOrd sorts
             uniq.sort();
             i.notes = uniq;
             out.push(i);
@@ -316,6 +337,13 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
 
 /// `monadLet`
 fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
+    let has_candidate = xs.iter().any(|x| match &x.node {
+        Stmt::Bind(v, e) => view_pvar(v).is_some() && from_ret(e).is_some(),
+        _ => false,
+    });
+    if !has_candidate || !ctx.wanted(Severity::Suggestion, "Use let") {
+        return;
+    }
     let mut vs: Vec<String> = Vec::new();
     for x in xs {
         if let Stmt::Bind(p, _) = &x.node {
@@ -324,7 +352,7 @@ fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
             vs.extend(b);
         }
     }
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut counts: rustc_hash::FxHashMap<&str, usize> = rustc_hash::FxHashMap::default();
     for v in &vs {
         *counts.entry(v.as_str()).or_default() += 1;
     }
@@ -343,7 +371,7 @@ fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
             if let Some(p) = view_pvar(v) {
                 if let Some((_, y)) = from_ret(e) {
                     // `p notElem delete p vs`: p is bound at most once
-                    if !vars(&y).contains(p) && counts.get(p).copied().unwrap_or(0) < 2 {
+                    if !vars(y).contains(p) && counts.get(p).copied().unwrap_or(0) < 2 {
                         let to = template(p, y.clone());
                         let r = Refactoring::Replace {
                             rtype: RType::Stmt,
@@ -378,7 +406,10 @@ fn do_as_avoiding_indentation(parent_do: Option<&LExpr>, x: &LExpr) -> bool {
 
 /// `monadExp`
 fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(usize, &LExpr)>, x: &LExpr, out: &mut Vec<Idea>) {
-    let f = |e: &LExpr, out: &mut Vec<Idea>| monad_no_result(ctx, decl, &[], e, out);
+    let f = |e: &LExpr, out: &mut Vec<Idea>| {
+        let mut frames = Vec::new();
+        monad_no_result(ctx, decl, &mut frames, e, out);
+    };
     if let Some((op, x1, x2)) = view_app2(x) {
         if is_tag(">>", op) {
             return f(x1, out);
@@ -389,13 +420,11 @@ fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(u
     }
     match &x.node {
         Expr::App(op, y) if is_tag("void", op) => {
-            let fr = Frame::AppFun(x.span, (**op).clone());
-            // `L l . HsApp op`: the argument is replaced
-            let frames = vec![FrameArg::from(fr)];
+            let frames = vec![FrameArg::App(x.span, op)];
             return seen_void_arg(ctx, &frames, y, out);
         }
         Expr::OpApp(op, dol, y) if is_tag("void", op) && is_dol(dol) => {
-            let frames = vec![FrameArg::OpArg(x.span, (**op).clone(), (**dol).clone())];
+            let frames = vec![FrameArg::OpArg(x.span, op, dol)];
             return seen_void_arg(ctx, &frames, y, out);
         }
         Expr::Do(flavour, stmts, _) if stmts.node.len() == 1 && matches!(stmts.node[0].node, Stmt::Body(_)) => {
@@ -447,54 +476,51 @@ fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(u
 }
 
 /// Frames for `seenVoid`, which rebuild around the argument of `void`.
-enum FrameArg {
-    App(Span, LExpr),
-    OpArg(Span, LExpr, LExpr),
+#[derive(Clone, Copy)]
+enum FrameArg<'a> {
+    App(Span, &'a LExpr),
+    OpArg(Span, &'a LExpr, &'a LExpr),
     Par(Span),
 }
 
-impl From<Frame> for FrameArg {
-    fn from(f: Frame) -> FrameArg {
-        match f {
-            Frame::AppFun(l, op) => FrameArg::App(l, op),
-            _ => unreachable!(),
-        }
-    }
-}
-
-fn rewrap_arg(frames: &[FrameArg], x: LExpr) -> LExpr {
+fn rewrap_arg(frames: &[FrameArg<'_>], x: LExpr) -> LExpr {
     let mut cur = x;
     for f in frames.iter().rev() {
         cur = match f {
-            FrameArg::App(l, op) => Located::new(*l, Expr::App(bx(op.clone()), bx(cur))),
-            FrameArg::OpArg(l, op, dol) => Located::new(*l, Expr::OpApp(bx(op.clone()), bx(dol.clone()), bx(cur))),
+            FrameArg::App(l, op) => Located::new(*l, Expr::App(bx((*op).clone()), bx(cur))),
+            FrameArg::OpArg(l, op, dol) => Located::new(*l, Expr::OpApp(bx((*op).clone()), bx((*dol).clone()), bx(cur))),
             FrameArg::Par(l) => Located::new(*l, Expr::Par(bx(cur))),
         };
     }
     cur
 }
 
-fn seen_void_arg(ctx: &Ctx, frames: &[FrameArg], x: &LExpr, out: &mut Vec<Idea>) {
+fn seen_void_arg<'a>(ctx: &Ctx, frames: &[FrameArg<'a>], x: &'a LExpr, out: &mut Vec<Idea>) {
     if let Expr::Par(y) = &x.node {
-        let mut fr: Vec<FrameArg> = frames.iter().map(clone_frame).collect();
+        let mut fr: Vec<FrameArg<'a>> = frames.to_vec();
         fr.push(FrameArg::Par(x.span));
         return seen_void_arg(ctx, &fr, y, out);
     }
+    let ru = returns_unit(x);
+    let bad = app_head(x).is_some_and(|n| BAD_FUNCS.contains(&n.node.occ.as_str()));
+    if !ru && !bad {
+        return;
+    }
     let wx = rewrap_arg(frames, x.clone());
-    if returns_unit(x) {
+    if ru {
         let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(wx.span), subts: vec![("a".into(), rspan(x.span))], orig: "a".into() };
         out.extend(warn(ctx, "Redundant void", &wx, x, vec![r]));
     }
-    let rename = |n: &LName| -> LName {
-        if BAD_FUNCS.contains(&n.node.occ.as_str()) {
-            Located::new(n.span, RdrName::var(&format!("{}_", n.node.occ)))
-        } else {
-            n.clone()
-        }
-    };
-    let (x2, fun) = modify_app_head(x, &rename);
-    if let Some(fun) = fun {
-        if BAD_FUNCS.contains(&fun.node.occ.as_str()) {
+    if bad {
+        let rename = |n: &LName| -> LName {
+            if BAD_FUNCS.contains(&n.node.occ.as_str()) {
+                Located::new(n.span, RdrName::var(&format!("{}_", n.node.occ)))
+            } else {
+                n.clone()
+            }
+        };
+        let (x2, fun) = modify_app_head(x, &rename);
+        if let Some(fun) = fun {
             let fun_ = format!("{}_", fun.node.occ);
             let rs = vec![
                 Refactoring::Replace { rtype: RType::Expr, pos: rspan(wx.span), subts: vec![("a".into(), rspan(x.span))], orig: "a".into() },
@@ -505,23 +531,17 @@ fn seen_void_arg(ctx: &Ctx, frames: &[FrameArg], x: &LExpr, out: &mut Vec<Idea>)
     }
 }
 
-fn clone_frame(f: &FrameArg) -> FrameArg {
-    match f {
-        FrameArg::App(l, e) => FrameArg::App(*l, e.clone()),
-        FrameArg::OpArg(l, a, b) => FrameArg::OpArg(*l, a.clone(), b.clone()),
-        FrameArg::Par(l) => FrameArg::Par(*l),
-    }
-}
-
 pub fn monad_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
     let decl = decl_name(d).unwrap_or_default();
     fn go<'a>(ctx: &Ctx, decl: &str, parent_do: Option<&'a LExpr>, parent: Option<(usize, &'a LExpr)>, x: &'a LExpr, out: &mut Vec<Idea>) {
         monad_exp(ctx, decl, parent_do, parent, x, out);
         let pd = if matches!(x.node, Expr::Do(..)) { Some(x) } else { parent_do };
-        for (i, c) in expr_children(x).into_iter().enumerate() {
+        let mut i = 0;
+        for_each_expr_child(x, |c| {
             go(ctx, decl, pd, Some((i, x)), c, out);
-        }
+            i += 1;
+        });
     }
     for e in decl_exprs(d) {
         go(ctx, &decl, None, None, e, &mut out);

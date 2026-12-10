@@ -1,6 +1,6 @@
 //! `Hint.Restrict`: restricted modules, extensions, flags and functions.
 
-use super::{wildcard_match, Ctx};
+use super::{Ctx, WildcardPat};
 use crate::ast::*;
 use crate::config::{
     ImportStyle, Note, QualifiedStyle, Restrict, RestrictIdents, RestrictType, RestrictTypeApp, Setting, Severity,
@@ -11,7 +11,8 @@ use crate::pretty::ppr::{ppr_import, ppr_rdr, show};
 use crate::scope::poss_modules;
 use crate::span::Span;
 use crate::visit::{walk_expr, walk_pat, Visitor};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub struct RestrictItem {
@@ -19,7 +20,7 @@ pub struct RestrictItem {
     as_required: Option<bool>,
     import_style: Option<ImportStyle>,
     qualified_style: Option<QualifiedStyle>,
-    within: Vec<(String, String)>,
+    within: Vec<(WildcardPat, WildcardPat)>,
     idents: RestrictIdents,
     message: Option<String>,
 }
@@ -31,6 +32,10 @@ fn concat_msg(a: &Option<String>, b: &Option<String>) -> Option<String> {
         (None, Some(y)) => Some(y.clone()),
         (None, None) => None,
     }
+}
+
+fn compile_within(xs: &[(String, String)]) -> Vec<(WildcardPat, WildcardPat)> {
+    xs.iter().map(|(a, b)| (WildcardPat::new(a), WildcardPat::new(b))).collect()
 }
 
 impl RestrictItem {
@@ -60,26 +65,38 @@ impl RestrictItem {
     }
 }
 
-type FunEntry = (Vec<(String, String)>, Option<String>, Option<(usize, RestrictTypeApp)>);
+#[derive(Clone, Debug)]
+struct FunEntry {
+    within: Vec<(WildcardPat, WildcardPat)>,
+    message: Option<String>,
+    type_app: Option<(usize, RestrictTypeApp)>,
+}
 
 fn combine_fun(a: &FunEntry, b: &FunEntry) -> FunEntry {
-    let mut w = a.0.clone();
-    w.extend(b.0.iter().cloned());
-    let ta = match (a.2, b.2) {
+    let mut w = a.within.clone();
+    w.extend(b.within.iter().cloned());
+    let ta = match (a.type_app, b.type_app) {
         (Some(x), Some(y)) => Some(if x.0 >= y.0 { x } else { y }),
         (x, None) => x,
         (None, y) => y,
     };
-    (w, concat_msg(&a.1, &b.1), ta)
+    FunEntry { within: w, message: concat_msg(&a.message, &b.message), type_app: ta }
+}
+
+struct RestrictGroup {
+    default: bool,
+    exact: FxHashMap<String, RestrictItem>,
+    /// Wildcard entries in reverse BTreeMap key order (matching `wild.reverse()`).
+    wild: Vec<(WildcardPat, RestrictItem)>,
 }
 
 /// The restrictions from the settings, computed once.
 #[derive(Default)]
 pub struct Restrictions {
     fun_default: bool,
-    /// name -> (module or "" for none -> entry)
-    functions: HashMap<String, BTreeMap<Option<String>, FunEntry>>,
-    others: HashMap<RestrictType, (bool, BTreeMap<String, RestrictItem>)>,
+    /// name -> sorted `(module or None, entry)`
+    functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>>,
+    others: FxHashMap<RestrictType, RestrictGroup>,
 }
 
 impl Restrictions {
@@ -92,7 +109,7 @@ impl Restrictions {
             })
             .collect();
         let rfs: Vec<&Restrict> = rs.iter().copied().filter(|r| r.rtype == RestrictType::Function).collect();
-        let mut functions: HashMap<String, BTreeMap<Option<String>, FunEntry>> = HashMap::new();
+        let mut functions_tmp: FxHashMap<String, BTreeMap<Option<String>, FunEntry>> = FxHashMap::default();
         for (i, r) in rfs.iter().enumerate() {
             for s in &r.name {
                 let (modu, name) = match s.rfind('.') {
@@ -102,9 +119,8 @@ impl Restrictions {
                     }
                     None => (None, s.clone()),
                 };
-                let entry: FunEntry = (r.within.clone(), r.message.clone(), r.type_app.map(|t| (i, t)));
-                // Map.fromListWith (<>): new <> old
-                let m = functions.entry(name).or_default();
+                let entry = FunEntry { within: compile_within(&r.within), message: r.message.clone(), type_app: r.type_app.map(|t| (i, t)) };
+                let m = functions_tmp.entry(name).or_default();
                 match m.get(&modu) {
                     Some(old) => {
                         let c = combine_fun(&entry, old);
@@ -116,16 +132,16 @@ impl Restrictions {
                 }
             }
         }
+        let functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>> =
+            functions_tmp.into_iter().map(|(k, m)| (k, m.into_iter().collect())).collect();
         let fun_default = rfs.iter().all(|r| r.default);
-        let mut others: HashMap<RestrictType, (bool, BTreeMap<String, RestrictItem>)> = HashMap::new();
+        let mut others: FxHashMap<RestrictType, RestrictGroup> = FxHashMap::default();
         for t in [RestrictType::Module, RestrictType::Extension, RestrictType::Flag] {
             let group: Vec<&Restrict> = rs.iter().copied().filter(|r| r.rtype == t).collect();
             if group.is_empty() {
                 continue;
             }
             let def = group.iter().all(|r| r.default);
-            // fromListWith (++) reverses the list, then fromListWith (<>)
-            // combines new <> old: the result is in settings order.
             let mut m: BTreeMap<String, RestrictItem> = BTreeMap::new();
             for r in group.iter().rev() {
                 for s in &r.name {
@@ -134,7 +150,7 @@ impl Restrictions {
                         as_required: r.as_required,
                         import_style: r.import_style,
                         qualified_style: r.qualified_style,
-                        within: r.within.clone(),
+                        within: compile_within(&r.within),
                         idents: r.idents.clone(),
                         message: r.message.clone(),
                     };
@@ -145,14 +161,25 @@ impl Restrictions {
                     m.insert(s.clone(), c);
                 }
             }
-            others.insert(t, (def, m));
+            let mut exact = FxHashMap::default();
+            let mut wild = Vec::new();
+            for (k, v) in m {
+                if k.contains('*') {
+                    wild.push((WildcardPat::new(&k), v));
+                } else {
+                    exact.insert(k, v);
+                }
+            }
+            wild.reverse();
+            others.insert(t, RestrictGroup { default: def, exact, wild });
         }
         Restrictions { fun_default, functions, others }
     }
 }
 
-fn within(modu: &str, func: &str, xs: &[(String, String)]) -> bool {
-    xs.iter().any(|(a, b)| (wildcard_match(a, modu) || a.is_empty()) && (wildcard_match(b, func) || b.is_empty()))
+#[inline]
+fn within(modu: &str, func: &str, xs: &[(WildcardPat, WildcardPat)]) -> bool {
+    xs.iter().any(|(a, b)| a.matches(modu) && b.matches(func))
 }
 
 fn note_may_break() -> Note {
@@ -168,23 +195,28 @@ fn idea_message(message: &Option<String>, mut i: Idea) -> Idea {
 }
 
 fn check_pragmas(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
+    let has_flag = r.others.contains_key(&RestrictType::Flag);
+    let has_ext = r.others.contains_key(&RestrictType::Extension);
+    if !has_flag && !has_ext {
+        return;
+    }
     let ps = module_pragmas(ctx.m);
-    let fl = flags(&ps);
-    let ex = language_pragmas(&ps);
+    let fl = if has_flag { flags(&ps) } else { vec![] };
+    let ex = if has_ext { language_pragmas(&ps) } else { vec![] };
     for (tag, name, xs) in [(RestrictType::Flag, "flags", &fl), (RestrictType::Extension, "extensions", &ex)] {
-        let Some((def, mp)) = r.others.get(&tag) else { continue };
+        let Some(grp) = r.others.get(&tag) else { continue };
         for (c, les) in xs.iter() {
-            let is_good = |x: &String| match mp.get(x) {
+            let is_good = |x: &String| match grp.exact.get(x) {
                 Some(it) => within(modu, "", &it.within),
-                None => *def,
+                None => grp.default,
             };
-            let bad: Vec<&String> = les.iter().filter(|x| !is_good(x)).collect();
-            if bad.is_empty() {
+            if les.iter().all(is_good) {
                 continue;
             }
-            let notes = bad
+            let notes = les
                 .iter()
-                .map(|x| match mp.get(*x).and_then(|it| it.message.clone()) {
+                .filter(|x| !is_good(x))
+                .map(|x| match grp.exact.get(x).and_then(|it| it.message.clone()) {
                     Some(m) => Note::Note(m),
                     None => note_may_break(),
                 })
@@ -194,22 +226,7 @@ fn check_pragmas(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
     }
 }
 
-fn lookup_restrict_item(name: &str, mp: &BTreeMap<String, RestrictItem>) -> Vec<RestrictItem> {
-    let mut wild: Vec<RestrictItem> = mp.iter().filter(|(k, _)| k.contains('*') && wildcard_match(k, name)).map(|(_, v)| v.clone()).collect();
-    wild.reverse();
-    match mp.get(name) {
-        None => wild,
-        Some(exact) => {
-            let mut acc = exact.clone();
-            for w in &wild {
-                acc = acc.combine(w);
-            }
-            vec![acc]
-        }
-    }
-}
-
-fn import_list_idents(ies: &[LIE]) -> Vec<String> {
+fn import_list_idents(ies: &[LIE]) -> FxHashSet<String> {
     let from_name = |w: &IEWrappedName| -> Option<String> {
         let n = &w.name().node;
         if n.exact {
@@ -221,14 +238,22 @@ fn import_list_idents(ies: &[LIE]) -> Vec<String> {
             _ => n.occ.to_string(),
         })
     };
-    let mut out = Vec::new();
+    let mut out = FxHashSet::default();
     for ie in ies {
         match &ie.node {
-            IE::Var(n) | IE::ThingAbs(n) | IE::ThingAll(n) => out.extend(from_name(&n.node)),
+            IE::Var(n) | IE::ThingAbs(n) | IE::ThingAll(n) => {
+                if let Some(s) = from_name(&n.node) {
+                    out.insert(s);
+                }
+            }
             IE::ThingWith(n, _, ns) => {
-                out.extend(from_name(&n.node));
+                if let Some(s) = from_name(&n.node) {
+                    out.insert(s);
+                }
                 for x in ns {
-                    out.extend(from_name(&x.node));
+                    if let Some(s) = from_name(&x.node) {
+                        out.insert(s);
+                    }
                 }
             }
             IE::Module(_) => {}
@@ -247,152 +272,188 @@ fn check_import(ctx: &Ctx, modu: &str, i: &LImportDecl, it: &RestrictItem) -> Op
     if !within(modu, "", &it.within) {
         return Some(warn_("Avoid restricted module", None));
     }
-    let imported: HashSet<String> = match &d.list {
-        Some((ImportListKind::Exactly, lxs)) => import_list_idents(&lxs.node).into_iter().collect(),
-        _ => HashSet::new(),
-    };
-    let invalid = match &it.idents {
-        RestrictIdents::NoRestrict => false,
-        RestrictIdents::Forbid(bad) => bad.iter().any(|b| imported.contains(b)),
-        RestrictIdents::Only(only) => imported.iter().any(|x| !only.contains(x)),
-    };
-    if invalid {
-        return Some(warn_("Avoid restricted identifiers", None));
+    if !matches!(it.idents, RestrictIdents::NoRestrict) {
+        let imported: FxHashSet<String> = match &d.list {
+            Some((ImportListKind::Exactly, lxs)) => import_list_idents(&lxs.node),
+            _ => FxHashSet::default(),
+        };
+        let invalid = match &it.idents {
+            RestrictIdents::NoRestrict => false,
+            RestrictIdents::Forbid(bad) => bad.iter().any(|b| imported.contains(b)),
+            RestrictIdents::Only(only) => imported.iter().any(|x| !only.contains(x)),
+        };
+        if invalid {
+            return Some(warn_("Avoid restricted identifiers", None));
+        }
     }
-    let qual_allowed = if it.as_.is_empty() {
-        true
-    } else {
-        match &d.as_ {
+    if !it.as_.is_empty() {
+        let qual_allowed = match &d.as_ {
             None => !it.as_required.unwrap_or(false),
             Some(a) => it.as_.iter().any(|x| *x == a.node.as_str()),
+        };
+        if !qual_allowed {
+            let mut i2 = d.clone();
+            i2.as_ = it.as_.first().map(|a| crate::hs::noloc(a.as_str().into()));
+            return Some(warn_("Avoid restricted alias", Some(show_import(&i2))));
         }
-    };
-    if !qual_allowed {
-        let mut i2 = d.clone();
-        i2.as_ = it.as_.first().map(|a| crate::hs::noloc(a.as_str().into()));
-        return Some(warn_("Avoid restricted alias", Some(show_import(&i2))));
     }
     #[derive(PartialEq, Clone, Copy)]
     enum Q {
         PostOrPre,
         Is(ImportQualified),
     }
-    let expected_qual_style = match it.qualified_style.unwrap_or(QualifiedStyle::Unrestricted) {
-        QualifiedStyle::Unrestricted => (Q::PostOrPre, "qualified".to_string()),
-        QualifiedStyle::Post => (Q::Is(ImportQualified::Post), "post-qualified".to_string()),
-        QualifiedStyle::Pre => (Q::Is(ImportQualified::Pre), "pre-qualified".to_string()),
+    let (eq_q, eq_label): (Q, &'static str) = match it.qualified_style.unwrap_or(QualifiedStyle::Unrestricted) {
+        QualifiedStyle::Unrestricted => (Q::PostOrPre, "qualified"),
+        QualifiedStyle::Post => (Q::Is(ImportQualified::Post), "post-qualified"),
+        QualifiedStyle::Pre => (Q::Is(ImportQualified::Pre), "pre-qualified"),
     };
     let explicit_list = matches!(&d.list, Some((ImportListKind::Exactly, _)));
-    let (expected, expected_hiding): (Option<(Q, String)>, Option<Option<(ImportListKind, Located<Vec<LIE>>)>>) =
-        match it.import_style.unwrap_or(ImportStyle::Unrestricted) {
-            ImportStyle::Unrestricted => {
-                if d.qualified == ImportQualified::Not {
-                    (None, None)
-                } else {
-                    (Some((expected_qual_style.0, format!("{} or unqualified", expected_qual_style.1))), None)
-                }
+    let (expected_q, suffix, clear_list): (Option<Q>, &'static str, bool) = match it.import_style.unwrap_or(ImportStyle::Unrestricted) {
+        ImportStyle::Unrestricted => {
+            if d.qualified == ImportQualified::Not {
+                (None, "", false)
+            } else {
+                (Some(eq_q), " or unqualified", false)
             }
-            ImportStyle::Qualified => (Some(expected_qual_style.clone()), None),
-            ImportStyle::ExplicitOrQualified => {
-                if explicit_list {
-                    (None, None)
-                } else {
-                    (Some((expected_qual_style.0, format!("{} or with an explicit import list", expected_qual_style.1))), None)
-                }
+        }
+        ImportStyle::Qualified => (Some(eq_q), "", false),
+        ImportStyle::ExplicitOrQualified => {
+            if explicit_list {
+                (None, "", false)
+            } else {
+                (Some(eq_q), " or with an explicit import list", false)
             }
-            ImportStyle::Explicit => {
-                if explicit_list {
-                    (None, None)
-                } else {
-                    (Some((Q::Is(ImportQualified::Not), "unqualified".into())), Some(Some((ImportListKind::Exactly, crate::hs::noloc(vec![])))))
-                }
+        }
+        ImportStyle::Explicit => {
+            if explicit_list {
+                (None, "", false)
+            } else {
+                (Some(Q::Is(ImportQualified::Not)), "unqualified", true)
             }
-            ImportStyle::Unqualified => (Some((Q::Is(ImportQualified::Not), "unqualified".into())), None),
-        };
-    let qual_idea = match &expected {
-        Some((Q::Is(q), _)) if *q == d.qualified => None,
-        Some((Q::PostOrPre, _)) if matches!(d.qualified, ImportQualified::Post | ImportQualified::Pre) => None,
-        x => x.clone(),
+        }
+        ImportStyle::Unqualified => (Some(Q::Is(ImportQualified::Not)), "unqualified", false),
     };
-    if let Some((q, hint)) = qual_idea {
+    let mismatch = match expected_q {
+        None => false,
+        Some(Q::Is(q)) => q != d.qualified,
+        Some(Q::PostOrPre) => !matches!(d.qualified, ImportQualified::Post | ImportQualified::Pre),
+    };
+    if mismatch {
+        let q = expected_q.unwrap();
         let mut i2 = d.clone();
         i2.qualified = match q {
             Q::Is(x) => x,
             Q::PostOrPre => ImportQualified::Pre,
         };
-        if let Some(h) = expected_hiding {
-            i2.list = h;
+        if clear_list {
+            i2.list = Some((ImportListKind::Exactly, crate::hs::noloc(vec![])));
         }
-        let msg = format!("{} should be imported {}", d.module.node, hint);
+        let msg = if matches!(q, Q::Is(ImportQualified::Not)) {
+            format!("{} should be imported {}", d.module.node, suffix)
+        } else {
+            format!("{} should be imported {}{}", d.module.node, eq_label, suffix)
+        };
         return Some(warn_(&msg, Some(show_import(&i2))));
     }
     None
 }
 
 fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
-    let Some((def, mp)) = r.others.get(&RestrictType::Module) else { return };
+    let Some(grp) = r.others.get(&RestrictType::Module) else { return };
     for i in &ctx.m.module.imports {
-        let mut items = lookup_restrict_item(&i.node.module.node, mp);
-        if items.is_empty() {
-            items.push(RestrictItem {
-                as_: vec![],
-                as_required: None,
-                import_style: None,
-                qualified_style: None,
-                within: if *def { vec![(String::new(), String::new())] } else { vec![] },
-                idents: RestrictIdents::NoRestrict,
-                message: None,
-            });
+        let name = i.node.module.node.as_str();
+        let exact = grp.exact.get(name);
+        if grp.wild.is_empty() {
+            match exact {
+                Some(it) => {
+                    if let Some(idea) = check_import(ctx, modu, i, it) {
+                        out.push(idea_message(&it.message, idea));
+                    }
+                }
+                None if !grp.default => {
+                    let idea = ctx.raw_idea(Severity::Warning, "Avoid restricted module", i.span, show_import(&i.node), None, vec![], vec![]);
+                    out.push(idea_message(&None, idea));
+                }
+                None => {}
+            }
+            continue;
         }
-        for it in &items {
-            if let Some(idea) = check_import(ctx, modu, i, it) {
-                out.push(idea_message(&it.message, idea));
+        let mut wild_hits: Vec<&RestrictItem> = Vec::new();
+        for (pat, item) in &grp.wild {
+            if pat.matches(name) {
+                wild_hits.push(item);
+            }
+        }
+        match exact {
+            Some(ex) => {
+                if wild_hits.is_empty() {
+                    if let Some(idea) = check_import(ctx, modu, i, ex) {
+                        out.push(idea_message(&ex.message, idea));
+                    }
+                } else {
+                    let mut acc = ex.clone();
+                    for w in wild_hits {
+                        acc = acc.combine(w);
+                    }
+                    if let Some(idea) = check_import(ctx, modu, i, &acc) {
+                        out.push(idea_message(&acc.message, idea));
+                    }
+                }
+            }
+            None => {
+                if wild_hits.is_empty() {
+                    if !grp.default {
+                        let idea = ctx.raw_idea(Severity::Warning, "Avoid restricted module", i.span, show_import(&i.node), None, vec![], vec![]);
+                        out.push(idea_message(&None, idea));
+                    }
+                } else {
+                    for it in wild_hits {
+                        if let Some(idea) = check_import(ctx, modu, i, it) {
+                            out.push(idea_message(&it.message, idea));
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/// Every located name in a declaration, in traversal order. A quasi-quoter
-/// is an unlocated name in GHC 9.12, so `universeBi` does not find it. GHC
-/// 9.14 locates it.
-fn decl_all_names(d: &LDecl) -> Vec<&LName> {
-    if crate::ghc::is_914() {
-        return crate::hs::decl_names(d);
+/// Visit every located name in a declaration in traversal order. In GHC 9.12,
+/// quasi-quoter names are unlocated and skipped.
+fn visit_decl_names<'a>(d: &'a LDecl, mut f: impl FnMut(&'a LName)) {
+    let skip_qq = !crate::ghc::is_914();
+    struct V<F> {
+        skip_qq: bool,
+        f: F,
     }
-    struct Q(HashSet<*const LName>);
-    impl Q {
-        fn splice(&mut self, s: &Splice) {
-            if let Splice::QuasiQuote(n, _) = s {
-                self.0.insert(n as *const LName);
-            }
+    impl<'a, F: FnMut(&'a LName)> Visitor<'a> for V<F> {
+        fn visit_name(&mut self, n: &'a LName) {
+            (self.f)(n);
         }
-    }
-    impl<'a> Visitor<'a> for Q {
         fn visit_expr(&mut self, e: &'a LExpr) {
-            if let Expr::UntypedSplice(s) = &e.node {
-                self.splice(s);
+            if self.skip_qq && matches!(e.node, Expr::UntypedSplice(Splice::QuasiQuote(..))) {
+                return;
             }
             walk_expr(self, e)
         }
         fn visit_pat(&mut self, p: &'a LPat) {
-            if let Pat::Splice(s) = &p.node {
-                self.splice(s);
+            if self.skip_qq && matches!(p.node, Pat::Splice(Splice::QuasiQuote(..))) {
+                return;
             }
             walk_pat(self, p)
         }
         fn visit_type(&mut self, t: &'a LType) {
-            if let Type::Splice(s) = &t.node {
-                self.splice(s);
+            if self.skip_qq && matches!(t.node, Type::Splice(Splice::QuasiQuote(..))) {
+                return;
             }
             crate::visit::walk_type(self, t)
         }
     }
-    let mut q = Q(HashSet::new());
-    if let Decl::Splice(s) = &d.node {
-        q.splice(&s.splice);
+    if skip_qq && matches!(d.node, Decl::Splice(SpliceDecl { splice: Splice::QuasiQuote(..), .. })) {
+        return;
     }
-    crate::visit::walk_decl(&mut q, d);
-    crate::hs::decl_names(d).into_iter().filter(|n| !q.0.contains(&(*n as *const LName))).collect()
+    let mut v = V { skip_qq, f: &mut f };
+    v.visit_decl(d);
 }
 
 #[derive(Default, Clone, Copy)]
@@ -402,8 +463,8 @@ struct TypeAppCount {
 }
 
 struct Sites {
-    sites: HashSet<Span>,
-    counts: HashMap<Span, TypeAppCount>,
+    sites: FxHashSet<Span>,
+    counts: FxHashMap<Span, TypeAppCount>,
 }
 
 fn type_app_head(e: &LExpr) -> Option<&LName> {
@@ -416,9 +477,9 @@ fn type_app_head(e: &LExpr) -> Option<&LName> {
 
 fn sites(decls: &[LDecl]) -> Sites {
     struct V {
-        sites: HashSet<Span>,
-        ops: HashSet<Span>,
-        counts: HashMap<Span, TypeAppCount>,
+        sites: FxHashSet<Span>,
+        ops: FxHashSet<Span>,
+        counts: FxHashMap<Span, TypeAppCount>,
     }
     fn count(tys: &[&LType]) -> TypeAppCount {
         TypeAppCount { written: tys.len(), fixed: tys.iter().filter(|t| !matches!(t.node, Type::Wildcard)).count() }
@@ -459,7 +520,7 @@ fn sites(decls: &[LDecl]) -> Sites {
             walk_pat(self, p)
         }
     }
-    let mut v = V { sites: HashSet::new(), ops: HashSet::new(), counts: HashMap::new() };
+    let mut v = V { sites: FxHashSet::default(), ops: FxHashSet::default(), counts: FxHashMap::default() };
     for d in decls {
         v.visit_decl(d);
     }
@@ -474,24 +535,52 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
     let decls = &ctx.m.module.decls;
     let mut st: Option<Sites> = None;
     for d in decls {
-        let dname = crate::hs::decl_name(d).unwrap_or_default();
-        for x in decl_all_names(d) {
-            let found = r.functions.get(x.node.occ.as_str()).and_then(|mp| {
-                let poss: Vec<String> = poss_modules(ctx.scope, &x.node).iter().map(|m| m.to_string()).collect();
-                let entries: Vec<&FunEntry> = mp.iter().filter(|(k, _)| k.as_ref().map(|m| poss.contains(m)).unwrap_or(true)).map(|(_, v)| v).collect();
-                let first = *entries.first()?;
-                let mut acc = first.clone();
-                for e in &entries[1..] {
-                    acc = combine_fun(&acc, e);
+        let mut dname_cache: Option<String> = None;
+        visit_decl_names(d, |x| {
+            let Some(mp) = r.functions.get(x.node.occ.as_str()) else {
+                if !r.fun_default {
+                    let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
+                    let mut i = ctx.raw_idea(Severity::Warning, "Avoid restricted function", x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
+                    i = idea_message(&None, i);
+                    i.decl = vec![dname.clone()];
+                    out.push(i);
                 }
-                Some(acc)
-            });
-            let (withins, message, type_app) =
-                found.unwrap_or_else(|| (if r.fun_default { vec![(String::new(), String::new())] } else { vec![] }, None, None));
-            let hint = if !within(modu, &dname, &withins) {
+                return;
+            };
+            let entry_cow: Option<std::borrow::Cow<'_, FunEntry>> = if mp.len() == 1 && mp[0].0.is_none() {
+                Some(std::borrow::Cow::Borrowed(&mp[0].1))
+            } else {
+                let poss = poss_modules(ctx.scope, &x.node);
+                let mut matched: Option<std::borrow::Cow<'_, FunEntry>> = None;
+                for (k, v) in mp {
+                    let ok = match k {
+                        None => true,
+                        Some(m) => poss.iter().any(|pm| pm.as_str() == m.as_str()),
+                    };
+                    if ok {
+                        matched = Some(match matched {
+                            None => std::borrow::Cow::Borrowed(v),
+                            Some(acc) => std::borrow::Cow::Owned(combine_fun(&acc, v)),
+                        });
+                    }
+                }
+                matched
+            };
+            let Some(entry) = entry_cow else {
+                if !r.fun_default {
+                    let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
+                    let mut i = ctx.raw_idea(Severity::Warning, "Avoid restricted function", x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
+                    i = idea_message(&None, i);
+                    i.decl = vec![dname.clone()];
+                    out.push(i);
+                }
+                return;
+            };
+            let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
+            let hint = if !within(modu, dname, &entry.within) {
                 Some("Avoid restricted function")
             } else {
-                match type_app {
+                match entry.type_app {
                     None => None,
                     Some((_, ta)) => {
                         let s = st.get_or_insert_with(|| sites(decls));
@@ -510,11 +599,11 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
             };
             if let Some(h) = hint {
                 let mut i = ctx.raw_idea(Severity::Warning, h, x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
-                i = idea_message(&message, i);
+                i = idea_message(&entry.message, i);
                 i.decl = vec![dname.clone()];
                 out.push(i);
             }
-        }
+        });
     }
 }
 

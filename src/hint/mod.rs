@@ -28,8 +28,304 @@ use crate::idea::{ISpan, Idea, RSpan, Refactoring};
 use crate::module::ModuleEx;
 use crate::scope::Scope;
 use crate::span::Span;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// A pre-compiled wildcard pattern (`.` / `/` separated components with `*` and `**`).
+#[derive(Clone, Debug)]
+pub enum WildcardPat {
+    Any,
+    MatchAll,
+    Exact(String),
+    PrefixDot(String),
+    SuffixDot(String),
+    PrefixOne(String),
+    ContainsSeg(String),
+    Parts(Vec<Box<str>>),
+}
+
+impl WildcardPat {
+    pub fn new(p: &str) -> Self {
+        if p.is_empty() {
+            return WildcardPat::Any;
+        }
+        if !p.contains('*') {
+            let norm = if p.contains('/') { p.replace('/', ".") } else { p.to_string() };
+            return WildcardPat::Exact(norm);
+        }
+        let parts: Vec<Box<str>> = p.split(['.', '/']).map(Box::from).collect();
+        if parts.len() == 1 && &*parts[0] == "**" {
+            return WildcardPat::MatchAll;
+        }
+        let no_star = |xs: &[Box<str>]| xs.iter().all(|s| !s.contains('*'));
+        if parts.len() >= 2 && &*parts[parts.len() - 1] == "**" && no_star(&parts[..parts.len() - 1]) {
+            return WildcardPat::PrefixDot(parts[..parts.len() - 1].join("."));
+        }
+        if parts.len() >= 2 && &*parts[0] == "**" && no_star(&parts[1..]) {
+            return WildcardPat::SuffixDot(parts[1..].join("."));
+        }
+        if parts.len() >= 2 && &*parts[parts.len() - 1] == "*" && no_star(&parts[..parts.len() - 1]) {
+            return WildcardPat::PrefixOne(parts[..parts.len() - 1].join("."));
+        }
+        if parts.len() == 3 && &*parts[0] == "**" && &*parts[2] == "**" && !parts[1].contains('*') {
+            return WildcardPat::ContainsSeg(parts[1].to_string());
+        }
+        WildcardPat::Parts(parts)
+    }
+
+    #[inline]
+    pub fn is_any(&self) -> bool {
+        matches!(self, WildcardPat::Any)
+    }
+
+    #[inline]
+    pub fn matches(&self, m: &str) -> bool {
+        match self {
+            WildcardPat::Any | WildcardPat::MatchAll => true,
+            WildcardPat::Exact(s) => {
+                if !m.as_bytes().contains(&b'/') {
+                    s == m
+                } else {
+                    s.len() == m.len()
+                        && s.chars().eq(m.chars().map(|c| if c == '/' { '.' } else { c }))
+                }
+            }
+            WildcardPat::PrefixDot(pre) => {
+                if !m.as_bytes().contains(&b'/') {
+                    m == pre || (m.len() > pre.len() && m.as_bytes()[pre.len()] == b'.' && m.starts_with(pre.as_str()))
+                } else {
+                    let norm = m.replace('/', ".");
+                    norm == *pre || (norm.len() > pre.len() && norm.as_bytes()[pre.len()] == b'.' && norm.starts_with(pre.as_str()))
+                }
+            }
+            WildcardPat::SuffixDot(suf) => {
+                if !m.as_bytes().contains(&b'/') {
+                    m == suf || (m.len() > suf.len() && m.as_bytes()[m.len() - suf.len() - 1] == b'.' && m.ends_with(suf.as_str()))
+                } else {
+                    let norm = m.replace('/', ".");
+                    norm == *suf || (norm.len() > suf.len() && norm.as_bytes()[norm.len() - suf.len() - 1] == b'.' && norm.ends_with(suf.as_str()))
+                }
+            }
+            WildcardPat::PrefixOne(pre) => {
+                if !m.as_bytes().contains(&b'/') {
+                    m.len() > pre.len() + 1
+                        && m.as_bytes()[pre.len()] == b'.'
+                        && m.starts_with(pre.as_str())
+                        && !m.as_bytes()[pre.len() + 1..].contains(&b'.')
+                } else {
+                    let norm = m.replace('/', ".");
+                    norm.len() > pre.len() + 1
+                        && norm.as_bytes()[pre.len()] == b'.'
+                        && norm.starts_with(pre.as_str())
+                        && !norm.as_bytes()[pre.len() + 1..].contains(&b'.')
+                }
+            }
+            WildcardPat::ContainsSeg(seg) => m.split(['.', '/']).any(|part| part == seg.as_str()),
+            WildcardPat::Parts(ps) => match_parts(ps, m),
+        }
+    }
+}
+
+fn match_parts(ps: &[Box<str>], m: &str) -> bool {
+    let mut stack = [""; 16];
+    let mut n = 0;
+    let mut overflow: Option<Vec<&str>> = None;
+    for part in m.split(['.', '/']) {
+        if let Some(v) = &mut overflow {
+            v.push(part);
+        } else if n < stack.len() {
+            stack[n] = part;
+            n += 1;
+        } else {
+            let mut v = Vec::with_capacity(32);
+            v.extend_from_slice(&stack);
+            v.push(part);
+            overflow = Some(v);
+        }
+    }
+    let ms: &[&str] = match &overflow {
+        Some(v) => v,
+        None => &stack[..n],
+    };
+    fn go(ps: &[Box<str>], ms: &[&str]) -> bool {
+        match ps.first() {
+            None => ms.is_empty(),
+            Some(p) if &**p == "**" => (0..=ms.len()).any(|k| go(&ps[1..], &ms[k..])),
+            Some(p) => !ms.is_empty() && star_match(p.as_bytes(), ms[0].as_bytes()) && go(&ps[1..], &ms[1..]),
+        }
+    }
+    go(ps, ms)
+}
+
+#[derive(Clone, Debug)]
+struct CompiledEntry {
+    severity: Severity,
+    hint: String,
+    module: WildcardPat,
+    decl: WildcardPat,
+}
+
+/// Classifications pre-filtered to a single module, indexed by hint name so
+/// `classify_severity` is O(1) instead of scanning every rule in `.hlint.yaml`.
+pub enum ModCls<'a> {
+    Borrowed(&'a ModuleClassifiers),
+    Owned(ModuleClassifiers),
+}
+
+impl std::ops::Deref for ModCls<'_> {
+    type Target = ModuleClassifiers;
+    #[inline]
+    fn deref(&self) -> &ModuleClassifiers {
+        match self {
+            ModCls::Borrowed(m) => m,
+            ModCls::Owned(m) => m,
+        }
+    }
+}
+
+pub struct ModuleClassifiers {
+    entries: Vec<(Severity, WildcardPat)>,
+    any_hint: Vec<usize>,
+    by_hint: FxHashMap<String, Vec<usize>>,
+    has_decl_rules: bool,
+}
+
+impl ModuleClassifiers {
+    fn from_entries<'a>(iter: impl Iterator<Item = &'a CompiledEntry>) -> Self {
+        let mut entries = Vec::new();
+        let mut any_hint = Vec::new();
+        let mut by_hint: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut has_decl_rules = false;
+        for c in iter {
+            let idx = entries.len();
+            if !c.decl.is_any() {
+                has_decl_rules = true;
+            }
+            entries.push((c.severity, c.decl.clone()));
+            if c.hint.is_empty() {
+                any_hint.push(idx);
+            } else {
+                by_hint.entry(c.hint.clone()).or_default().push(idx);
+            }
+        }
+        ModuleClassifiers { entries, any_hint, by_hint, has_decl_rules }
+    }
+
+    #[inline]
+    fn decl_matches(&self, idx: usize, decl: &[String]) -> bool {
+        let pat = &self.entries[idx].1;
+        pat.is_any() || decl.iter().any(|d| pat.matches(d))
+    }
+
+    #[inline]
+    pub fn classify_severity(&self, sev: Severity, hint: &str, decl: &[String]) -> Severity {
+        let mut best: Option<usize> = None;
+        for &idx in self.any_hint.iter().rev() {
+            if self.decl_matches(idx, decl) {
+                best = Some(idx);
+                break;
+            }
+        }
+        let mut check_key = |k: &str| {
+            if let Some(idxs) = self.by_hint.get(k) {
+                for &idx in idxs.iter().rev() {
+                    if best.is_some_and(|b| idx <= b) {
+                        break;
+                    }
+                    if self.decl_matches(idx, decl) {
+                        best = Some(idx);
+                        break;
+                    }
+                }
+            }
+        };
+        check_key(hint);
+        if hint.as_bytes().contains(&b':') {
+            for (pos, b) in hint.bytes().enumerate() {
+                if b == b':' {
+                    check_key(&hint[..pos]);
+                }
+            }
+        }
+        match best {
+            Some(idx) => self.entries[idx].0,
+            None => sev,
+        }
+    }
+}
+
+/// Pre-indexed classifications shared across all modules in a run.
+pub struct CompiledClassifiers {
+    pub all: Vec<Classify>,
+    entries: Vec<CompiledEntry>,
+    global_mod: Vec<usize>,
+    exact_mod: FxHashMap<String, Vec<usize>>,
+    wild_mod: Vec<usize>,
+    default_mod: ModuleClassifiers,
+}
+
+impl CompiledClassifiers {
+    pub fn new(all: Vec<Classify>) -> Self {
+        let mut entries = Vec::with_capacity(all.len());
+        let mut global_mod = Vec::new();
+        let mut exact_mod: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut wild_mod = Vec::new();
+        for (i, c) in all.iter().enumerate() {
+            let mp = WildcardPat::new(&c.module);
+            match &mp {
+                WildcardPat::Any => global_mod.push(i),
+                WildcardPat::Exact(s) => exact_mod.entry(s.clone()).or_default().push(i),
+                WildcardPat::MatchAll | WildcardPat::PrefixDot(_) | WildcardPat::SuffixDot(_) | WildcardPat::PrefixOne(_) | WildcardPat::ContainsSeg(_) | WildcardPat::Parts(_) => wild_mod.push(i),
+            }
+            entries.push(CompiledEntry {
+                severity: c.severity,
+                hint: c.hint.clone(),
+                module: mp,
+                decl: WildcardPat::new(&c.decl),
+            });
+        }
+        let default_mod = ModuleClassifiers::from_entries(global_mod.iter().map(|&i| &entries[i]));
+        CompiledClassifiers { all, entries, global_mod, exact_mod, wild_mod, default_mod }
+    }
+
+    pub fn for_module(&self, mod_name: &str, local: &[Classify]) -> ModCls<'_> {
+        let mut extra: Vec<usize> = Vec::new();
+        if !mod_name.is_empty() {
+            if let Some(ex) = self.exact_mod.get(mod_name) {
+                extra.extend_from_slice(ex);
+            } else if mod_name.as_bytes().contains(&b'/') {
+                let norm = mod_name.replace('/', ".");
+                if let Some(ex) = self.exact_mod.get(&norm) {
+                    extra.extend_from_slice(ex);
+                }
+            }
+            for &i in &self.wild_mod {
+                if self.entries[i].module.matches(mod_name) {
+                    extra.push(i);
+                }
+            }
+        }
+        if extra.is_empty() && local.is_empty() {
+            return ModCls::Borrowed(&self.default_mod);
+        }
+        let mut idxs = Vec::with_capacity(self.global_mod.len() + extra.len());
+        idxs.extend_from_slice(&self.global_mod);
+        idxs.extend_from_slice(&extra);
+        idxs.sort_unstable();
+        let local_entries: Vec<CompiledEntry> = local
+            .iter()
+            .map(|c| CompiledEntry {
+                severity: c.severity,
+                hint: c.hint.clone(),
+                module: WildcardPat::Any,
+                decl: WildcardPat::new(&c.decl),
+            })
+            .collect();
+        let mc = ModuleClassifiers::from_entries(idxs.iter().map(|&i| &self.entries[i]).chain(local_entries.iter()));
+        ModCls::Owned(mc)
+    }
+}
 
 /// Everything about a module that the hints use.
 pub struct Ctx<'a> {
@@ -37,13 +333,13 @@ pub struct Ctx<'a> {
     pub scope: &'a Scope,
     pub m: &'a ModuleEx,
     /// The classifications that apply to this module.
-    pub cls: Vec<Classify>,
+    pub cls: &'a ModuleClassifiers,
     pub module_name: Vec<String>,
     /// The name of the declaration being checked.
     pub decl_name: std::cell::RefCell<Vec<String>>,
     pub filter: &'a Filter,
-    /// `wanted` for the current declaration.
-    pub wanted_cache: std::cell::RefCell<HashMap<(String, Severity), bool>>,
+    /// `wanted` cache: `hint -> [u8; 4]` indexed by `Severity as usize` (0=unset, 1=false, 2=true).
+    pub wanted_cache: std::cell::RefCell<FxHashMap<String, [u8; 4]>>,
 }
 
 /// Which ideas the run reports, as HLint's `keep`.
@@ -70,21 +366,39 @@ impl Filter {
 impl<'a> Ctx<'a> {
     /// Would an idea from the current declaration be reported? Ideas that
     /// would not are not built, as HLint never renders them.
+    #[inline]
     pub fn wanted(&self, sev: Severity, hint: &str) -> bool {
-        if let Some(b) = self.wanted_cache.borrow().get(&(hint.to_string(), sev)) {
-            return *b;
+        let slot = sev as usize;
+        if let Some(arr) = self.wanted_cache.borrow().get(hint) {
+            let v = arr[slot];
+            if v != 0 {
+                return v == 2;
+            }
         }
-        let decl = self.decl_name.borrow();
-        let s = classify_severity(&self.cls, sev, hint, &self.module_name, &decl);
+        let s = if self.cls.has_decl_rules {
+            let decl = self.decl_name.borrow();
+            self.cls.classify_severity(sev, hint, &decl)
+        } else {
+            self.cls.classify_severity(sev, hint, &[])
+        };
         let b = self.filter.keep(s, hint);
-        self.wanted_cache.borrow_mut().insert((hint.to_string(), sev), b);
+        let mut cache = self.wanted_cache.borrow_mut();
+        if let Some(arr) = cache.get_mut(hint) {
+            arr[slot] = if b { 2 } else { 1 };
+        } else {
+            let mut arr = [0u8; 4];
+            arr[slot] = if b { 2 } else { 1 };
+            cache.insert(hint.to_string(), arr);
+        }
         b
     }
 
     /// Set the declaration being checked.
     pub fn set_decl(&self, names: Vec<String>) {
-        *self.decl_name.borrow_mut() = names;
-        self.wanted_cache.borrow_mut().clear();
+        if self.cls.has_decl_rules {
+            *self.decl_name.borrow_mut() = names;
+            self.wanted_cache.borrow_mut().clear();
+        }
     }
 
     pub fn ispan(&self, s: Span) -> ISpan {
@@ -105,7 +419,7 @@ pub fn rspan(s: Span) -> RSpan {
 pub struct Hints {
     pub matcher: matching::Matcher,
     pub rebindable_matcher: matching::Matcher,
-    pub classifiers: Vec<Classify>,
+    pub classifiers: CompiledClassifiers,
     pub builtin: Vec<Builtin>,
     pub restrictions: restrict::Restrictions,
     pub filter: Filter,
@@ -218,13 +532,15 @@ impl Hints {
                 builtin.push(b);
             }
         }
-        let classifiers = settings
-            .iter()
-            .filter_map(|s| match s {
-                Setting::Classify(c) => Some(c.clone()),
-                _ => None,
-            })
-            .collect();
+        let classifiers = CompiledClassifiers::new(
+            settings
+                .iter()
+                .filter_map(|s| match s {
+                    Setting::Classify(c) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect(),
+        );
         let matcher = matching::Matcher::new(&rules);
         let rebindable_matcher = matching::Matcher::new(&rebindable);
         let restrictions = restrict::Restrictions::new(settings);
@@ -252,39 +568,57 @@ pub fn mod_name(m: &Module) -> String {
 /// Apply all hints to one module: `applyHintsReal` for a single module.
 pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Idea> {
     let scope = Scope::create(&m.module.imports);
-    let mut classifiers = hints.classifiers.clone();
+    let mut local_cls = Vec::new();
     for d in &m.module.decls {
         if let Decl::Ann(a) = &d.node {
             if let Some(c) = read_pragma(a) {
-                classifiers.push(c);
+                local_cls.push(c);
             }
         }
     }
     for c in &m.comments {
-        classifiers.extend(read_comment(m, c));
+        if c.kind == crate::lexer::CommentKind::Block {
+            local_cls.extend(read_comment(m, c));
+        }
     }
     let name = mod_name(&m.module);
+    let mod_cls = hints.classifiers.for_module(&name, &local_cls);
     let ctx = Ctx {
         settings,
         scope: &scope,
         m,
-        cls: classifiers.clone(),
+        cls: &mod_cls,
         module_name: if name.is_empty() { vec![] } else { vec![name.clone()] },
         decl_name: std::cell::RefCell::new(vec![]),
         filter: &hints.filter,
-        wanted_cache: std::cell::RefCell::new(HashMap::new()),
+        wanted_cache: std::cell::RefCell::new(FxHashMap::default()),
     };
     let env = ModEnv::new(&ctx);
     let modu_ideas = module_hints(hints, &ctx);
     let mut module_ideas = order(&name, &[], modu_ideas);
     let mut decl_ideas: Vec<Idea> = Vec::new();
+    let mut match_wanted: Vec<u8> = Vec::new();
     for d in &m.module.decls {
-        let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
-        ctx.set_decl(dn.clone());
-        let ideas = decl_hints(hints, &ctx, &env, d);
-        decl_ideas.extend(order(&name, &dn, ideas));
+        if mod_cls.has_decl_rules {
+            let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
+            ctx.set_decl(dn.clone());
+            match_wanted.fill(0);
+            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_wanted);
+            if !ideas.is_empty() {
+                decl_ideas.extend(order(&name, &dn, ideas));
+            }
+        } else {
+            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_wanted);
+            if !ideas.is_empty() {
+                let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
+                decl_ideas.extend(order(&name, &dn, ideas));
+            }
+        }
     }
     module_ideas = merge_ideas(module_ideas, decl_ideas);
+    if module_ideas.is_empty() {
+        return module_ideas;
+    }
     let unsound = unsound_hints(m);
     // `removeRequiresExtensionNotes` looks only at the module's comments
     let exts: Vec<String> = {
@@ -299,7 +633,7 @@ pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Ide
                 Note::RequiresExtension(x) => !exts.contains(x),
                 _ => true,
             });
-            classify(&classifiers, &mut i);
+            i.severity = mod_cls.classify_severity(i.severity, &i.hint, &i.decl);
             i
         })
         .collect()
@@ -479,12 +813,23 @@ pub fn classify_severity(cls: &[Classify], sev: Severity, hint: &str, module: &[
 /// `wildcardMatch`: a file pattern match with `.` as the separator.
 pub fn wildcard_match(p: &str, m: &str) -> bool {
     if !p.contains('*') {
-        // without wildcards, the components must be equal
         let norm = |c: char| if c == '/' { '.' } else { c };
         return p.len() == m.len() && p.chars().map(norm).eq(m.chars().map(norm));
     }
-    let ps: Vec<&str> = p.split(['.', '/']).collect();
-    let ms: Vec<&str> = m.split(['.', '/']).collect();
+    let mut p_stack = [""; 16];
+    let mut pn = 0;
+    let mut p_over: Option<Vec<&str>> = None;
+    for part in p.split(['.', '/']) {
+        if let Some(v) = &mut p_over { v.push(part); } else if pn < 16 { p_stack[pn] = part; pn += 1; } else { let mut v = p_stack.to_vec(); v.push(part); p_over = Some(v); }
+    }
+    let mut m_stack = [""; 16];
+    let mut mn = 0;
+    let mut m_over: Option<Vec<&str>> = None;
+    for part in m.split(['.', '/']) {
+        if let Some(v) = &mut m_over { v.push(part); } else if mn < 16 { m_stack[mn] = part; mn += 1; } else { let mut v = m_stack.to_vec(); v.push(part); m_over = Some(v); }
+    }
+    let ps: &[&str] = p_over.as_deref().unwrap_or(&p_stack[..pn]);
+    let ms: &[&str] = m_over.as_deref().unwrap_or(&m_stack[..mn]);
     fn go(ps: &[&str], ms: &[&str]) -> bool {
         match ps.first() {
             None => ms.is_empty(),
@@ -492,7 +837,7 @@ pub fn wildcard_match(p: &str, m: &str) -> bool {
             Some(p) => !ms.is_empty() && star_match(p.as_bytes(), ms[0].as_bytes()) && go(&ps[1..], &ms[1..]),
         }
     }
-    go(&ps, &ms)
+    go(ps, ms)
 }
 
 fn star_match(p: &[u8], s: &[u8]) -> bool {
@@ -673,7 +1018,7 @@ fn module_hints(hints: &Hints, ctx: &Ctx) -> Vec<Idea> {
 
 /// Work shared by every declaration of a module.
 pub struct ModEnv {
-    pub seen_names: std::collections::HashSet<String>,
+    pub seen_names: FxHashSet<String>,
     pub rebindable: bool,
     pub numeric_underscores: bool,
     pub overloaded_lists: bool,
@@ -746,10 +1091,10 @@ pub fn print_hint_times() {
     }
 }
 
-fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl) -> Vec<Idea> {
+fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl, match_wanted: &mut Vec<u8>) -> Vec<Idea> {
     let mut out = Vec::new();
     let matcher = if env.rebindable { &hints.rebindable_matcher } else { &hints.matcher };
-    out.extend(timed(0, || matcher.find_ideas(ctx, d)));
+    out.extend(timed(0, || matcher.find_ideas_with_buf(ctx, d, match_wanted)));
     for b in &hints.builtin {
         let slot = 1 + ALL_BUILTINS.iter().position(|x| x == b).unwrap_or(0);
         timed(slot, || match b {

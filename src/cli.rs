@@ -433,7 +433,8 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
         })
         .collect();
     fixities.extend(default_fixities());
-    Ok(ParseFlags { cpp, base: BaseFlags { language, enabled, disabled }, fixities })
+    let fixity_table = crate::fixity::FixityTable::new(&fixities);
+    Ok(ParseFlags { cpp, base: BaseFlags::new(language, enabled, disabled), fixities, fixity_table })
 }
 
 /// `cmdHintFiles`: the built-in configuration, then the implicit or
@@ -580,32 +581,142 @@ fn join(p: &str, f: &str) -> String {
     }
 }
 
-fn list_files_acyclic(enter: &dyn Fn(&str) -> bool, dir: &str, ancestors: &mut Vec<PathBuf>) -> Vec<String> {
+#[cfg(unix)]
+type DirId = (u64, u64);
+#[cfg(not(unix))]
+type DirId = PathBuf;
+
+#[cfg(unix)]
+fn dir_id(dir: &str) -> Option<DirId> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(dir).ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_id(dir: &str) -> Option<DirId> {
+    std::fs::canonicalize(dir).ok()
+}
+
+fn avoid_dir_name(name: &str) -> bool {
+    name.starts_with('_') || (name.starts_with('.') && !name.bytes().all(|b| b == b'.')) || name == "dist" || name == "dist-newstyle"
+}
+
+fn has_matching_ext(name: &str, exts: &[String]) -> bool {
+    let Some(dot) = name.rfind('.') else { return false };
+    if dot == 0 {
+        return false;
+    }
+    let ext = &name[dot + 1..];
+    exts.iter().any(|e| e == ext)
+}
+
+fn join_dir(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        let mut s = String::with_capacity(dir.len() + name.len());
+        s.push_str(dir);
+        s.push_str(name);
+        s
+    } else {
+        let mut s = String::with_capacity(dir.len() + 1 + name.len());
+        s.push_str(dir);
+        s.push('/');
+        s.push_str(name);
+        s
+    }
+}
+
+fn walk_dir_acyclic(
+    dir: &str,
+    exts: &[String],
+    ignore_globs: &[String],
+    ancestors: &[DirId],
+    par_depth: usize,
+) -> Vec<String> {
     let trimmed = dir.trim_end_matches('/');
-    if !enter(if trimmed.is_empty() { dir } else { trimmed }) {
+    let check_path = if trimmed.is_empty() { dir } else { trimmed };
+    let base_name = Path::new(check_path).file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+    if avoid_dir_name(&base_name)
+        || (!ignore_globs.is_empty() && ignore_globs.iter().any(|g| glob_match(g, check_path.strip_prefix("./").unwrap_or(check_path))))
+    {
         return vec![];
     }
-    let canonical = match std::fs::canonicalize(dir) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    if ancestors.contains(&canonical) {
+    let Some(id) = dir_id(dir) else { return vec![] };
+    if ancestors.contains(&id) {
         return vec![];
     }
-    let mut entries: Vec<String> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|x| !x.chars().all(|c| c == '.')).collect(),
-        Err(_) => vec![],
-    };
-    entries.sort();
-    let paths: Vec<String> = entries.iter().map(|x| Path::new(dir).join(x).to_string_lossy().to_string()).collect();
-    let (dirs, files): (Vec<String>, Vec<String>) = paths.into_iter().partition(|p| Path::new(p).is_dir());
-    ancestors.push(canonical);
-    let mut out = files;
-    for d in dirs {
-        out.extend(list_files_acyclic(enter, &d, ancestors));
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            let lossy = fname.to_string_lossy();
+            if lossy.bytes().all(|b| b == b'.') {
+                continue;
+            }
+            let p = join_dir(dir, &lossy);
+            if Path::new(&p).is_dir() {
+                dirs.push(p);
+            } else if !lossy.starts_with('.') && has_matching_ext(&lossy, exts) {
+                if ignore_globs.is_empty() || !ignore_globs.iter().any(|g| glob_match(g, p.strip_prefix("./").unwrap_or(&p))) {
+                    files.push(p);
+                }
+            }
+            continue;
+        };
+        if name.bytes().all(|b| b == b'.') {
+            continue;
+        }
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_file() => false,
+            _ => {
+                // Symlink or unknown: only stat if it's not an ignored dir name
+                let p = join_dir(dir, name);
+                if Path::new(&p).is_dir() {
+                    if !avoid_dir_name(name) {
+                        dirs.push(p);
+                    }
+                    continue;
+                }
+                false
+            }
+        };
+        if is_dir {
+            if !avoid_dir_name(name) {
+                dirs.push(join_dir(dir, name));
+            }
+        } else if !name.starts_with('.') && has_matching_ext(name, exts) {
+            let p = join_dir(dir, name);
+            if ignore_globs.is_empty() || !ignore_globs.iter().any(|g| glob_match(g, p.strip_prefix("./").unwrap_or(&p))) {
+                files.push(p);
+            }
+        }
     }
-    ancestors.pop();
-    out
+    files.sort_unstable();
+    dirs.sort_unstable();
+    if dirs.is_empty() {
+        return files;
+    }
+    let mut next_anc = Vec::with_capacity(ancestors.len() + 1);
+    next_anc.extend_from_slice(ancestors);
+    next_anc.push(id);
+    if par_depth > 0 && dirs.len() > 1 {
+        use rayon::prelude::*;
+        let sub: Vec<Vec<String>> = dirs
+            .par_iter()
+            .map(|d| walk_dir_acyclic(d, exts, ignore_globs, &next_anc, par_depth - 1))
+            .collect();
+        for s in sub {
+            files.extend(s);
+        }
+    } else {
+        for d in dirs {
+            files.extend(walk_dir_acyclic(&d, exts, ignore_globs, &next_anc, 0));
+        }
+    }
+    files
 }
 
 fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
@@ -619,22 +730,8 @@ fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
         let full = join(p, file);
         let pp = Path::new(&full);
         if pp.is_dir() {
-            let avoid_dir = |x: &str| -> bool {
-                let y = Path::new(x).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                y.starts_with('_') || (y.starts_with('.') && !y.chars().all(|c| c == '.')) || y == "dist" || y == "dist-newstyle" || ignore(x)
-            };
-            let avoid_file = |x: &str| -> bool {
-                let y = Path::new(x).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                y.starts_with('.') || ignore(x)
-            };
-            let xs = list_files_acyclic(&|x| !avoid_dir(x), &full, &mut Vec::new());
-            return Ok(xs
-                .into_iter()
-                .filter(|x| {
-                    let e = Path::new(x).extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                    exts.contains(&e) && !avoid_file(x)
-                })
-                .collect());
+            let par_depth = if cmd.threads == 1 { 0 } else { 3 };
+            return Ok(walk_dir_acyclic(&full, &exts, &cmd.ignore_glob, &[], par_depth));
         }
         if pp.is_file() {
             return Ok(if ignore(&full) { vec![] } else { vec![full] });
@@ -734,7 +831,7 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
     };
     let src = match decode_source(file, &bytes) {
         Ok(s) => s,
-        Err(e) => return (vec![parse_failure_idea(e, &hints.classifiers)], true),
+        Err(e) => return (vec![parse_failure_idea(e, &hints.classifiers.all)], true),
     };
     match crate::timing::timed("Parse", file, || parse_module_ex(flags, file, &src)) {
         Ok(m) => (crate::timing::timed("Execute hints", file, || apply_hints(hints, settings, &m)), false),
@@ -742,7 +839,7 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
             eprintln!("hslint-rs: {}", e.msg);
             std::process::exit(1)
         }
-        Err(e) => (vec![parse_failure_idea(e, &hints.classifiers)], true),
+        Err(e) => (vec![parse_failure_idea(e, &hints.classifiers.all)], true),
     }
 }
 
@@ -921,17 +1018,28 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
     // `hlint lint FILE` is the old multi-mode command line, unless there is
     // a `lint` directory
     let given: &[String] = if cmd.files.first().is_some_and(|f| f == "lint") && !Path::new("lint").is_dir() { &cmd.files[1..] } else { &cmd.files };
+    let threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads };
+    let threads = threads.max(1);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(1024 * 1024 * 1024).build().expect("thread pool");
     let mut files = Vec::new();
-    for f in given {
-        files.extend(resolve_file(&cmd, f)?);
+    if threads > 1 {
+        let res: Result<Vec<Vec<String>>, String> = pool.install(|| {
+            use rayon::prelude::*;
+            given.par_iter().map(|f| resolve_file(&cmd, f)).collect()
+        });
+        for xs in res? {
+            files.extend(xs);
+        }
+    } else {
+        for f in given {
+            files.extend(resolve_file(&cmd, f)?);
+        }
     }
     if files.is_empty() {
         return Err("No files found".to_string());
     }
     let mut hints = Hints::new(&settings);
     hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
-    let threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads };
-    let threads = threads.min(files.len()).max(1);
     let filtered: Vec<Severity> = if cmd.show_all {
         vec![]
     } else if cmd.ignore_suggestions {
@@ -940,7 +1048,6 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
         vec![Severity::Ignore]
     };
     let keep = |i: &Idea| !filtered.contains(&i.severity) && (cmd.only.is_empty() || cmd.only.contains(&i.hint));
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(1024 * 1024 * 1024).build().expect("thread pool");
     let results: Vec<(Vec<Idea>, bool)> = pool.install(|| {
         use rayon::prelude::*;
         let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();

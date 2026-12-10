@@ -246,7 +246,12 @@ impl<'a> Parser<'a> {
             let span = Span { el: s.sl, ec: s.sc + 3, ..s };
             return Err(ParseError { span, msg: "parse error on input `\"\"\"'".to_string(), code: 58481 });
         }
-        if let Tok::QuasiQuote(_, _, body) | Tok::QQuasiQuote(_, _, _, body) = &self.tok.tok {
+        let qq_body = match &self.tok.tok {
+            Tok::QuasiQuote(b) => Some(&b.2),
+            Tok::QQuasiQuote(b) => Some(&b.3),
+            _ => None,
+        };
+        if let Some(body) = qq_body {
             // GHC's last token is the opening `[quoter|', and the text it
             // reports is that many bytes before the end of the quote
             let s = self.tok.span;
@@ -301,11 +306,10 @@ impl<'a> Parser<'a> {
 
     /// Peek at the token after the current one.
     pub fn peek2(&mut self) -> PResult<Token> {
-        let s = self.snapshot();
-        self.advance()?;
-        let t = self.tok.clone();
-        self.restore(s);
-        Ok(t)
+        let s = self.lex.snapshot();
+        let next = self.lex.next_token();
+        self.lex.restore(s);
+        next.map_err(ParseError::from)
     }
 
     /// GHC's `close`: a virtual close brace, or the error rule that pops the

@@ -12,7 +12,8 @@ use crate::scope::{scope_match, scope_move, Scope};
 use crate::span::{Str, NO_SPAN};
 use crate::unify::{substitute, unify_exp, valid_subst, Subst, E};
 use crate::visit::{walk_expr_mut, walk_pat_mut, walk_type_mut, MutVisitor, Visitor};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet as HashSet;
 
 /// Strip the locations of a rule, as `stripLocs` does.
 struct StripLocs;
@@ -99,15 +100,23 @@ const OP_TAG: u8 = 9;
 
 pub static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+const ANY_ROOT: u8 = 255;
+
+struct AnchorRule {
+    rule_idx: u32,
+    root: u8,
+    /// Required names OTHER than the anchor itself.
+    extra: Box<[u32]>,
+}
+
 pub struct Matcher {
     rules: Vec<HintRule>,
-    name_ids: HashMap<Str, u32>,
-    /// For each name id, the rules anchored on it with their required names.
-    by_anchor: HashMap<u32, Vec<(usize, Vec<u32>)>>,
-    root_of: Vec<Option<u8>>,
+    name_ids: FxHashMap<Str, u32>,
+    /// Dense table indexed by `anchor_id as usize`.
+    by_anchor: Vec<Vec<AnchorRule>>,
     /// For each root constructor, the rules that require no names and may
     /// match it.
-    unanchored_by_root: Vec<Vec<usize>>,
+    unanchored_by_root: [Vec<u32>; NUM_TAGS],
 }
 
 /// `requiredNames`
@@ -131,7 +140,7 @@ fn root_constructor(lhs: &LExpr) -> Option<u8> {
 impl Matcher {
     pub fn new(rules: &[HintRule]) -> Matcher {
         let rules: Vec<HintRule> = rules.iter().flat_map(read_rule).collect();
-        let mut name_ids: HashMap<Str, u32> = HashMap::new();
+        let mut name_ids: FxHashMap<Str, u32> = FxHashMap::default();
         let mut required: Vec<Vec<u32>> = Vec::new();
         for r in &rules {
             let mut ids: Vec<u32> = required_names(&r.lhs)
@@ -141,50 +150,59 @@ impl Matcher {
                     *name_ids.entry(n).or_insert(k)
                 })
                 .collect();
-            ids.sort();
+            ids.sort_unstable();
             ids.dedup();
             required.push(ids);
         }
-        let mut count: HashMap<u32, usize> = HashMap::new();
+        let num_names = name_ids.len();
+        let mut count: Vec<usize> = vec![0; num_names];
         for ns in &required {
-            for n in ns {
-                *count.entry(*n).or_default() += 1;
+            for &n in ns {
+                count[n as usize] += 1;
             }
         }
-        let mut by_anchor: HashMap<u32, Vec<(usize, Vec<u32>)>> = HashMap::new();
-        let mut unanchored = Vec::new();
+        let root_of: Vec<u8> = rules.iter().map(|r| root_constructor(&r.lhs).unwrap_or(ANY_ROOT)).collect();
+        let mut by_anchor: Vec<Vec<AnchorRule>> = (0..num_names).map(|_| Vec::new()).collect();
+        let mut unanchored: Vec<u32> = Vec::new();
         for (i, ns) in required.iter().enumerate() {
             if ns.is_empty() {
-                unanchored.push(i);
+                unanchored.push(i as u32);
             } else {
-                let anchor = *ns.iter().min_by_key(|n| (count[*n], **n)).unwrap();
-                by_anchor.entry(anchor).or_default().push((i, ns.clone()));
+                let anchor = *ns.iter().min_by_key(|&&n| (count[n as usize], n)).unwrap();
+                let extra: Box<[u32]> = ns.iter().copied().filter(|&x| x != anchor).collect();
+                by_anchor[anchor as usize].push(AnchorRule { rule_idx: i as u32, root: root_of[i], extra });
             }
         }
-        let root_of: Vec<Option<u8>> = rules.iter().map(|r| root_constructor(&r.lhs)).collect();
-        let fits = |i: usize, t: u8| match root_of[i] {
-            None => true,
-            Some(r) => r == t || (r == APP_TAG && t == OP_TAG),
-        };
-        let unanchored_by_root = (0..NUM_TAGS as u8).map(|t| unanchored.iter().copied().filter(|i| fits(*i, t)).collect()).collect();
-        Matcher { rules, name_ids, by_anchor, root_of, unanchored_by_root }
+        let fits = |r: u8, t: u8| r == ANY_ROOT || r == t || (r == APP_TAG && t == OP_TAG);
+        let unanchored_by_root: [Vec<u32>; NUM_TAGS] =
+            std::array::from_fn(|t| unanchored.iter().copied().filter(|&i| fits(root_of[i as usize], t as u8)).collect());
+        Matcher { rules, name_ids, by_anchor, unanchored_by_root }
     }
 
-    fn fits(&self, i: usize, subject_root: u8) -> bool {
-        match self.root_of[i] {
-            None => true,
-            Some(t) => t == subject_root || (t == APP_TAG && subject_root == OP_TAG),
-        }
+    pub fn num_rules(&self) -> usize {
+        self.rules.len()
     }
 
-    fn candidates(&self, present: &[u32], root: u8, hits: &mut Vec<usize>) {
+    #[inline]
+    fn fits_root(rule_root: u8, subject_root: u8) -> bool {
+        rule_root == ANY_ROOT || rule_root == subject_root || (rule_root == APP_TAG && subject_root == OP_TAG)
+    }
+
+    fn candidates(&self, present: &[u32], root: u8, hits: &mut Vec<u32>) {
         hits.clear();
-        for n in present {
-            if let Some(rs) = self.by_anchor.get(n) {
-                for (i, ns) in rs {
-                    if self.fits(*i, root) && ns.iter().all(|x| present.binary_search(x).is_ok()) {
-                        hits.push(*i);
-                    }
+        for &n in present {
+            for r in &self.by_anchor[n as usize] {
+                if Self::fits_root(r.root, root)
+                    && (r.extra.is_empty()
+                        || r.extra.iter().all(|&x| {
+                            if present.len() <= 16 {
+                                present.contains(&x)
+                            } else {
+                                present.binary_search(&x).is_ok()
+                            }
+                        }))
+                {
+                    hits.push(r.rule_idx);
                 }
             }
         }
@@ -197,37 +215,61 @@ impl Matcher {
         hits.sort_unstable();
     }
 
-    /// `findIdeas`
-    pub fn find_ideas(&self, ctx: &Ctx, decl: &LDecl) -> Vec<Idea> {
+    /// `findIdeas`, reusing `wanted` (0=unset, 1=false, 2=true) across declarations.
+    pub fn find_ideas_with_buf(&self, ctx: &Ctx, decl: &LDecl, wanted: &mut Vec<u8>) -> Vec<Idea> {
         if self.rules.is_empty() {
             return vec![];
         }
+        if wanted.len() != self.rules.len() {
+            wanted.clear();
+            wanted.resize(self.rules.len(), 0);
+        }
         let mut out = Vec::new();
-        // whether each rule's ideas are reported in this declaration
-        let mut wanted: Vec<Option<bool>> = vec![None; self.rules.len()];
+        let timing = super::hint_timing();
+        let mut subjects: Vec<(Option<(usize, &LExpr)>, &LExpr, u32, u32)> = Vec::new();
+        let mut pool: Vec<u32> = Vec::new();
+        let mut seen: Vec<u64> = vec![0; (self.by_anchor.len() + 63) / 64];
+        let mut cands: Vec<u32> = Vec::new();
+        let mut eu: crate::unify::ESubst = Vec::new();
         for (name, root) in find_decls(decl) {
-            let mut subjects: Vec<(Option<(usize, &LExpr)>, &LExpr, Vec<u32>)> = Vec::new();
-            let t0 = std::time::Instant::now();
-            self.subjects(None, root, &mut subjects);
-            if super::hint_timing() {
+            subjects.clear();
+            pool.clear();
+            let t0 = if timing { Some(std::time::Instant::now()) } else { None };
+            self.collect_subjects(None, root, &mut subjects, &mut pool, &mut seen);
+            if let Some(t0) = t0 {
                 STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut cands: Vec<usize> = Vec::new();
-            for (parent, x, names) in &subjects {
+            for &(parent, x, start, len) in &subjects {
                 let root_idx = ctor_index(&x.node);
-                self.candidates(names, root_idx, &mut cands);
-                if super::hint_timing() {
+                let names = &pool[start as usize..(start + len) as usize];
+                let slice: &[u32] = if names.is_empty() {
+                    &self.unanchored_by_root[root_idx as usize]
+                } else {
+                    self.candidates(names, root_idx, &mut cands);
+                    &cands
+                };
+                if timing {
                     STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    STATS[1].fetch_add(cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
-                    STATS[2].fetch_add(names.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    STATS[1].fetch_add(slice.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    STATS[2].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
-                for &i in cands.iter() {
+                for &ri in slice {
+                    let i = ri as usize;
                     let m = &self.rules[i];
-                    let w = *wanted[i].get_or_insert_with(|| ctx.wanted(m.severity, &m.name));
+                    let w = match wanted[i] {
+                        2 => true,
+                        1 => false,
+                        _ => {
+                            let b = ctx.wanted(m.severity, &m.name);
+                            wanted[i] = if b { 2 } else { 1 };
+                            b
+                        }
+                    };
                     if !w {
                         continue;
                     }
-                    if let Some((y, tpl, notes, subst)) = match_idea(ctx.scope, &name, m, *parent, x) {
+                    eu.clear();
+                    if let Some((y, tpl, notes, subst)) = match_idea(ctx.scope, &name, m, parent, x, &mut eu) {
                         let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: subst, orig: show_expr(&tpl) };
                         let mut idea = ctx.raw_idea(m.severity, &m.name, x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
                         idea.notes = notes;
@@ -239,25 +281,115 @@ impl Matcher {
         out
     }
 
-    /// `subjects`: every subexpression in pre-order with the required names
-    /// it contains.
-    fn subjects<'a>(&self, parent: Option<(usize, &'a LExpr)>, x: &'a LExpr, out: &mut Vec<(Option<(usize, &'a LExpr)>, &'a LExpr, Vec<u32>)>) -> Vec<u32> {
+    pub fn find_ideas(&self, ctx: &Ctx, decl: &LDecl) -> Vec<Idea> {
+        let mut wanted = Vec::new();
+        self.find_ideas_with_buf(ctx, decl, &mut wanted)
+    }
+
+    /// `subjects`: every subexpression in pre-order with its range `(start, len)`
+    /// of deduplicated required name ids in `pool`. Reuses single-child slices
+    /// with zero copying!
+    fn collect_subjects<'a>(
+        &self,
+        parent: Option<(usize, &'a LExpr)>,
+        x: &'a LExpr,
+        out: &mut Vec<(Option<(usize, &'a LExpr)>, &'a LExpr, u32, u32)>,
+        pool: &mut Vec<u32>,
+        seen: &mut [u64],
+    ) -> (u32, u32) {
         let pos = out.len();
-        out.push((parent, x, Vec::new()));
-        let mut names: Vec<u32> = Vec::new();
-        if let Expr::Var(n) = &x.node {
-            if let Some(id) = self.name_ids.get(&n.node.occ) {
-                names.push(*id);
+        out.push((parent, x, 0, 0));
+        let own = match &x.node {
+            Expr::Var(n) => self.name_ids.get(&n.node.occ).copied(),
+            _ => None,
+        };
+        // Fast path for leaf nodes with no child expressions
+        if matches!(x.node, Expr::Var(_) | Expr::UnboundVar(_) | Expr::OverLit(_) | Expr::Lit(_) | Expr::IPVar(_) | Expr::OverLabel(..)) {
+            if let Some(id) = own {
+                let s = pool.len() as u32;
+                pool.push(id);
+                out[pos].2 = s;
+                out[pos].3 = 1;
+                return (s, 1);
+            }
+            return (0, 0);
+        }
+        let mut first_slice: (u32, u32) = (0, 0);
+        let mut child_slices: [(u32, u32); 4] = [(0, 0); 4];
+        let mut n_nonempty = 0usize;
+        let mut overflow: Option<Vec<(u32, u32)>> = None;
+        let mut idx = 0usize;
+        for_each_expr_child(x, |c| {
+            let cs = self.collect_subjects(Some((idx, x)), c, out, pool, seen);
+            idx += 1;
+            if cs.1 > 0 {
+                if n_nonempty == 0 {
+                    first_slice = cs;
+                }
+                if let Some(v) = &mut overflow {
+                    v.push(cs);
+                } else if n_nonempty < 4 {
+                    child_slices[n_nonempty] = cs;
+                } else {
+                    let mut v = Vec::with_capacity(8);
+                    v.extend_from_slice(&child_slices);
+                    v.push(cs);
+                    overflow = Some(v);
+                }
+                n_nonempty += 1;
+            }
+        });
+        if own.is_none() {
+            if n_nonempty == 0 {
+                return (0, 0);
+            }
+            if n_nonempty == 1 {
+                // Single non-empty child: reuse its slice directly — ZERO copy!
+                out[pos].2 = first_slice.0;
+                out[pos].3 = first_slice.1;
+                return first_slice;
+            }
+        } else if n_nonempty == 0 {
+            let s = pool.len() as u32;
+            pool.push(own.unwrap());
+            out[pos].2 = s;
+            out[pos].3 = 1;
+            return (s, 1);
+        }
+        // Merge `own` + non-empty child slices into `pool` using `seen` bitset.
+        let start = pool.len() as u32;
+        if let Some(id) = own {
+            let w = (id as usize) >> 6;
+            let b = 1u64 << (id & 63);
+            seen[w] |= b;
+            pool.push(id);
+        }
+        let slices: &[(u32, u32)] = match &overflow {
+            Some(v) => v,
+            None => &child_slices[..n_nonempty],
+        };
+        for &(cs, cl) in slices {
+            for k in cs as usize..(cs + cl) as usize {
+                let id = pool[k];
+                let w = (id as usize) >> 6;
+                let b = 1u64 << (id & 63);
+                if seen[w] & b == 0 {
+                    seen[w] |= b;
+                    pool.push(id);
+                }
             }
         }
-        for (i, c) in expr_children(x).into_iter().enumerate() {
-            let cn = self.subjects(Some((i, x)), c, out);
-            names.extend(cn);
+        let end = pool.len();
+        for &id in &pool[start as usize..end] {
+            seen[(id as usize) >> 6] &= !(1u64 << (id & 63));
         }
-        names.sort();
-        names.dedup();
-        out[pos].2 = names.clone();
-        names
+        let len = (end as u32) - start;
+        if len > 16 {
+            pool[start as usize..end].sort_unstable();
+        }
+        out[pos].2 = start;
+        out[pos].3 = len;
+        (start, len)
     }
 }
 
@@ -312,7 +444,7 @@ fn read_rule(m: &HintRule) -> Vec<HintRule> {
             if v1 != v2 || l.is_empty() || !(l.len() > 1 || r.len() > 1) {
                 continue;
             }
-            let mut fv = std::collections::HashSet::new();
+            let mut fv = HashSet::default();
             if let Some(s) = &side {
                 fv.extend(vars(s));
             }
@@ -385,20 +517,20 @@ pub fn uses_rebindable_syntax(r: &HintRule) -> bool {
 // Matching
 
 /// `matchIdea`
-fn match_idea(
+fn match_idea<'a>(
     sb: &Scope,
     decl_name: &str,
     rule: &HintRule,
-    parent: Option<(usize, &LExpr)>,
-    x: &LExpr,
+    parent: Option<(usize, &'a LExpr)>,
+    x: &'a LExpr,
+    eu: &mut crate::unify::ESubst<'a>,
 ) -> Option<(LExpr, LExpr, Vec<Note>, Vec<(String, crate::idea::RSpan)>)> {
     let lhs = &rule.lhs;
     let rhs = &rule.rhs;
     let sa = &rule.scope;
     let nm = |a: &RdrName, b: &RdrName| scope_match(sa, a, sb, b);
-    let mut eu = Vec::new();
-    let extra = unify_exp(&nm, true, lhs, &E::R(x), &mut eu)?;
-    let u = valid_subst(&eu)?;
+    let extra = unify_exp(&nm, true, lhs, &E::R(x), eu)?;
+    let u = valid_subst(eu)?;
     let extra = extra.map(|e| e.build());
     let rhs2 = match extra {
         Some(fun) => rebracket1(app(fun, rhs.clone())),

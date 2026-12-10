@@ -2,7 +2,7 @@
 //! includes are evaluated, macros are expanded, C block comments are
 //! stripped, and `#line` directives become `{-# LINE #-}` pragmas.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -578,27 +578,42 @@ fn lines_cpp(s: &str) -> Vec<String> {
     if s.is_empty() {
         return out;
     }
+    let bytes = s.as_bytes();
+    let mut line_start = 0;
     let mut cur = String::new();
-    let mut cpp_mode = s.starts_with('#');
-    let cs: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if cpp_mode && c == '\\' && i + 1 < cs.len() && cs[i + 1] == '\n' {
+    let mut in_cont = false;
+    let mut cpp_mode = bytes[0] == b'#';
+    let mut pos = 0;
+    while let Some(off) = memchr::memchr(b'\n', &bytes[pos..]) {
+        let nl = pos + off;
+        if cpp_mode && nl > line_start && bytes[nl - 1] == b'\\' {
+            if !in_cont {
+                cur.push_str(&s[line_start..nl - 1]);
+                in_cont = true;
+            } else {
+                cur.push_str(&s[pos..nl - 1]);
+            }
             cur.push('\n');
-            i += 2;
+            pos = nl + 1;
             continue;
         }
-        if c == '\n' {
+        if in_cont {
+            cur.push_str(&s[pos..nl]);
             out.push(std::mem::take(&mut cur));
-            cpp_mode = i + 1 < cs.len() && cs[i + 1] == '#';
-            i += 1;
-            continue;
+            in_cont = false;
+        } else {
+            out.push(s[line_start..nl].to_string());
         }
-        cur.push(c);
-        i += 1;
+        pos = nl + 1;
+        line_start = pos;
+        cpp_mode = pos < bytes.len() && bytes[pos] == b'#';
     }
-    out.push(cur);
+    if in_cont {
+        cur.push_str(&s[pos..]);
+        out.push(cur);
+    } else {
+        out.push(s[line_start..].to_string());
+    }
     out
 }
 
@@ -621,7 +636,7 @@ struct Pass1<'a> {
 
 impl<'a> Pass1<'a> {
     fn run(&mut self, file: &str, input: &str) -> Result<(), CppError> {
-        let mut syms: SymTab = HashMap::new();
+        let mut syms: SymTab = HashMap::default();
         // `foldr insertST`: the first definition of a name wins
         for (s, d) in self.opts.defines.iter().rev() {
             let (n, hd) = define_macro(self.opts.ansi, &format!("{} {}", s, d));
@@ -1495,7 +1510,7 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
         text.push_str(l);
     }
     let toks = tokenise(false, true, opts.ansi, &text);
-    let mut st: SymTab = HashMap::new();
+    let mut st: SymTab = HashMap::default();
     for (s, d) in opts.defines.iter().rev() {
         let (n, hd) = define_macro(opts.ansi, &format!("{} {}", s, d));
         st.insert(n, hd);

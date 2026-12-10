@@ -546,12 +546,14 @@ impl<'a> Parser<'a> {
                 let t = self.advance()?;
                 Ok(Located::new(t.span, Type::Lit(TyLit::Str(src, s))))
             }
-            Tok::QuasiQuote(q, body, bspan) => {
+            Tok::QuasiQuote(b) => {
+                let (q, body, bspan) = *b;
                 let t = self.advance()?;
                 let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
                 Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
-            Tok::QQuasiQuote(m, q, body, bspan) => {
+            Tok::QQuasiQuote(b) => {
+                let (m, q, body, bspan) = *b;
                 let t = self.advance()?;
                 let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
                 Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))

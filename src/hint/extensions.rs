@@ -609,7 +609,7 @@ pub fn extensions_hint(ctx: &Ctx) -> Vec<Idea> {
     };
     let mut implied: BTreeMap<Ext, Ext> = BTreeMap::new();
     for e in &useful {
-        if let Some(a) = extension_implied_enabled_by(*e).into_iter().find(|a| useful.contains(a)) {
+        if let Some(a) = extension_implied_enabled_by(*e).iter().copied().find(|a| useful.contains(a)) {
             implied.insert(*e, a);
         }
     }
@@ -617,7 +617,7 @@ pub fn extensions_hint(ctx: &Ctx) -> Vec<Idea> {
     // disappear: (e, [a]) for each a that e implied which is still needed
     let mut pairs: Vec<(Ext, Ext)> = Vec::new();
     for e in extensions.iter().filter(|e| !keep.contains(e)) {
-        for a in extension_implies(*e).0 {
+        for &a in extension_implies(*e).0 {
             if !useful.contains(&a) && (used_th || f.used_ext(a)) {
                 pairs.push((*e, a));
             }

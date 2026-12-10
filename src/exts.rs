@@ -691,40 +691,73 @@ const IMPLIED_X_FLAGS_912: &[(Ext, bool, Ext)] = &[
     (Ext::LinearTypes, true, Ext::MonoLocalBinds),
 ];
 
+struct ImplyTables {
+    implies_on: [Vec<Ext>; NUM_EXTS],
+    implies_off: [Vec<Ext>; NUM_EXTS],
+    ordered_on: [Vec<Ext>; NUM_EXTS],
+    ordered_off: [Vec<Ext>; NUM_EXTS],
+    implied_enabled_by: [Vec<Ext>; NUM_EXTS],
+}
+
+fn build_imply_tables(flags: &[(Ext, bool, Ext)]) -> ImplyTables {
+    let mut implies_on: [Vec<Ext>; NUM_EXTS] = std::array::from_fn(|_| Vec::new());
+    let mut implies_off: [Vec<Ext>; NUM_EXTS] = std::array::from_fn(|_| Vec::new());
+    let mut ordered_on: [Vec<Ext>; NUM_EXTS] = std::array::from_fn(|_| Vec::new());
+    let mut ordered_off: [Vec<Ext>; NUM_EXTS] = std::array::from_fn(|_| Vec::new());
+    for (a, b, c) in flags.iter().rev() {
+        if *b {
+            implies_on[*a as usize].push(*c);
+        } else {
+            implies_off[*a as usize].push(*c);
+        }
+    }
+    for (a, b, c) in flags.iter() {
+        if *b {
+            ordered_on[*a as usize].push(*c);
+        } else {
+            ordered_off[*a as usize].push(*c);
+        }
+    }
+    let mut keys: Vec<Ext> = flags.iter().map(|x| x.0).collect();
+    keys.sort_by_key(|k| k.show());
+    keys.dedup();
+    let mut implied_enabled_by: [Vec<Ext>; NUM_EXTS] = std::array::from_fn(|_| Vec::new());
+    for e in ALL_EXTS {
+        let mut res = Vec::new();
+        for &k in &keys {
+            if implies_on[k as usize].contains(&e) {
+                res.push(k);
+            }
+        }
+        res.reverse();
+        implied_enabled_by[e as usize] = res;
+    }
+    ImplyTables { implies_on, implies_off, ordered_on, ordered_off, implied_enabled_by }
+}
+
+fn imply_tables() -> &'static ImplyTables {
+    static T912: std::sync::LazyLock<ImplyTables> = std::sync::LazyLock::new(|| build_imply_tables(IMPLIED_X_FLAGS_912));
+    static T914: std::sync::LazyLock<ImplyTables> = std::sync::LazyLock::new(|| build_imply_tables(&IMPLIED_X_FLAGS_914));
+    if crate::ghc::is_914() { &T914 } else { &T912 }
+}
+
 /// ghc-lib-parser-ex's `extensionImplications`, looked up for one
 /// extension: (enabled, disabled). Built with `Map.fromListWith (<>)`, so
 /// later entries come first.
-pub fn extension_implies(e: Ext) -> (Vec<Ext>, Vec<Ext>) {
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for (a, b, c) in implied_x_flags().iter().rev() {
-        if *a == e {
-            if *b {
-                on.push(*c)
-            } else {
-                off.push(*c)
-            }
-        }
-    }
-    (on, off)
+pub fn extension_implies(e: Ext) -> (&'static [Ext], &'static [Ext]) {
+    let t = imply_tables();
+    (&t.implies_on[e as usize], &t.implies_off[e as usize])
+}
+
+/// The implications of an extension in `impliedXFlags` order.
+pub fn extension_implies_ordered(e: Ext) -> (&'static [Ext], &'static [Ext]) {
+    let t = imply_tables();
+    (&t.ordered_on[e as usize], &t.ordered_off[e as usize])
 }
 
 /// Extensions that imply `e` is enabled.
-pub fn extension_implied_enabled_by(e: Ext) -> Vec<Ext> {
-    let mut res = Vec::new();
-    // Map.fromListWith (++) over the sorted implications map: keys in
-    // order of `show`, values accumulated newest first.
-    let mut keys: Vec<Ext> = implied_x_flags().iter().map(|x| x.0).collect();
-    keys.sort_by_key(|k| k.show());
-    keys.dedup();
-    for k in keys {
-        let (on, _) = extension_implies(k);
-        if on.contains(&e) {
-            res.push(k);
-        }
-    }
-    res.reverse();
-    res
+pub fn extension_implied_enabled_by(e: Ext) -> &'static [Ext] {
+    &imply_tables().implied_enabled_by[e as usize]
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

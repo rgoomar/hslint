@@ -45,8 +45,20 @@ pub fn unsafe_hint(ctx: &Ctx, noinline: &[String], d: &LDecl) -> Vec<Idea> {
     if !matches.alts.node[0].node.pats.node.is_empty() {
         return vec![];
     }
-    let unsafe_ = crate::hint::matching::bind_exprs(&Located::new(d.span, Bind::Fun { id: id.clone(), matches: matches.clone() })).into_iter().any(is_unsafe_app);
-    if !unsafe_ || noinline.contains(&id.node.occ.to_string()) {
+    let mut found = false;
+    struct V<'b>(&'b mut bool);
+    impl<'a> crate::visit::Visitor<'a> for V<'_> {
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            if is_unsafe_app(e) {
+                *self.0 = true;
+            }
+        }
+    }
+    crate::visit::walk_mg(&mut V(&mut found), matches);
+    if !found || noinline.iter().any(|n| n == id.node.occ.as_str()) {
+        return vec![];
+    }
+    if !ctx.wanted(Severity::Warning, "Missing NOINLINE pragma") {
         return vec![];
     }
     let pragma = format!("{{-# NOINLINE {} #-}}", show(&ppr_prefix_occ(&id.node)));

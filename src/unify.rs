@@ -1044,6 +1044,9 @@ fn kind_of(n: &RdrName) -> u8 {
 
 /// `unifyDef'`: same constructor, and every field unifies.
 fn unify_def<'a, T: Flat>(nm: NameMatch, x: &T, y: &'a T, out: &mut ESubst<'a>) -> bool {
+    if std::mem::discriminant(x) != std::mem::discriminant(y) {
+        return false;
+    }
     let mut ox = Out { toks: Vec::new() };
     let mut oy = Out { toks: Vec::new() };
     x.flat(&mut ox);
@@ -1166,6 +1169,27 @@ pub fn unify_exp<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut 
             }
             if op2.is_tag("&") {
                 return unify_exp(nm, root, x, &eapp(rhs2, lhs2), out);
+            }
+            // Fast rejection before allocating `eapp(eapp(op2, add_par(lhs2)), add_par(rhs2))`:
+            // `desugared` is an `App(App(op2, _), _)`, so only `App` or a unify-var can match it.
+            match &x.node {
+                Expr::Var(v) if is_unify_var(&v.node.occ) => {}
+                Expr::App(x1, _) => {
+                    let x1u = rem_paren(x1).unwrap_or(x1);
+                    match &x1u.node {
+                        Expr::Var(v) if !is_unify_var(&v.node.occ) => return None,
+                        Expr::App(x11, _) => {
+                            let x11u = rem_paren(x11).unwrap_or(x11);
+                            if let Expr::Var(v) = &x11u.node {
+                                if !is_unify_var(&v.node.occ) && !nm(&v.node, op2n) {
+                                    return None;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => return None,
             }
             let desugared = eapp(eapp(op2, add_par(lhs2)), add_par(rhs2));
             return unify_exp(nm, root, x, &desugared, out);

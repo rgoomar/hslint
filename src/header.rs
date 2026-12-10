@@ -487,63 +487,47 @@ pub struct BaseFlags {
     pub language: Option<Language>,
     pub enabled: Vec<Ext>,
     pub disabled: Vec<Ext>,
+    initial_mods: Vec<(bool, Ext)>,
+    initial_exts: ExtSet,
 }
 
 impl BaseFlags {
-    /// `withExtensions (concatMap impliedEnables enable) (concatMap impliedDisables disable)`
-    pub fn initial(&self) -> ExtFlags {
-        let mut mods = Vec::new();
-        for e in &self.enabled {
+    pub fn new(language: Option<Language>, enabled: Vec<Ext>, disabled: Vec<Ext>) -> Self {
+        let mut mods = Vec::with_capacity(enabled.len() + disabled.len() + 32);
+        for e in &enabled {
             mods.push((true, *e));
-            for x in extension_implies(*e).0 {
+            for &x in extension_implies(*e).0 {
                 mods.push((true, x));
             }
         }
-        for e in &self.disabled {
+        for e in &disabled {
             mods.push((false, *e));
-            for x in extension_implies(*e).1 {
+            for &x in extension_implies(*e).1 {
                 mods.push((false, x));
             }
         }
-        ExtFlags { language: None, mods }
+        let ef = ExtFlags { language, mods: mods.clone() };
+        let initial_exts = ef.flatten();
+        BaseFlags { language, enabled, disabled, initial_mods: mods, initial_exts }
+    }
+
+    /// `withExtensions (concatMap impliedEnables enable) (concatMap impliedDisables disable)`
+    #[inline]
+    pub fn initial(&self) -> ExtFlags {
+        ExtFlags { language: None, mods: self.initial_mods.clone() }
     }
 }
 
 fn set_ext(flags: &mut ExtFlags, e: Ext) {
     flags.mods.push((true, e));
-    let (on, off) = extension_implies_ordered(e);
-    // `foldr ($) (xopt_set dflags f) deps`: the deps are applied from the
-    // last to the first.
-    let mut deps: Vec<(bool, Ext)> = Vec::new();
-    for x in on {
-        deps.push((true, x));
+    let (on, off) = crate::exts::extension_implies_ordered(e);
+    // `foldr ($) (xopt_set dflags f) deps`: off in reverse, then on in reverse.
+    for &x in off.iter().rev() {
+        flags.mods.push((false, x));
     }
-    for x in off {
-        deps.push((false, x));
+    for &x in on.iter().rev() {
+        set_ext(flags, x);
     }
-    for (b, x) in deps.into_iter().rev() {
-        if b {
-            set_ext(flags, x);
-        } else {
-            flags.mods.push((false, x));
-        }
-    }
-}
-
-/// The implications of an extension in `impliedXFlags` order.
-fn extension_implies_ordered(e: Ext) -> (Vec<Ext>, Vec<Ext>) {
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for (a, b, c) in crate::exts::implied_x_flags().iter() {
-        if *a == e {
-            if *b {
-                on.push(*c)
-            } else {
-                off.push(*c)
-            }
-        }
-    }
-    (on, off)
 }
 
 /// The result of reading a file's header.
@@ -576,6 +560,12 @@ pub enum FlagError {
 
 /// As `file_flags`, with the offset of a bad flag.
 pub fn file_flags_at(base: &BaseFlags, header: &[HeaderFlag]) -> Result<FileFlags, FlagError> {
+    if header.is_empty() {
+        return Ok(FileFlags {
+            exts: base.initial_exts,
+            flags: ExtFlags { language: base.language, mods: base.initial_mods.clone() },
+        });
+    }
     use crate::ghcflags::{dynamic_flags, OptKind};
     let mut flags = base.initial();
     // `combineSafeFlags`; `None` is `Sf_Ignore`

@@ -263,28 +263,66 @@ pub fn haskell_lines(s: &str) -> Vec<&str> {
     v
 }
 
-/// `escapeJSON` from the extra package.
+/// `escapeJSON` from the extra package (bulk-copies normal byte runs).
 pub fn escape_json(s: &str) -> String {
+    let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len() + 8);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'"' && b != b'\\' && b < 0x7f {
+            i += 1;
+            continue;
         }
+        if b >= 0x80 {
+            let c = s[i..].chars().next().unwrap();
+            let clen = c.len_utf8();
+            if c.is_control() {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{:04x}", c as u32);
+                i += clen;
+                start = i;
+            } else {
+                i += clen;
+            }
+            continue;
+        }
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{:04x}", b as u32);
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out
 }
 
 pub fn show_ideas_json(ideas: &[Idea]) -> String {
-    let parts: Vec<String> = ideas.iter().map(|i| i.show_json()).collect();
-    format!("[{}]", parts.join("\n,"))
+    let mut out = String::with_capacity(ideas.len() * 256 + 2);
+    out.push('[');
+    for (idx, idea) in ideas.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n,");
+        }
+        out.push_str(&idea.show_json());
+    }
+    out.push(']');
+    out
 }

@@ -374,8 +374,8 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(span, Expr::Proc(p, bx(Located::new(span, bx(cmd))))))
             }
             _ => {
-                // qvar TIGHT_INFIX_AT aexp
-                if Self::is_varid_tok(self.t()) || matches!(self.t(), Tok::QVarId(..)) {
+                // qvar TIGHT_INFIX_AT aexp (`Tok::At` is tight-infix so `@` must immediately follow)
+                if self.lex.peek_byte() == Some(b'@') && (Self::is_varid_tok(self.t()) || matches!(self.t(), Tok::QVarId(..))) {
                     let nxt = self.peek2()?;
                     if nxt.tok == Tok::At {
                         let n = self.qvarid_or_qconid().unwrap();
@@ -386,7 +386,14 @@ impl<'a> Parser<'a> {
                         return Ok(Located::new(span, Expr::PAs(Located::new(nt.span, n), bx(e))));
                     }
                 }
-                if *self.t() == Tok::OParen && matches!(self.peek2()?.tok, Tok::VarSym(_) | Tok::QVarSym(..)) {
+                if *self.t() == Tok::OParen
+                    && !self.lex.peek_nonspace_byte().is_some_and(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || matches!(b, b'(' | b')' | b'[' | b']' | b'"' | b'\'' | b'_')
+                    })
+                    && matches!(self.peek2()?.tok, Tok::VarSym(_) | Tok::QVarSym(..))
+                {
                     // `(op)@p`
                     let s = self.snapshot();
                     if let Ok(n) = self.qvar() {
@@ -1022,12 +1029,14 @@ impl<'a> Parser<'a> {
                 self.expect(Tok::CloseQuote)?;
                 Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::DecBrL(decls))))
             }
-            Tok::QuasiQuote(q, body, bspan) => {
+            Tok::QuasiQuote(b) => {
+                let (q, body, bspan) = *b;
                 let t = self.advance()?;
                 let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
                 Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
             }
-            Tok::QQuasiQuote(m, q, body, bspan) => {
+            Tok::QQuasiQuote(b) => {
+                let (m, q, body, bspan) = *b;
                 let t = self.advance()?;
                 let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
                 Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))

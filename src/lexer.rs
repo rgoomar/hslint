@@ -174,8 +174,8 @@ pub enum Tok {
     Dollar,
     DollarDollar,
     TyQuote,
-    QuasiQuote(Str, String, Span),            // quoter, body, body span
-    QQuasiQuote(Str, Str, String, Span), // qualifier, quoter, body
+    QuasiQuote(Box<(Str, String, Span)>),       // quoter, body, body span
+    QQuasiQuote(Box<(Str, Str, String, Span)>), // qualifier, quoter, body
 
     Eof,
 }
@@ -344,6 +344,157 @@ pub fn is_symbol(c: char) -> bool {
     !c.is_ascii() && uni_class(c) == UniClass::Symbol
 }
 
+const IDCHAR_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'\'';
+        i += 1;
+    }
+    t
+};
+
+const SYM_LUT: [bool; 256] = {
+    let mut t = [false; 256];
+    let syms = b"!#$%&*+./<=>?@\\^|-~:";
+    let mut i = 0;
+    while i < syms.len() {
+        t[syms[i] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
+/// Return true if all bytes in `s` are ASCII (< 0x80) and contain no `'\t'` or `'\n'`.
+/// Uses NEON on aarch64 (16 bytes/iter) and SWAR u64 fallback elsewhere.
+#[inline]
+fn is_plain_ascii_line(s: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always available on aarch64, and `i + 16 <= s.len()` guarantees
+    // `s.as_ptr().add(i)` is valid for a 16-byte unaligned read.
+    unsafe {
+        use std::arch::aarch64::*;
+        let tab = vdupq_n_u8(b'\t');
+        let nl = vdupq_n_u8(b'\n');
+        let hi = vdupq_n_u8(0x80);
+        while i + 16 <= s.len() {
+            let v = vld1q_u8(s.as_ptr().add(i));
+            let bad = vorrq_u8(vorrq_u8(vceqq_u8(v, tab), vceqq_u8(v, nl)), vandq_u8(v, hi));
+            if vmaxvq_u8(bad) != 0 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+    while i + 8 <= s.len() {
+        let w = u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+        if (w & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        let xt = w ^ 0x0909_0909_0909_0909;
+        let has_t = xt.wrapping_sub(0x0101_0101_0101_0101) & !xt & 0x8080_8080_8080_8080;
+        let xn = w ^ 0x0a0a_0a0a_0a0a_0a0a;
+        let has_n = xn.wrapping_sub(0x0101_0101_0101_0101) & !xn & 0x8080_8080_8080_8080;
+        if (has_t | has_n) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    while i < s.len() {
+        let b = s[i];
+        if b >= 0x80 || b == b'\t' || b == b'\n' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Count consecutive ASCII space (`0x20`) bytes starting at `pos`.
+#[inline]
+fn count_ascii_spaces(bytes: &[u8], pos: usize) -> usize {
+    let s = &bytes[pos..];
+    let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is always available on aarch64, and `i + 16 <= s.len()` guarantees
+    // `s.as_ptr().add(i)` is valid for a 16-byte unaligned read.
+    unsafe {
+        use std::arch::aarch64::*;
+        let sp = vdupq_n_u8(b' ');
+        while i + 16 <= s.len() {
+            let v = vld1q_u8(s.as_ptr().add(i));
+            if vminvq_u8(vceqq_u8(v, sp)) != 0xff {
+                break;
+            }
+            i += 16;
+        }
+    }
+    while i < s.len() && s[i] == b' ' {
+        i += 1;
+    }
+    i
+}
+
+/// Scan idchars starting at `p`, returning `(end, all_ascii)`.
+#[inline]
+fn scan_idchars(bytes: &[u8], src: &str, mut p: usize) -> (usize, bool) {
+    let len = bytes.len();
+    while p < len {
+        let b = bytes[p];
+        if IDCHAR_LUT[b as usize] {
+            p += 1;
+        } else if b < 0x80 {
+            return (p, true);
+        } else {
+            return (scan_idchars_utf8(src, p), false);
+        }
+    }
+    (p, true)
+}
+
+#[cold]
+fn scan_idchars_utf8(src: &str, mut p: usize) -> usize {
+    for ch in src[p..].chars() {
+        if is_idchar(ch) {
+            p += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    p
+}
+
+/// Scan symbol chars starting at `p`, returning `(end, all_ascii)`.
+#[inline]
+fn scan_symchars(bytes: &[u8], src: &str, mut p: usize) -> (usize, bool) {
+    let len = bytes.len();
+    while p < len {
+        let b = bytes[p];
+        if SYM_LUT[b as usize] {
+            p += 1;
+        } else if b < 0x80 {
+            return (p, true);
+        } else {
+            return (scan_symchars_utf8(src, p), false);
+        }
+    }
+    (p, true)
+}
+
+#[cold]
+fn scan_symchars_utf8(src: &str, mut p: usize) -> usize {
+    for ch in src[p..].chars() {
+        if is_symbol_char(ch) {
+            p += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    p
+}
+
 #[inline]
 fn is_symbol_char(c: char) -> bool {
     if c.is_ascii() {
@@ -509,7 +660,15 @@ fn is_graphic(c: char) -> bool {
     }
 }
 
+#[inline]
 fn reserved_word(s: &str, exts: &ExtSet) -> Option<Tok> {
+    let b = s.as_bytes();
+    if b.len() == 1 {
+        return if b[0] == b'_' { Some(Tok::Underscore) } else { None };
+    }
+    if b.len() < 2 || b.len() > 13 || !b[0].is_ascii_lowercase() {
+        return None;
+    }
     let t = match s {
         "_" => Tok::Underscore,
         "as" => Tok::As,
@@ -707,6 +866,19 @@ impl<'a> Lexer<'a> {
     }
 
     #[inline]
+    pub fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline]
+    pub fn peek_nonspace_byte(&self) -> Option<u8> {
+        let mut p = self.pos;
+        while p < self.bytes.len() && self.bytes[p] == b' ' {
+            p += 1;
+        }
+        self.bytes.get(p).copied()
+    }
+
     fn byte_at(&self, pos: usize) -> u8 {
         if pos < self.bytes.len() { self.bytes[pos] } else { 0 }
     }
@@ -892,30 +1064,63 @@ impl<'a> Lexer<'a> {
 
     /// Skip whitespace and comments. Returns Ok(true) if a newline was
     /// crossed while in state 0 (which begins the `bol` state).
+    #[inline]
+    fn advance_line_bytes(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if is_plain_ascii_line(&self.bytes[self.pos..self.pos + len]) {
+            self.pos += len;
+            self.col += len as u32;
+        } else {
+            self.bump_n(len);
+        }
+    }
+
     fn skip_white_and_comments(&mut self) -> Result<(), LexError> {
         loop {
-            let c = match self.char_at(self.pos) {
-                None => return Ok(()),
-                Some(c) => c,
-            };
-            if c == '\n' {
-                // In state 0, a newline begins `bol`; in layout states it is skipped.
-                match self.top_state() {
-                    LexState::Zero => {
-                        self.bump();
-                        self.push_state(LexState::Bol);
-                        continue;
-                    }
-                    _ => {
-                        self.bump();
-                        continue;
-                    }
-                }
+            if self.pos >= self.bytes.len() {
+                return Ok(());
             }
-            if c == '\t' || is_white_no_nl(c) {
-                self.bump();
+            let b = self.bytes[self.pos];
+            if b == b' ' {
+                let n = count_ascii_spaces(self.bytes, self.pos);
+                self.pos += n;
+                self.col += n as u32;
                 continue;
             }
+            if b == b'\n' {
+                self.pos += 1;
+                self.line += 1;
+                self.col = 1;
+                if self.top_state() == LexState::Zero {
+                    self.push_state(LexState::Bol);
+                }
+                continue;
+            }
+            if b == b'\t' {
+                self.pos += 1;
+                self.col = advance_col(self.col, '\t');
+                continue;
+            }
+            if b < 0x80 {
+                if matches!(b, b'\r' | 0x0c | 0x0b) {
+                    self.pos += 1;
+                    self.col += 1;
+                    continue;
+                }
+                if b != b'-' && b != b'{' && b != b'#' {
+                    return Ok(());
+                }
+            } else {
+                let c = self.char_at(self.pos).unwrap();
+                if is_white_no_nl(c) {
+                    self.bump();
+                    continue;
+                }
+                return Ok(());
+            }
+            let c = b as char;
             if c == '-' && self.byte_at(self.pos + 1) == b'-' && self.is_line_comment() {
                 self.lex_line_comment();
                 continue;
@@ -973,12 +1178,8 @@ impl<'a> Lexer<'a> {
     fn lex_line_comment(&mut self) {
         let start = self.loc();
         let sb = self.pos;
-        while let Some(c) = self.char_at(self.pos) {
-            if c == '\n' {
-                break;
-            }
-            self.bump();
-        }
+        let len = memchr::memchr(b'\n', &self.bytes[self.pos..]).unwrap_or(self.bytes.len() - self.pos);
+        self.advance_line_bytes(len);
         let text = self.src[sb..self.pos].to_string();
         let span = self.span_from(start);
         self.comments.push(Comment { kind: CommentKind::Line, text, span, prior_tok: self.last_tok_span });
@@ -989,27 +1190,35 @@ impl<'a> Lexer<'a> {
     fn lex_nested_comment(&mut self, open_len: usize) -> Result<(), LexError> {
         let start = self.loc();
         let sb = self.pos;
-        self.bump_n(open_len);
+        self.pos += open_len;
+        self.col += open_len as u32;
         let mut depth = 1;
         loop {
-            match self.char_at(self.pos) {
-                None => return self.err_code(start, self.loc(), 21231, "unterminated `{-' at end of input"),
-                Some('-') if self.byte_at(self.pos + 1) == b'}' => {
-                    self.bump();
-                    self.bump();
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
+            let rest = &self.bytes[self.pos..];
+            let Some(off) = memchr::memchr3(b'{', b'-', b'\n', rest) else {
+                self.advance_line_bytes(rest.len());
+                return self.err_code(start, self.loc(), 21231, "unterminated `{-' at end of input");
+            };
+            self.advance_line_bytes(off);
+            let b = self.bytes[self.pos];
+            if b == b'\n' {
+                self.pos += 1;
+                self.line += 1;
+                self.col = 1;
+            } else if b == b'-' && self.byte_at(self.pos + 1) == b'}' {
+                self.pos += 2;
+                self.col += 2;
+                depth -= 1;
+                if depth == 0 {
+                    break;
                 }
-                Some('{') if self.byte_at(self.pos + 1) == b'-' => {
-                    self.bump();
-                    self.bump();
-                    depth += 1;
-                }
-                Some(_) => {
-                    self.bump();
-                }
+            } else if b == b'{' && self.byte_at(self.pos + 1) == b'-' {
+                self.pos += 2;
+                self.col += 2;
+                depth += 1;
+            } else {
+                self.pos += 1;
+                self.col += 1;
             }
         }
         let text = self.src[sb..self.pos].to_string();
@@ -1403,13 +1612,29 @@ impl<'a> Lexer<'a> {
     fn lex_token0(&mut self) -> Result<Token, LexError> {
         let start = self.loc();
         let sb = self.pos;
-        let c = match self.char_at(self.pos) {
-            None => {
-                let span = Span::point(self.file, start);
-                return Ok(Token { tok: Tok::Eof, span, start: sb as u32, end: sb as u32 });
+        if self.pos >= self.bytes.len() {
+            let span = Span::point(self.file, start);
+            return Ok(Token { tok: Tok::Eof, span, start: sb as u32, end: sb as u32 });
+        }
+        let b = self.bytes[self.pos];
+        // Fast ASCII single-byte dispatch for the ~90% most common tokens.
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' => return self.lex_ident(start, sb),
+            b'0'..=b'9' => return self.lex_number(start, sb, false),
+            b')' => { self.pos += 1; self.col += 1; return Ok(self.make(Tok::CParen, start, sb)); }
+            b',' => { self.pos += 1; self.col += 1; return Ok(self.make(Tok::Comma, start, sb)); }
+            b';' => { self.pos += 1; self.col += 1; return Ok(self.make(Tok::Semi, start, sb)); }
+            b']' => { self.pos += 1; self.col += 1; return Ok(self.make(Tok::CBrack, start, sb)); }
+            b'`' => { self.pos += 1; self.col += 1; return Ok(self.make(Tok::Backquote, start, sb)); }
+            b'}' => { self.pos += 1; self.col += 1; self.ctx.pop(); return Ok(self.make(Tok::CCurly, start, sb)); }
+            b'"' => return self.lex_string(start, sb),
+            b'\'' => return self.lex_quote(start, sb),
+            b'!' | b'$' | b'%' | b'&' | b'*' | b'+' | b'.' | b'/' | b'<' | b'=' | b'>' | b'@' | b'\\' | b'^' | b'~' | b':' => {
+                return self.lex_symbol(start, sb);
             }
-            Some(c) => c,
-        };
+            _ => {}
+        }
+        let c = if b < 0x80 { b as char } else { self.char_at(self.pos).unwrap() };
         let exts = self.exts;
 
         // Pragmas
@@ -1491,7 +1716,7 @@ impl<'a> Lexer<'a> {
                 return Ok(self.make(Tok::OParenBar, start, sb));
             }
         }
-        if exts.has(Ext::UnicodeSyntax) {
+        if !c.is_ascii() && exts.has(Ext::UnicodeSyntax) {
             match c {
                 '⟦' if exts.has(Ext::TemplateHaskellQuotes) => {
                     self.bump();
@@ -1809,8 +2034,8 @@ impl<'a> Lexer<'a> {
         let body_span = self.span_from(body_start);
         self.bump_n(2);
         let tok = match qual {
-            None => Tok::QuasiQuote(Str::from(quoter), body, body_span),
-            Some(q) => Tok::QQuasiQuote(Str::from(q), Str::from(quoter), body, body_span),
+            None => Tok::QuasiQuote(Box::new((Str::from(quoter), body, body_span))),
+            Some(q) => Tok::QQuasiQuote(Box::new((Str::from(q), Str::from(quoter), body, body_span))),
         };
         Ok(Some(self.make(tok, start, sb)))
     }
@@ -2065,41 +2290,83 @@ impl<'a> Lexer<'a> {
     fn lex_ident(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
         let exts = self.exts;
         let magic = exts.has(Ext::MagicHash);
+        let bytes = self.bytes;
         // Scan qualified segments: (@conid \.)+ followed by varid/conid/sym/do/mdo
         let mut p = self.pos;
-        let mut last_con_end;
+        let mut all_ascii = true;
         let mut qual_end: Option<usize> = None; // position of last dot
         loop {
-            let c = self.char_at(p).unwrap();
-            if is_large(c) {
-                p += c.len_utf8();
-                while let Some(ch) = self.char_at(p) {
-                    if is_idchar(ch) {
-                        p += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                last_con_end = p;
+            let b0 = bytes[p];
+            let (large, first_len) = if b0 < 0x80 {
+                (b0.is_ascii_uppercase(), 1)
+            } else {
+                all_ascii = false;
+                let c = self.char_at(p).unwrap();
+                (is_large(c), c.len_utf8())
+            };
+            if large {
+                let (end_seg, seg_ascii) = scan_idchars(bytes, self.src, p + first_len);
+                all_ascii &= seg_ascii;
+                p = end_seg;
                 // Try to continue a qualified name
-                if self.byte_at(p) == b'.' {
-                    match self.char_at(p + 1) {
-                        Some(n) if is_large(n) => {
+                if p < bytes.len() && bytes[p] == b'.' && p + 1 < bytes.len() {
+                    let nb = bytes[p + 1];
+                    if nb < 0x80 {
+                        if nb.is_ascii_uppercase() {
                             qual_end = Some(p);
                             p += 1;
                             continue;
                         }
-                        Some(n) if is_small(n) => {
-                            // qualified varid (or do/mdo)
+                        if nb.is_ascii_lowercase() || nb == b'_' {
                             let vs = p + 1;
-                            let mut q = vs + n.len_utf8();
-                            while let Some(ch) = self.char_at(q) {
-                                if is_idchar(ch) {
-                                    q += ch.len_utf8();
-                                } else {
-                                    break;
+                            let (mut q, qa) = scan_idchars(bytes, self.src, vs + 1);
+                            all_ascii &= qa;
+                            let name = &self.src[vs..q];
+                            let qual = &self.src[self.pos..p];
+                            if name == "do" {
+                                let t = Tok::Do(Some(Str::from(qual)));
+                                if all_ascii { let n = q - self.pos; self.pos = q; self.col += n as u32; } else { self.bump_n(q - self.pos); }
+                                self.maybe_layout(&t);
+                                return Ok(self.make(t, start, sb));
+                            }
+                            if name == "mdo" && exts.has(Ext::RecursiveDo) {
+                                let t = Tok::Mdo(Some(Str::from(qual)));
+                                if all_ascii { let n = q - self.pos; self.pos = q; self.col += n as u32; } else { self.bump_n(q - self.pos); }
+                                self.maybe_layout(&t);
+                                return Ok(self.make(t, start, sb));
+                            }
+                            if magic {
+                                while q < bytes.len() && bytes[q] == b'#' {
+                                    q += 1;
                                 }
                             }
+                            let t = Tok::QVarId(Str::from(qual), Str::from(&self.src[vs..q]));
+                            if all_ascii { let n = q - self.pos; self.pos = q; self.col += n as u32; } else { self.bump_n(q - self.pos); }
+                            return Ok(self.make(t, start, sb));
+                        }
+                        if SYM_LUT[nb as usize] {
+                            let os = p + 1;
+                            let (q, qa) = scan_symchars(bytes, self.src, os);
+                            all_ascii &= qa;
+                            let op = &self.src[os..q];
+                            let qual = &self.src[self.pos..p];
+                            let t = if op.starts_with(':') {
+                                Tok::QConSym(Str::from(qual), Str::from(op))
+                            } else {
+                                Tok::QVarSym(Str::from(qual), Str::from(op))
+                            };
+                            if all_ascii { let n = q - self.pos; self.pos = q; self.col += n as u32; } else { self.bump_n(q - self.pos); }
+                            return Ok(self.make(t, start, sb));
+                        }
+                    } else if let Some(n) = self.char_at(p + 1) {
+                        if is_large(n) {
+                            qual_end = Some(p);
+                            p += 1;
+                            continue;
+                        }
+                        if is_small(n) {
+                            let vs = p + 1;
+                            let mut q = scan_idchars_utf8(self.src, vs + n.len_utf8());
                             let name = &self.src[vs..q];
                             let qual = &self.src[self.pos..p];
                             if name == "do" {
@@ -2114,36 +2381,20 @@ impl<'a> Lexer<'a> {
                                 self.maybe_layout(&t);
                                 return Ok(self.make(t, start, sb));
                             }
-                            // A qualified name cannot end in a keyword
-                            // (e.g. M.where); GHC's lexer still lexes
-                            // @qvarid greedily.
                             if magic {
                                 while self.byte_at(q) == b'#' {
                                     q += 1;
                                 }
                             }
-                            let name = &self.src[vs..q];
-                            let t = Tok::QVarId(Str::from(qual), Str::from(name));
+                            let t = Tok::QVarId(Str::from(qual), Str::from(&self.src[vs..q]));
                             self.bump_n(q - self.pos);
                             return Ok(self.make(t, start, sb));
                         }
-                        Some(n) if is_symbol_char(n) => {
-                            // qualified operator
+                        if is_symbol_char(n) {
                             let os = p + 1;
-                            let mut q = os;
-                            while let Some(ch) = self.char_at(q) {
-                                if is_symbol_char(ch) {
-                                    q += ch.len_utf8();
-                                } else {
-                                    break;
-                                }
-                            }
+                            let q = scan_symchars_utf8(self.src, os);
                             let op = &self.src[os..q];
                             let qual = &self.src[self.pos..p];
-                            // GHC's @qvarsym; but "M.." followed etc. If the
-                            // operator is a reserved symbol like `..`, GHC
-                            // still lexes qvarsym (e.g. `Foo..`)? Alex's
-                            // longest match would lex `M..` as qvarsym ".".
                             let t = if op.starts_with(':') {
                                 Tok::QConSym(Str::from(qual), Str::from(op))
                             } else {
@@ -2152,13 +2403,12 @@ impl<'a> Lexer<'a> {
                             self.bump_n(q - self.pos);
                             return Ok(self.make(t, start, sb));
                         }
-                        _ => {}
                     }
                 }
                 // conid or qconid ends here
-                let mut end = last_con_end;
+                let mut end = p;
                 if magic {
-                    while self.byte_at(end) == b'#' {
+                    while end < bytes.len() && bytes[end] == b'#' {
                         end += 1;
                     }
                 }
@@ -2166,33 +2416,44 @@ impl<'a> Lexer<'a> {
                     None => Tok::ConId(Str::from(&self.src[self.pos..end])),
                     Some(qe) => Tok::QConId(Str::from(&self.src[self.pos..qe]), Str::from(&self.src[qe + 1..end])),
                 };
-                self.bump_n(end - self.pos);
+                if all_ascii {
+                    let n = end - self.pos;
+                    self.pos = end;
+                    self.col += n as u32;
+                } else {
+                    self.bump_n(end - self.pos);
+                }
                 return Ok(self.make(t, start, sb));
             } else {
                 // varid (unqualified, since qualified varids are handled above)
                 debug_assert!(qual_end.is_none());
-                let mut q = p + c.len_utf8();
-                while let Some(ch) = self.char_at(q) {
-                    if is_idchar(ch) {
-                        q += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
+                let (q, qa) = scan_idchars(bytes, self.src, p + first_len);
+                all_ascii &= qa;
                 let plain = &self.src[p..q];
                 let mut end = q;
                 if magic {
-                    while self.byte_at(end) == b'#' {
+                    while end < bytes.len() && bytes[end] == b'#' {
                         end += 1;
                     }
                 }
                 if end > q {
-                    // varid with hashes: never a keyword
                     let t = Tok::VarId(Str::from(&self.src[p..end]));
-                    self.bump_n(end - self.pos);
+                    if all_ascii {
+                        let n = end - self.pos;
+                        self.pos = end;
+                        self.col += n as u32;
+                    } else {
+                        self.bump_n(end - self.pos);
+                    }
                     return Ok(self.make(t, start, sb));
                 }
-                self.bump_n(q - self.pos);
+                if all_ascii {
+                    let n = q - self.pos;
+                    self.pos = q;
+                    self.col += n as u32;
+                } else {
+                    self.bump_n(q - self.pos);
+                }
                 let t = match plain {
                     "case" => {
                         let t = if self.last_tok_lam { Tok::Lcase } else { Tok::Case };
@@ -2222,18 +2483,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_symbol(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
-        let mut p = self.pos;
-        while let Some(ch) = self.char_at(p) {
-            if is_symbol_char(ch) {
-                p += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
+        let (p, all_ascii) = scan_symchars(self.bytes, self.src, self.pos);
         let s = &self.src[self.pos..p];
         let exts = self.exts;
         let ws = self.op_ws(self.pos, p);
-        let s_owned = s.to_string();
         let tok = if let Some(t) = reserved_sym(s, &exts) {
             t
         } else if s.starts_with(':') {
@@ -2287,8 +2540,13 @@ impl<'a> Lexer<'a> {
                 },
             }
         };
-        let _ = s_owned;
-        self.bump_n(p - self.pos);
+        if all_ascii {
+            let n = p - self.pos;
+            self.pos = p;
+            self.col += n as u32;
+        } else {
+            self.bump_n(p - self.pos);
+        }
         Ok(self.make(tok, start, sb))
     }
 
@@ -2537,10 +2795,22 @@ impl<'a> Lexer<'a> {
     fn lex_string_body(&mut self) -> Result<Option<(String, bool)>, LexError> {
         let mut out = String::new();
         loop {
+            let rest = &self.bytes[self.pos..];
+            if let Some(off) = memchr::memchr3(b'"', b'\\', b'\n', rest) {
+                if off > 0 {
+                    let chunk = &rest[..off];
+                    if chunk.iter().all(|&b| (0x20..0x7f).contains(&b)) {
+                        out.push_str(&self.src[self.pos..self.pos + off]);
+                        self.pos += off;
+                        self.col += off as u32;
+                    }
+                }
+            }
             match self.char_at(self.pos) {
                 None | Some('\n') => return Ok(None),
                 Some('"') => {
-                    self.bump();
+                    self.pos += 1;
+                    self.col += 1;
                     let hash = self.exts.has(Ext::MagicHash) && self.byte_at(self.pos) == b'#';
                     return Ok(Some((out, hash)));
                 }

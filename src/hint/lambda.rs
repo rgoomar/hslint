@@ -10,10 +10,18 @@ use crate::pretty::ppr::{is_sym_rdr, ppr_bind, show, show_expr};
 use crate::span::Span;
 use crate::visit::{walk_bind, walk_expr, MutVisitor, Visitor};
 
-/// `substVars`: a, b, ..., z, a0, b0, ...
+/// `substVars`: a, b, ..., z, a0, b0, ... (zero setup allocation)
 pub fn subst_vars() -> impl Iterator<Item = String> {
-    let letters: Vec<char> = ('a'..='z').collect();
-    std::iter::once(String::new()).chain((0..).map(|n: u64| n.to_string())).flat_map(move |num| letters.clone().into_iter().map(move |l| format!("{}{}", l, num)))
+    (0u64..).map(|k| {
+        let ch = (b'a' + (k % 26) as u8) as char;
+        if k < 26 {
+            let mut s = String::with_capacity(1);
+            s.push(ch);
+            s
+        } else {
+            format!("{}{}", ch, k / 26 - 1)
+        }
+    })
 }
 
 fn show_bind(b: &Bind) -> String {
@@ -39,29 +47,45 @@ fn pats_have_exprs(ps: &[LPat]) -> bool {
     v.0
 }
 
-/// `etaReduce`
-fn eta_reduce(ps: &[LPat], body: &LExpr) -> (Vec<LPat>, LExpr) {
-    if let Some((last, init)) = ps.split_last() {
-        if let Some(p) = view_pvar(last) {
-            if let Expr::App(x, y) = &body.node {
-                if view_var(y) == Some(p) && !vars(x).contains(p) && !has_quasi_quote(x) {
-                    return eta_reduce(init, x);
+/// `etaReduce` by reference: returns `(remaining_pats_len, remaining_body, changed_dol_root)`.
+/// Only clones when reduction actually happened!
+fn eta_reduce_ref<'a>(mut ps: &'a [LPat], mut body: &'a LExpr) -> (usize, &'a LExpr) {
+    loop {
+        if let Some((last, init)) = ps.split_last() {
+            if let Some(p) = view_pvar(last) {
+                match &body.node {
+                    Expr::App(x, y) if view_var(y) == Some(p) && !vars(x).contains(p) && !has_quasi_quote(x) => {
+                        ps = init;
+                        body = x;
+                        continue;
+                    }
+                    Expr::OpApp(x, op, y) if is_dol(op) && view_var(y) == Some(p) && !vars(x).contains(p) && !has_quasi_quote(x) => {
+                        ps = init;
+                        body = x;
+                        continue;
+                    }
+                    _ => {}
                 }
             }
         }
+        return (ps.len(), body);
     }
+}
+
+/// Convert `OpApp(x, $, y)` at the root (if any) to `App(x, y)` just as the
+/// original `eta_reduce` did when reducing through `$`.
+fn normalize_dol_root(body: &LExpr) -> LExpr {
     if let Expr::OpApp(x, op, y) = &body.node {
         if is_dol(op) {
-            let b = Located::new(body.span, Expr::App(x.clone(), y.clone()));
-            return eta_reduce(ps, &b);
+            return Located::new(body.span, Expr::App(x.clone(), y.clone()));
         }
     }
-    (ps.to_vec(), body.clone())
+    body.clone()
 }
 
 /// `mkOrigPats`
 fn mk_orig_pats(fun_name: Option<&str>, pats: &[LPat]) -> (Vec<LPat>, Vec<String>) {
-    let mut used = std::collections::HashSet::new();
+    let mut used = rustc_hash::FxHashSet::default();
     let mut flags = Vec::new();
     for p in pats {
         let ps = universe_pat(p);
@@ -91,7 +115,7 @@ fn from_lambda(e: &LExpr) -> (Vec<LPat>, LExpr) {
     if let Some((ps1, body)) = simple_lambda(e) {
         let (ps2, x) = from_lambda(from_paren(body));
         let bad = pvars_list(&ps2);
-        struct W<'b>(&'b std::collections::HashSet<String>);
+        struct W<'b>(&'b crate::freevars::VarSet);
         impl<'b> MutVisitor for W<'b> {
             fn visit_pat(&mut self, p: &mut LPat) {
                 crate::visit::walk_pat_mut(self, p);
@@ -166,12 +190,14 @@ fn lambda_bind(ctx: &Ctx, b: &Bind, span: Span, rtype: RType, out: &mut Vec<Idea
         out.push(ctx.raw_idea(Severity::Warning, "Redundant lambda", span, show_bind(b), Some(show_bind(&gen_(pats.clone()))), vec![], refacts));
         return;
     }
-    let (new_pats, new_body) = eta_reduce(pats, orig_body);
-    if new_pats.len() < pats.len() {
-        let dropped = pvars_list(&pats[new_pats.len()..]);
+    let (new_len, new_body_ref) = eta_reduce_ref(pats, orig_body);
+    if new_len < pats.len() && ctx.wanted(Severity::Warning, "Eta reduce") {
+        let dropped = pvars_list(&pats[new_len..]);
         // `varss bind`: the free variables of the local bindings
         let used = crate::freevars::all_vars_local_binds(&m.grhss.binds).free;
         if !dropped.iter().any(|v| used.contains(v)) {
+            let new_pats = pats[..new_len].to_vec();
+            let new_body = normalize_dol_root(new_body_ref);
             let (sub, tpl) = mk_subts_and_tpl(&new_pats, &new_body);
             let rspan_ = span_of_reform(id.span, orig_body.span);
             let from = show_bind(&reform(b, &m.ctxt, pats.clone(), orig_body.clone()));
@@ -204,10 +230,10 @@ fn decl_binds(d: &LDecl) -> Vec<&LBind> {
 pub fn universe_parent_bi(d: &LDecl) -> Vec<(Option<&LExpr>, &LExpr)> {
     let mut out = Vec::new();
     fn go<'a>(p: &'a LExpr, out: &mut Vec<(Option<&'a LExpr>, &'a LExpr)>) {
-        for c in expr_children(p) {
+        for_each_expr_child(p, |c| {
             out.push((Some(p), c));
             go(c, out);
-        }
+        });
     }
     for e in decl_exprs(d) {
         out.push((None, e));
