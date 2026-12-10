@@ -7,10 +7,10 @@ use crate::fixity::{default_fixities, fixity_info_to_fixity, Fixity};
 use crate::hs::{decl_exprs, expr_children, rem_paren};
 use crate::idea::{Idea, RType, Refactoring};
 use crate::pretty::ppr::show_expr;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
-pub fn fixity_map(settings: &[Setting]) -> HashMap<String, Fixity> {
-    let mut m: HashMap<String, Fixity> = HashMap::new();
+pub fn fixity_map(settings: &[Setting]) -> FxHashMap<String, Fixity> {
+    let mut m: FxHashMap<String, Fixity> = FxHashMap::default();
     for s in settings {
         if let Setting::Infix(f) = s {
             let (n, fx) = fixity_info_to_fixity(f);
@@ -47,7 +47,7 @@ fn need_paren_as_child(e: &Expr) -> bool {
     matches!(e, Expr::Let(..) | Expr::Do(..) | Expr::Lam(..) | Expr::Case(..) | Expr::If(..))
 }
 
-fn redundant(fixities: &HashMap<String, Fixity>, i: usize, parent: &LExpr, child: &LExpr) -> bool {
+fn redundant(fixities: &FxHashMap<String, Fixity>, i: usize, parent: &LExpr, child: &LExpr) -> bool {
     let (Expr::OpApp(_, pop, _), Expr::OpApp(_, cop, cr)) = (&parent.node, &child.node) else { return false };
     let (Some(p), Some(c)) = (unqual_op(pop), unqual_op(cop)) else { return false };
     let (lop, rop) = if i == 0 { (c, p) } else { (p, c) };
@@ -66,7 +66,7 @@ fn redundant(fixities: &HashMap<String, Fixity>, i: usize, parent: &LExpr, child
     }
 }
 
-fn go(ctx: &Ctx, fx: &HashMap<String, Fixity>, p: Option<(usize, &LExpr)>, o: &LExpr, out: &mut Vec<Idea>) {
+fn go(ctx: &Ctx, fx: &FxHashMap<String, Fixity>, p: Option<(usize, &LExpr)>, o: &LExpr, out: &mut Vec<Idea>) {
     if let Some((i, parent)) = p {
         if let Some(x) = rem_paren(o) {
             if redundant(fx, i, parent, x) {
@@ -94,7 +94,7 @@ fn go(ctx: &Ctx, fx: &HashMap<String, Fixity>, p: Option<(usize, &LExpr)>, o: &L
     }
 }
 
-pub fn fixities_hint(ctx: &Ctx, fx: &HashMap<String, Fixity>, d: &LDecl) -> Vec<Idea> {
+pub fn fixities_hint(ctx: &Ctx, fx: &FxHashMap<String, Fixity>, d: &LDecl) -> Vec<Idea> {
     if !ctx.wanted(Severity::Ignore, "Redundant bracket due to operator fixities") {
         return vec![];
     }

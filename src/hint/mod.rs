@@ -30,7 +30,6 @@ use crate::scope::Scope;
 use crate::span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A pre-compiled wildcard pattern (`.` / `/` separated components with `*` and `**`).
@@ -426,8 +425,8 @@ pub struct Hints {
     pub restrictions: restrict::Restrictions,
     #[serde(skip)]
     pub filter: Filter,
-    pub fixities: HashMap<String, crate::fixity::Fixity>,
-    pub smells: HashMap<crate::config::SmellType, i64>,
+    pub fixities: FxHashMap<String, crate::fixity::Fixity>,
+    pub smells: FxHashMap<crate::config::SmellType, i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

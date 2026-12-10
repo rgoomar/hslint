@@ -200,13 +200,21 @@ fn compiled_hints_parity_and_errors() {
     )
     .unwrap();
 
-    // Compile hints once
+    // Compile hints twice and verify byte-for-byte determinism (required for Buck2 caching)
+    let cache2 = dir.join("hints2.bin");
     let comp = Command::new(bin())
         .arg(format!("--compile-hints={}", cache.display()))
         .arg(format!("--hint={}", yaml.display()))
         .output()
         .expect("compile-hints");
     assert!(comp.status.success(), "compile-hints failed: {}", String::from_utf8_lossy(&comp.stderr));
+    let comp2 = Command::new(bin())
+        .arg(format!("--compile-hints={}", cache2.display()))
+        .arg(format!("--hint={}", yaml.display()))
+        .output()
+        .expect("compile-hints 2");
+    assert!(comp2.status.success());
+    assert_eq!(std::fs::read(&cache).unwrap(), std::fs::read(&cache2).unwrap(), "compiled hints output must be deterministic");
 
     // Byte-identical JSON output across normal + RebindableSyntax files
     let yaml_out = Command::new(bin())

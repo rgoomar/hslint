@@ -8,10 +8,10 @@ use crate::hs::universe_type;
 use crate::idea::Idea;
 use crate::pretty::ppr::{ctx_of, ppr_grhs, ppr_import, show, show_decl};
 use crate::span::Span;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
-pub fn smells(settings: &[Setting]) -> HashMap<SmellType, i64> {
-    let mut m = HashMap::new();
+pub fn smells(settings: &[Setting]) -> FxHashMap<SmellType, i64> {
+    let mut m = FxHashMap::default();
     for s in settings {
         if let Setting::Smell(t, n) = s {
             m.insert(*t, *n);
@@ -54,7 +54,7 @@ fn count_function_args(t: &Type) -> i64 {
     }
 }
 
-pub fn smell_hint(ctx: &Ctx, sm: &HashMap<SmellType, i64>, d: &LDecl) -> Vec<Idea> {
+pub fn smell_hint(ctx: &Ctx, sm: &FxHashMap<SmellType, i64>, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
     if let Some(n) = sm.get(&SmellType::LongFunctions) {
         if let Decl::Val(b) = &d.node {
@@ -91,7 +91,7 @@ pub fn smell_hint(ctx: &Ctx, sm: &HashMap<SmellType, i64>, d: &LDecl) -> Vec<Ide
     out
 }
 
-pub fn smell_module_hint(ctx: &Ctx, sm: &HashMap<SmellType, i64>) -> Vec<Idea> {
+pub fn smell_module_hint(ctx: &Ctx, sm: &FxHashMap<SmellType, i64>) -> Vec<Idea> {
     let mut out = Vec::new();
     let imports = &ctx.m.module.imports;
     if let Some(n) = sm.get(&SmellType::ManyImports) {
