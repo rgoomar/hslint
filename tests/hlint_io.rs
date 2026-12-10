@@ -1,5 +1,5 @@
 //! HLint's input/output tests (`tests/hlint/tests/*.test`, copied from
-//! HLint), run against hslint-rs as HLint's `Test.InputOutput` runs them.
+//! HLint), run against hslint as HLint's `Test.InputOutput` runs them.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -31,7 +31,7 @@ fn parse(text: &str) -> Vec<Case> {
         }
         let mut s = String::new();
         for l in out {
-            s.push_str(&l.replace("__VERSION__", "3.10"));
+            s.push_str(&l.replace("__VERSION__", "3.11"));
             s.push('\n');
         }
         s
@@ -142,7 +142,7 @@ fn copy_dir(from: &Path, to: &Path) {
 #[test]
 fn hlint_input_output() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hlint");
-    let exe = env!("CARGO_BIN_EXE_hslint-rs");
+    let exe = env!("CARGO_BIN_EXE_hslint");
     let mut tests: Vec<PathBuf> =
         std::fs::read_dir(root.join("tests")).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "test")).collect();
     tests.sort();
@@ -151,7 +151,7 @@ fn hlint_input_output() {
     for t in &tests {
         let cases = parse(&std::fs::read_to_string(t).unwrap());
         // files persist between the cases of one test file
-        let work = std::env::temp_dir().join(format!("hslint-rs-io-{}-{}", std::process::id(), t.file_stem().unwrap().to_string_lossy()));
+        let work = std::env::temp_dir().join(format!("hslint-io-{}-{}", std::process::id(), t.file_stem().unwrap().to_string_lossy()));
         let _ = std::fs::remove_dir_all(&work);
         copy_dir(&root, &work);
         for (k, c) in cases.iter().enumerate() {
@@ -180,7 +180,7 @@ fn hlint_input_output() {
             // HLint's harness prints an uncaught exception to stdout; ours
             // goes to stderr
             let text = if out.stdout.is_empty() && !out.status.success() {
-                String::from_utf8_lossy(&out.stderr).trim_start_matches("hslint-rs: ").to_string()
+                String::from_utf8_lossy(&out.stderr).trim_start_matches("hslint: ").to_string()
             } else {
                 String::from_utf8_lossy(&out.stdout).to_string()
             };

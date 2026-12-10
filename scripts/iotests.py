@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Run HLint's tests/*.test input/output cases with the reference HLint and
-hslint-rs, and compare their stdout and exit codes.
+hslint, and compare their stdout and exit codes.
 
 Usage: iotests.py HLINT_SOURCE_DIR [TEST_NAME...]
 
 The environment variable REF overrides the reference HLint binary, and
-NEWARGS gives extra arguments for hslint-rs only, such as --ghc-version=9.14.
+NEWARGS gives extra arguments for hslint only, such as --ghc-version=9.14.
 """
 import os
 import re
@@ -16,7 +16,8 @@ import sys
 import tempfile
 
 REF = os.environ.get("REF", "/nix/store/2fr9ma87vhdvynsv9l162dbc4qv3dryl-hlint-3.10/bin/.hlint-wrapped")
-NEW = os.path.expanduser("~/Developer/hslint-rs/target/release/hslint-rs")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NEW = os.path.join(ROOT, "target", "release", "hslint")
 NEWARGS = shlex.split(os.environ.get("NEWARGS", ""))
 
 INTEREST = ("----", "FILE", "RUN", "OUTPUT", "EXIT", "STDIN", "LINK")

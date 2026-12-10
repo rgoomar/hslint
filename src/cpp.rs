@@ -9,6 +9,7 @@ use std::path::Path;
 pub struct CppOptions {
     pub defines: Vec<(String, String)>,
     pub includes: Vec<String>,
+    pub pre_include: Vec<String>,
     pub ansi: bool,
 }
 
@@ -1476,6 +1477,9 @@ impl Pass2 {
 /// Does the input need the preprocessor at all? Without directives, C
 /// comments or predefined macro names, the output equals the input.
 fn needs_cpp(input: &str, opts: &CppOptions) -> bool {
+    if !opts.pre_include.is_empty() {
+        return true;
+    }
     if input.starts_with('#') || input.contains("\n#") || input.contains("/*") {
         return true;
     }
@@ -1501,8 +1505,24 @@ pub fn run_cpp(opts: &CppOptions, file: &str, input: &str) -> Result<CppResult, 
     if !needs_cpp(input, opts) {
         return Ok(CppResult { text: input.to_string(), warnings: vec![] });
     }
+    let pre_owned = if opts.pre_include.is_empty() {
+        None
+    } else {
+        let mut s = String::with_capacity(input.len() + 128);
+        for f in &opts.pre_include {
+            s.push_str("#include \"");
+            s.push_str(f);
+            s.push_str("\"\n");
+        }
+        s.push_str("#line 1 \"");
+        s.push_str(&clean_path(file));
+        s.push_str("\"\n");
+        s.push_str(input);
+        Some(s)
+    };
+    let effective = pre_owned.as_deref().unwrap_or(input);
     let mut p1 = Pass1 { opts, out: Vec::new(), warnings: Vec::new() };
-    p1.run(file, input)?;
+    p1.run(file, effective)?;
     // Pass 2
     let mut text = String::new();
     for (_, l) in p1.out.iter() {

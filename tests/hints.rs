@@ -8,7 +8,7 @@ use std::process::Command;
 #[test]
 fn hlint_hint_test_cases() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/hints");
-    let out = Command::new(env!("CARGO_BIN_EXE_hslint-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hslint"))
         .args(["inputs", "--hint=empty.yaml", "--json", "-j1"])
         .current_dir(&dir)
         .output()

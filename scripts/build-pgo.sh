@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build hslint-rs with Profile-Guided Optimization (PGO).
+# Build hslint with Profile-Guided Optimization (PGO).
 #
 # Usage: scripts/build-pgo.sh [TRAINING_PATHS...]
 #
@@ -7,7 +7,7 @@
 # Trains the instrumented binary on the given Haskell directories/files (or on
 # this repository's `tests/` directory if none are given), merges the profile
 # data with `llvm-profdata`, and writes the PGO-optimized binary to
-# `target/release/hslint-rs`.
+# `target/release/hslint`.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,7 +29,7 @@ echo "1/3 Building instrumented binary..." >&2
 RUSTFLAGS="-Cprofile-generate=$WORK/prof" \
   mise exec -- cargo build --release --target-dir="$WORK/inst-target"
 
-INST="$WORK/inst-target/release/hslint-rs"
+INST="$WORK/inst-target/release/hslint"
 export LLVM_PROFILE_FILE="$WORK/prof/hslint-%p-%m.profraw"
 
 echo "2/3 Collecting profile data..." >&2
@@ -48,8 +48,8 @@ unset LLVM_PROFILE_FILE
 
 "$PROFDATA" merge -o "$WORK/merged.profdata" "$WORK/prof"/*.profraw
 
-echo "3/3 Building PGO-optimized binary into target/release/hslint-rs..." >&2
+echo "3/3 Building PGO-optimized binary into target/release/hslint..." >&2
 RUSTFLAGS="-Cprofile-use=$WORK/merged.profdata" \
   mise exec -- cargo build --release
 
-echo "Done: $ROOT/target/release/hslint-rs" >&2
+echo "Done: $ROOT/target/release/hslint" >&2

@@ -9,7 +9,7 @@ use std::process::Command;
 #[test]
 fn parse_error_cases() {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/parse_errors");
-    let out = Command::new(env!("CARGO_BIN_EXE_hslint-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hslint"))
         .args(["inputs", "--json", "-j1"])
         .current_dir(&dir)
         .output()

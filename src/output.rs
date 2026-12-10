@@ -6,9 +6,9 @@ use crate::config::Severity;
 use crate::idea::{ISpan, Idea};
 use std::fmt::Write;
 
-/// The HLint version reported in SARIF output: hslint-rs implements the
-/// rules of HLint 3.10.
-pub const HLINT_VERSION: &str = "3.10";
+/// The HLint version reported in SARIF and `--numeric-version` output:
+/// hslint implements the rules of HLint 3.11.
+pub const HLINT_VERSION: &str = "3.11";
 
 /// A JSON string, escaped as aeson does.
 fn json_str(s: &str) -> String {

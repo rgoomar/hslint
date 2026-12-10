@@ -1,12 +1,12 @@
 [package]
-name = "hslint-rs"
+name = "hslint"
 version = "0.1.0"
 edition = "2024"
 description = "A fast Rust port of HLint, the Haskell linter"
 license = "BSD-3-Clause"
 
 [[bin]]
-name = "hslint-rs"
+name = "hslint"
 path = "src/main.rs"
 
 [dependencies]

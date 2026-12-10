@@ -18,12 +18,12 @@ use std::process::Command;
 
 fn check(args: &[&str], expected: &str) {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ghc_versions");
-    let out = Command::new(env!("CARGO_BIN_EXE_hslint-rs"))
+    let out = Command::new(env!("CARGO_BIN_EXE_hslint"))
         .args(["inputs", "--json", "-j1"])
         .args(args)
         .current_dir(&dir)
         .output()
-        .expect("hslint-rs runs");
+        .expect("hslint runs");
     let got = String::from_utf8(out.stdout).expect("the output is UTF-8");
     let want = std::fs::read_to_string(dir.join(expected)).expect("the expected output exists");
     assert_eq!(got, want, "output differs from {expected}");

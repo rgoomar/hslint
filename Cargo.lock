@@ -155,7 +155,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hslint-rs"
+name = "hslint"
 version = "0.1.0"
 dependencies = [
  "compact_str",

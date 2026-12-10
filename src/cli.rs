@@ -57,9 +57,9 @@ pub struct Cmd {
     pub ghc_version: Option<String>,
 }
 
-const HELP: &str = "hslint-rs: a fast, HLint-compatible Haskell linter (implements HLint v3.10)
+const HELP: &str = "hslint: a fast, HLint-compatible Haskell linter (implements HLint v3.11)
 
-hslint-rs [OPTIONS] [FILE/DIR]
+hslint [OPTIONS] [FILE/DIR]
 
 Common flags:
   -r --report[=FILE]                       Generate a report in HTML
@@ -93,7 +93,7 @@ Common flags:
      --cpp-simple                          Use a simple CPP (strip # lines)
      --cpp-ansi                            Use CPP in ANSI compatibility mode
      --ghc-version=VERSION                 Parse as GHC 9.12 (the default, as
-                                           HLint 3.10 does) or GHC 9.14
+                                           HLint 3.11 does) or GHC 9.14
      --json                                Display hint data as JSON
      --cc                                  Display hint data as Code Climate
                                            Issues
@@ -128,10 +128,10 @@ Common flags:
   -v --verbose                             Loud verbosity
   -q --quiet                               Quiet verbosity
 
-hslint-rs gives hints on how to improve Haskell code, as HLint does.
+hslint gives hints on how to improve Haskell code, as HLint does.
 
 To check all Haskell files in 'src' and generate a report type:
-  hslint-rs src --report
+  hslint src --report
 ";
 
 /// Flags that take a value, with their short names.
@@ -423,7 +423,7 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
             }
         }
         defines.push(("__GLASGOW_HASKELL__".to_string(), crate::ghc::version().glasgow_haskell().to_string()));
-        CppMode::Cpphs(CppOptions { defines, includes: cmd.cpp_include.clone(), ansi: cmd.cpp_ansi })
+        CppMode::Cpphs(CppOptions { defines, includes: cmd.cpp_include.clone(), pre_include: cmd.cpp_file.clone(), ansi: cmd.cpp_ansi })
     };
     let mut fixities: Vec<_> = settings
         .iter()
@@ -482,7 +482,7 @@ fn read_settings(files: &[(String, Option<String>)]) -> Result<Vec<Setting>, Str
         .collect();
     if !haskell.is_empty() {
         return Err(format!(
-            "hslint-rs: HLint 2.3 and beyond cannot use Haskell configuration files.\nTried to use: [{}]\nConvert it to .yaml file format, following the example at\n  <https://github.com/ndmitchell/hlint/blob/master/data/hlint.yaml>",
+            "hslint: HLint 2.3 and beyond cannot use Haskell configuration files.\nTried to use: [{}]\nConvert it to .yaml file format, following the example at\n  <https://github.com/ndmitchell/hlint/blob/master/data/hlint.yaml>",
             haskell.join(",")
         ));
     }
@@ -761,7 +761,7 @@ fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
 /// `adjustMessage`
 /// An error raised with `fail` in HLint's IO code, as GHC prints it.
 fn user_error(msg: &str) -> String {
-    format!("hslint-rs: user error ({})", msg)
+    format!("hslint: user error ({})", msg)
 }
 
 /// `cmdUseColour`: `auto` (the default) colours when stdout is a terminal
@@ -836,7 +836,7 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
     match crate::timing::timed("Parse", file, || parse_module_ex(flags, file, &src)) {
         Ok(m) => (crate::timing::timed("Execute hints", file, || apply_hints(hints, settings, &m)), false),
         Err(e) if e.fatal => {
-            eprintln!("hslint-rs: {}", e.msg);
+            eprintln!("hslint: {}", e.msg);
             std::process::exit(1)
         }
         Err(e) => (vec![parse_failure_idea(e, &hints.classifiers.all)], true),
@@ -865,6 +865,7 @@ pub fn run(args: Vec<String>) -> i32 {
         let opts = CppOptions {
             defines: vec![("__HLINT__".into(), "1".into()), ("__GLASGOW_HASKELL__".into(), crate::ghc::version().glasgow_haskell().into())],
             includes: vec![],
+            pre_include: vec![],
             ansi: false,
         };
         match crate::cpp::run_cpp(&opts, f, &src) {
@@ -878,7 +879,7 @@ pub fn run(args: Vec<String>) -> i32 {
         return 0;
     }
     if cmd.version {
-        println!("hslint-rs v{}, implementing HLint v{}", env!("CARGO_PKG_VERSION"), crate::output::HLINT_VERSION);
+        println!("hslint v{}, implementing HLint v{}", env!("CARGO_PKG_VERSION"), crate::output::HLINT_VERSION);
         return 0;
     }
     if cmd.numeric_version {
@@ -886,13 +887,13 @@ pub fn run(args: Vec<String>) -> i32 {
         return 0;
     }
     if cmd.test {
-        eprintln!("hslint-rs: --test (HLint's own test suite) is not supported");
+        eprintln!("hslint: --test (HLint's own test suite) is not supported");
         return 1;
     }
     let cmd = match add_git_files(cmd) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("hslint-rs: {}", e);
+            eprintln!("hslint: {}", e);
             return 1;
         }
     };
@@ -909,14 +910,22 @@ pub fn run(args: Vec<String>) -> i32 {
         print!("{}", HELP);
         return 0;
     }
-    let ideas = match lint(&args, &cmd) {
+    let (cmd, ideas, stdin_tmp) = match lint(&args, &cmd) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("{}", e);
             return 1;
         }
     };
-    let (cmd, ideas) = ideas;
+    struct RmGuard(Option<PathBuf>);
+    impl Drop for RmGuard {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _stdin_guard = RmGuard(stdin_tmp);
     if cmd.json {
         println!("{}", show_ideas_json(&ideas));
     } else if cmd.cc {
@@ -944,7 +953,7 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             if let Err(e) = std::fs::write(r, crate::report::report(&ideas)) {
                 print!("{}", out);
-                eprintln!("hslint-rs: {}: {}", r, e);
+                eprintln!("hslint: {}: {}", r, e);
                 return 1;
             }
         }
@@ -1012,7 +1021,7 @@ static INTERNAL_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// Lint the files of a command, returning the command after the settings
 /// files' arguments are applied, and the ideas to show.
-fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
+fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>), String> {
     let (cmd, settings) = read_all_settings(args, cmd.clone())?;
     let flags = parse_flags(&cmd, &settings)?;
     // `hlint lint FILE` is the old multi-mode command line, unless there is
@@ -1038,6 +1047,22 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
     if files.is_empty() {
         return Err("No files found".to_string());
     }
+    // When `--refactor` is given with `-` (stdin), write stdin to a temporary
+    // file so both linting and `refactor` operate on a real path, as HLint does.
+    let mut stdin_tmp: Option<PathBuf> = None;
+    if cmd.refactor && files.iter().any(|f| f == "-") {
+        let mut buf = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+        let tmp = std::env::temp_dir().join(format!("hslint-stdin-{}.hs", std::process::id()));
+        std::fs::write(&tmp, &buf).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+        let tmp_str = tmp.to_string_lossy().to_string();
+        for f in &mut files {
+            if f == "-" {
+                *f = tmp_str.clone();
+            }
+        }
+        stdin_tmp = Some(tmp);
+    }
     let mut hints = Hints::new(&settings);
     hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
     let filtered: Vec<Severity> = if cmd.show_all {
@@ -1060,7 +1085,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
                 let (r, failed) = match linted {
                     Ok(x) => x,
                     Err(_) => {
-                        eprintln!("hslint-rs: internal error while linting {}; please report it", f);
+                        eprintln!("hslint: internal error while linting {}; please report it", f);
                         INTERNAL_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
                         (Vec::new(), false)
                     }
@@ -1083,7 +1108,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>), String> {
     } else {
         results.into_iter().flat_map(|r| r.0).collect()
     };
-    Ok((cmd, ideas))
+    Ok((cmd, ideas, stdin_tmp))
 }
 
 /// `--generate-summary`, `--generate-summary-json` and `--generate-config`.
@@ -1125,7 +1150,7 @@ fn generate(args: &[String], cmd: Cmd) -> i32 {
     match run() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("hslint-rs: {}", e);
+            eprintln!("hslint: {}", e);
             1
         }
     }
@@ -1169,7 +1194,7 @@ fn print_default(args: &[String], cmd: Cmd) -> i32 {
         quiet.serialise = false;
         quiet.refactor = false;
         match lint(args, &quiet) {
-            Ok((_, ideas)) => ideas,
+            Ok((_, ideas, _)) => ideas,
             Err(e) => {
                 eprintln!("{}", e);
                 return 1;
@@ -1227,7 +1252,7 @@ fn refactor(cmd: &Cmd, ideas: &[Idea]) -> Result<(), i32> {
         Ok(o) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Err(_) => {
             eprintln!(
-                "hslint-rs: Could not find 'refactor' executable\nTried to find '{}' on the PATH\n'refactor' is provided by the 'apply-refact' package and has to be installed\n<https://github.com/mpickering/apply-refact>",
+                "hslint: Could not find 'refactor' executable\nTried to find '{}' on the PATH\n'refactor' is provided by the 'apply-refact' package and has to be installed\n<https://github.com/mpickering/apply-refact>",
                 exe
             );
             return Err(1);
@@ -1235,31 +1260,41 @@ fn refactor(cmd: &Cmd, ideas: &[Idea]) -> Result<(), i32> {
     };
     let parts: Vec<u64> = version.trim_start_matches('v').split('.').map(|x| x.parse().unwrap_or(0)).collect();
     if parts < vec![0, 9, 1, 0] {
-        eprintln!("hslint-rs: Your version of refactor is too old, please install apply-refact 0.9.1.0 or later. Apply-refact can be installed from Cabal or Stack.");
+        eprintln!("hslint: Your version of refactor is too old, please install apply-refact 0.9.1.0 or later. Apply-refact can be installed from Cabal or Stack.");
         return Err(1);
     }
     let (_, enabled, disabled) = get_extensions(&cmd.language).map_err(|e| {
         eprintln!("{}", e);
         1
     })?;
-    for file in &cmd.files {
+    // apply-refact < 0.16 uses ghc-lib-parser 9.12 and rejects GHC 9.14 extensions
+    let refact_pre_914 = parts < vec![0, 16, 0, 0];
+    let refact_supports = |e: Ext| !(refact_pre_914 && matches!(e, Ext::ExplicitLevelImports | Ext::ImplicitStagePersistence));
+    for (idx, file) in cmd.files.iter().enumerate() {
         let file_ideas: Vec<Idea> = ideas.iter().filter(|i| &*i.span.file == file.as_str()).cloned().collect();
-        let tmp = std::env::temp_dir().join(format!("hslint-rs-refact-{}-{}", std::process::id(), file.replace('/', "_")));
+        let tmp = std::env::temp_dir().join(format!("hslint-refact-{}-{}.refact", std::process::id(), idx));
         if std::fs::write(&tmp, serialise(&file_ideas)).is_err() {
-            eprintln!("hslint-rs: could not write {}", tmp.display());
+            eprintln!("hslint: could not write {}", tmp.display());
             return Err(1);
         }
         let mut args = vec![file.clone(), "-v0".to_string()];
         args.extend(cmd.refactor_options.split_whitespace().map(|s| s.to_string()));
         args.push("--refact-file".to_string());
         args.push(tmp.display().to_string());
-        for e in &enabled {
-            args.push("-X".to_string());
-            args.push(e.show().to_string());
+        for &e in &enabled {
+            if refact_supports(e) {
+                args.push("-X".to_string());
+                args.push(e.show().to_string());
+            }
         }
-        for e in &disabled {
-            args.push("-X".to_string());
-            args.push(format!("No{}", e.show()));
+        for &e in &disabled {
+            if refact_supports(e) {
+                args.push("-X".to_string());
+                args.push(format!("No{}", e.show()));
+            }
+        }
+        if cmd.verbose {
+            println!("Running refactor: {} {}", exe, args.join(" "));
         }
         let status = std::process::Command::new(exe).args(&args).status();
         let _ = std::fs::remove_file(&tmp);
