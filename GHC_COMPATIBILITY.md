@@ -1,20 +1,20 @@
 # GHC compatibility
 
-This document explains which GHC versions hslint-rs works with, how to
+This document explains which GHC versions hslint works with, how to
 select GHC 9.14, and what changes when you do.
 
 ## Summary
 
-| GHC | hslint-rs | HLint 3.10 |
+| GHC | hslint | HLint 3.11 |
 |---|---|---|
 | 9.10 | Supported. Code written for GHC 9.10 parses with the default parser. | Supported. It also builds with GHC 9.10. |
 | 9.12 | Supported. The default parser is a port of GHC 9.12.1's. | Supported. It parses with GHC 9.12.1's parser. |
-| 9.14 | Supported with `--ghc-version=9.14`, which selects a port of GHC 9.14.1's parser. | Not supported. Syntax new in GHC 9.14 is a parse error, and HLint 3.10 cannot be built with GHC 9.14 ([hlint#1672](https://github.com/ndmitchell/hlint/issues/1672)). |
+| 9.14 | Supported with `--ghc-version=9.14`, which selects a port of GHC 9.14.1's parser. | Not supported. Syntax new in GHC 9.14 is a parse error, and HLint 3.11 cannot be built with GHC 9.14 ([hlint#1672](https://github.com/ndmitchell/hlint/issues/1672)). |
 
 To lint a GHC 9.14 code base, add the option to the command line:
 
 ```sh
-hslint-rs src --ghc-version=9.14
+hslint src --ghc-version=9.14
 ```
 
 or to `.hlint.yaml`, so that every run uses it:
@@ -24,7 +24,7 @@ or to `.hlint.yaml`, so that every run uses it:
 ```
 
 A `--ghc-version` on the command line overrides the one in `.hlint.yaml`.
-The default stays 9.12, because then the output is the same as HLint 3.10's,
+The default stays 9.12, because then the output is the same as HLint 3.11's,
 byte for byte.
 
 ## How it works
@@ -33,12 +33,12 @@ byte for byte.
 
 HLint does not use the GHC that compiles your project. It parses with
 [`ghc-lib-parser`](https://hackage.haskell.org/package/ghc-lib-parser), a
-copy of GHC's front end that is published as a library. HLint 3.10 (the
-release and the [rgoomar fork](https://github.com/rgoomar/hlint)) uses
-`ghc-lib-parser` 9.12.1.20250105, so it accepts the syntax of GHC 9.12.1,
+copy of GHC's front end that is published as a library. HLint 3.11 uses
+`ghc-lib-parser` 9.12.* (the rgoomar fork Nix build uses 9.12.1.20250105,
+and a fresh Hackage build uses 9.12.3.20251228), so it accepts the syntax of GHC 9.12.1,
 whichever GHC builds your code.
 
-hslint-rs is a port of that parser to Rust: the lexer, the layout rule,
+hslint is a port of that parser to Rust: the lexer, the layout rule,
 the grammar, the checks that GHC makes after parsing, and the error
 messages. It also has the changes that GHC 9.14.1 makes to each of these,
 and `--ghc-version` selects which version it follows. Neither tool
@@ -51,7 +51,7 @@ Whether a GHC version works depends on two separate things:
 
 1. **Can the tool run next to that GHC?** HLint is a Haskell program, and
    `ghc-lib-parser` 9.12 only builds with GHC 9.8, 9.10 and 9.12. So
-   `cabal install hlint` fails with GHC 9.14. hslint-rs is a Rust binary.
+   `cabal install hlint` fails with GHC 9.14. hslint is a Rust binary.
    It does not depend on any GHC installation.
 2. **Can the parser read that version's code?** GHC rarely removes
    syntax, so the 9.12 parser reads code written for GHC 9.10, and the 9.14
@@ -74,7 +74,7 @@ ordinary code: `Arrows`, `UnboxedTuples`, `UnboxedSums`, `QuasiQuotes`,
 (`StarIsType` is also on this list, but it is part of the default
 language, GHC2021, so it stays on.) A file's own `LANGUAGE` pragmas, `-X`
 options in `.hlint.yaml` and `-X` flags on the command line change this
-set. hslint-rs uses the same set. With `--ghc-version=9.14`, the set
+set. hslint uses the same set. With `--ghc-version=9.14`, the set
 includes the two new extensions, so `splice` and `quote` are keywords in
 imports.
 
@@ -85,7 +85,7 @@ not GHC's C preprocessor, with these macros:
 
 - `__GLASGOW_HASKELL__`. HLint defines it as the version of the GHC that
   compiled HLint, not the version of its parser or of your compiler. It is
-  `910` by default, because the HLint 3.10 builds that hslint-rs is checked
+  `910` by default, because the HLint 3.11 builds that hslint is checked
   against were compiled with GHC 9.10.1, and `914` with
   `--ghc-version=9.14`, as in HLint built with GHC 9.14.
 - `__HLINT__` is `1`.
@@ -96,15 +96,15 @@ not GHC's C preprocessor, with these macros:
 `--cpp-define` changes these, as in HLint:
 
 ```sh
-hslint-rs src --cpp-define=__GLASGOW_HASKELL__=912
-hslint-rs src '--cpp-define=MIN_VERSION_base(a,b,c)=1'
+hslint src --cpp-define=__GLASGOW_HASKELL__=912
+hslint src '--cpp-define=MIN_VERSION_base(a,b,c)=1'
 ```
 
 ## GHC 9.10
 
 GHC 9.12.1's parser reads code written for GHC 9.10, and the GHC 9.12
 release notes list new syntax but no removed syntax. The 46,321-file
-production code base that hslint-rs is tested on is built with GHC 9.10.1,
+production code base that hslint is tested on is built with GHC 9.10.1,
 and none of its files fails to parse because of the GHC version. (Its one
 parse error comes from its configuration, which turns off
 `ForeignFunctionInterface`.)
@@ -117,18 +117,18 @@ GHC 9.10 does not normally contain these forms.
 
 ## GHC 9.12
 
-This is the default, and the version that HLint 3.10 implements. hslint-rs
-gives the same result as HLint 3.10 on GHC 9.12 code, including the parse
+This is the default, and the version that HLint 3.11 implements. hslint
+gives the same result as HLint 3.11 on GHC 9.12 code, including the parse
 errors, their positions and their messages, which are GHC 9.12.1's.
 
-GHC 9.12.3 fixed three lexer bugs. HLint 3.10 still uses the lexer of GHC
-9.12.1:
+GHC 9.12.3 fixed three lexer bugs that affect HLint builds linked against
+`ghc-lib-parser` 9.12.1:
 
-| Bug | GHC 9.12.1 and HLint 3.10 | hslint-rs |
+| Bug | GHC 9.12.1 and HLint 3.11 | hslint |
 |---|---|---|
 | A multiline string where `{-`, or `-- ` and one of `\| ^ * $`, comes right after the opening quotes or right after a `"` inside the string ([GHC #25609](https://gitlab.haskell.org/ghc/ghc/-/issues/25609)) | The whole run stops with `alex rule requiring context was invoked by alexScan` | Reads the file's multiline strings as GHC 9.12.3 does |
 | The escape `\^\` followed by a space, as in `"\^\ "` ([GHC #25937](https://gitlab.haskell.org/ghc/ghc/-/issues/25937)) | The whole run stops with `panic! ... gap unexpectedly ended` | Reads `\^\` as an escape, as GHC 9.12.3 does |
-| A tab in a string gap ([GHC #26415](https://gitlab.haskell.org/ghc/ghc/-/issues/26415)) | Lexical error | Lexical error, as in HLint 3.10 (but see below) |
+| A tab in a string gap ([GHC #26415](https://gitlab.haskell.org/ghc/ghc/-/issues/26415)) | Lexical error | Lexical error, as in HLint 3.11 (but see below) |
 
 The two crashes come from the way GHC 9.12.1 lexes strings:
 
@@ -146,19 +146,19 @@ The two crashes come from the way GHC 9.12.1 lexes strings:
   `\^\` as the start of a gap, finds no closing backslash, and panics.
   GHC 9.12.3 skips `\^\` when it looks for gaps.
 
-hslint-rs reads escapes as it goes, so `\^\` is never taken for a gap.
-For multiline strings, hslint-rs follows GHC 9.12.1, because GHC 9.12.1's
+hslint reads escapes as it goes, so `\^\` is never taken for a gap.
+For multiline strings, hslint follows GHC 9.12.1, because GHC 9.12.1's
 rules give different results from GHC 9.12.3's on some strings that do not
 crash: a line comment can run over the closing quotes. When a file
-reaches a point where GHC 9.12.1 crashes, hslint-rs reads that file again
+reaches a point where GHC 9.12.1 crashes, hslint reads that file again
 with GHC 9.12.3's rules, which include the fix for tabs in string gaps.
-Files that HLint 3.10 can lint give the same result as before. GHC's tests
+Files that HLint 3.11 can lint give the same result as before. GHC's tests
 `parser/should_run/T25609.hs` and `parser/should_run/T25937.hs` show both
 crashes, and `tests/lexer_crashes/` checks the behaviour.
 
 ## GHC 9.14
 
-`--ghc-version=9.14` makes hslint-rs follow GHC 9.14.1's parser
+`--ghc-version=9.14` makes hslint follow GHC 9.14.1's parser
 (`ghc-lib-parser` 9.14.1.20251220) and HLint's port to GHC 9.14.
 
 ### What it accepts
@@ -213,16 +213,16 @@ HLint's port to it:
 
 Hints otherwise behave as in 9.12 mode. Where the port changes behaviour
 only by accident (for example, it inverts the "decreases laziness" note
-of "Use newtype instead of data"), hslint-rs keeps HLint 3.10's behaviour.
+of "Use newtype instead of data"), hslint keeps HLint 3.11's behaviour.
 
 ### How it is checked
 
 No HLint release supports GHC 9.14 yet. HLint's port is in open pull
 requests ([hlint#1673](https://github.com/ndmitchell/hlint/pull/1673) and
-[hlint#1713](https://github.com/ndmitchell/hlint/pull/1713)). hslint-rs's
+[hlint#1713](https://github.com/ndmitchell/hlint/pull/1713)). hslint's
 9.14 mode is checked against a reference built for this purpose:
 
-- the rgoomar fork of HLint 3.10, with hlint#1713 merged in;
+- the rgoomar fork of HLint 3.11, with hlint#1713 merged in;
 - the conflicts resolved to keep the fork's hint behaviour, and two
   accidental changes in the pull request undone (the inverted "decreases
   laziness" note, and type arguments counted as constructor arguments in
@@ -230,7 +230,7 @@ requests ([hlint#1673](https://github.com/ndmitchell/hlint/pull/1673) and
 - built with GHC 9.14.1 against `ghc-lib-parser` 9.14.1.20251220 and
   `ghc-lib-parser-ex` 9.14.2.0. It passes all 1,176 of HLint's own tests.
 
-On these inputs, hslint-rs `--ghc-version=9.14` gives byte-identical
+On these inputs, hslint `--ghc-version=9.14` gives byte-identical
 output to that reference:
 
 - All of GHC's source tree: `compiler/`, `libraries/`, `utils/`,
