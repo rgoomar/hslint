@@ -24,13 +24,13 @@ hslint-rs produce identical output. The release lints the same files but
 reports slightly different ideas, as described above. Most times are the
 median of three runs. Runs that take more than 40 seconds were run once.
 
-| Code base | Files | HLint 3.10 release | rgoomar fork | hslint-rs | Speed-up on the release | Speed-up on the fork |
-|---|---:|---:|---:|---:|---:|---:|
-| GHC `compiler/`, one thread (`-j1`) | 863 | 147 s | 18.5 s | 2.1 s | 69x | 9x |
-| GHC `compiler/`, `-j10` | 863 | 25.8 s | 3.5 s | 0.56 s | 46x | 6x |
-| GHC `testsuite/`, `-j10` | 11,851 | 159 s (1) | 77 s | 1.7 s | 96x | 47x |
-| A production code base, `-j10` | 46,321 | 460 s | 48 s | 7.4 s | 62x | 6.5x |
-| A production code base, default threads (2) | 46,321 | | 64 s | 7.0 s | | 9x |
+| Code base | Files | HLint 3.10 release | rgoomar fork | hslint-rs | hslint-rs (PGO) | Speed-up on the release | Speed-up on the fork |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GHC `compiler/`, one thread (`-j1`) | 863 | 147 s | 18.5 s | 0.92 s | 0.85 s | 173x | 22x |
+| GHC `compiler/`, `-j10` | 863 | 25.8 s | 3.5 s | 0.20 s | 0.18 s | 143x | 19x |
+| GHC `testsuite/`, `-j10` | 11,851 | 159 s (1) | 77 s | 0.69 s | 0.59 s | 269x | 131x |
+| A production code base, `-j10` | 46,321 | 460 s | 48 s | 1.66 s | 1.59 s | 289x | 30x |
+| A production code base, default threads (2) | 46,321 | | 64 s | 1.28 s | 1.18 s | | 54x |
 
 (1) Without the 25 files that stop the release with an exception: 19 files
 that are not UTF-8 and 6 files that reach an `#error` directive. The fork
@@ -44,13 +44,15 @@ Peak memory:
 | Code base | HLint 3.10 release | rgoomar fork | hslint-rs |
 |---|---:|---:|---:|
 | GHC `compiler/`, `-j10` | 1,698 MB | 1,004 MB | 226 MB |
-| GHC `testsuite/`, `-j10` | 2,781 MB | 1,463 MB | 1,252 MB |
-| A production code base, `-j10` | 2,340 MB | 1,359 MB | 320 MB |
+| GHC `testsuite/`, `-j10` | 2,781 MB | 1,463 MB | 472 MB |
+| A production code base, `-j10` | 2,340 MB | 1,359 MB | 197 MB |
 
 The binaries were the Nix builds of HLint 3.10 (GHC 9.10.1,
-`ghc-lib-parser` 9.12.1.20250105), run without the wrapper script, and
-hslint-rs built with `cargo build --release`. The production code base was
-linted with its own `.hlint.yaml` and 40 extra hint files.
+`ghc-lib-parser` 9.12.1.20250105), run without the wrapper script,
+hslint-rs built with `cargo build --release`, and hslint-rs built with
+`scripts/build-pgo.sh` (Profile-Guided Optimization). Speed-ups are for
+the PGO build. The production code base was linted with its own
+`.hlint.yaml` and 40 extra hint files.
 
 ## GHC versions
 
@@ -150,8 +152,16 @@ mise install
 mise exec -- cargo build --release
 ```
 
-The binary is `target/release/hslint-rs`. To use it in place of HLint, put
-it on your `PATH` as `hlint`, for example with a symbolic link.
+The binary is `target/release/hslint-rs`. To build with Profile-Guided
+Optimization (about 10 to 15% faster; requires the `llvm-tools` rustup
+component), run:
+
+```sh
+scripts/build-pgo.sh path/to/your/haskell/src
+```
+
+To use it in place of HLint, put `target/release/hslint-rs` on your `PATH`
+as `hlint`, for example with a symbolic link.
 
 ## Usage
 
