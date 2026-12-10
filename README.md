@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh
 
 You can also download tarballs directly from the
 [GitHub Releases](https://github.com/rgoomar/hslint/releases) page, or
-set `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.1.0`).
+set `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.2.0`).
 
 ### Nix
 
@@ -135,7 +135,7 @@ Check that it is active:
 
 ```sh
 which hlint
-hlint --version          # hslint v0.1.0, implementing HLint v3.11
+hlint --version          # hslint v0.2.0, implementing HLint v3.11
 hlint --numeric-version  # 3.11
 ```
 
@@ -305,6 +305,8 @@ hslint --git                       # lint the files git tracks
 hslint src --refactor --refactor-options="-i"   # apply hints with apply-refact
 hslint --default > .hlint.yaml     # a starting configuration file
 hslint src --ghc-version=9.14      # parse as GHC 9.14
+hslint --compile-hints=hints.bin --hint=.hlint.yaml   # pre-compile hints once
+hslint --compiled-hints=hints.bin src/Foo.hs          # reuse compiled hints
 ```
 
 Configuration is read from `.hlint.yaml` in the current directory, its
@@ -367,6 +369,12 @@ runs six test suites that need nothing but this repository:
   `scripts/mk_parse_error_cases.py`) and compares the JSON output with
   HLint's. It covers which error GHC reports first, the error positions
   and the message layout.
+- `scripts/parity-check.py` (run automatically by `.github/workflows/parity.yml`
+  before every release) compares `hslint` against upstream Hackage HLint 3.11
+  across a synthetic custom-YAML rule suite and 8 real-world Haskell
+  repositories (`hlint`, `aeson`, `text`, `containers`, `bytestring`,
+  `conduit`, `pandoc-types`, `cabal`), asserting byte-identical JSON output
+  and exit codes.
 - `tests/lexer_crashes.rs` lints the two kinds of file on which GHC 9.12.1
   crashes (`tests/lexer_crashes/inputs/`). HLint built with 9.12.1 has no
   output for these, so the expected output was checked by hand.
