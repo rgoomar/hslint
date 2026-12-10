@@ -52,8 +52,11 @@ jobs:
           name: hslint-${{ matrix.target }}
           path: dist/*.tar.gz
 
+  parity:
+    uses: ./.github/workflows/parity.yml
+
   publish:
-    needs: build
+    needs: [build, parity]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

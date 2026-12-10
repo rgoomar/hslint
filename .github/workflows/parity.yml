@@ -1,0 +1,56 @@
+name: Live Differential Parity
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  parity:
+    runs-on: ubuntu-24.04
+    env:
+      HLINT_REF: 9a7a63e43b4755732629a0fa781df537e2f4a0e1
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hslint
+        run: cargo build --release --locked
+
+      - name: Cache reference HLint binary
+        id: cache-hlint
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/hlint-oracle
+          key: hlint-oracle-${{ runner.os }}-${{ env.HLINT_REF }}
+
+      - name: Set up GHC & Cabal (only on oracle cache miss)
+        if: steps.cache-hlint.outputs.cache-hit != 'true'
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: "9.10.1"
+          cabal-version: "3.12.1.0"
+
+      - name: Build reference HLint oracle
+        if: steps.cache-hlint.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/hlint-oracle-src ~/.local/hlint-oracle/bin ~/.local/hlint-oracle/share
+          git clone https://github.com/rgoomar/hlint.git /tmp/hlint-oracle-src
+          git -C /tmp/hlint-oracle-src checkout "$HLINT_REF"
+          cd /tmp/hlint-oracle-src
+          cabal update
+          cabal install exe:hlint \
+            --install-method=copy \
+            --overwrite-policy=always \
+            --installdir="$HOME/.local/hlint-oracle/bin"
+          cp -r data "$HOME/.local/hlint-oracle/share/data"
+
+      - name: Run live differential parity across real-world Haskell codebases
+        env:
+          hlint_datadir: ${{ github.workspace }}/.hlint-oracle-data
+        run: |
+          ln -sfn "$HOME/.local/hlint-oracle/share/data" "$hlint_datadir"
+          python3 scripts/parity-check.py \
+            --hlint "$HOME/.local/hlint-oracle/bin/hlint" \
+            --hslint ./target/release/hslint \
+            --work-dir /tmp/hslint-parity-corpus
