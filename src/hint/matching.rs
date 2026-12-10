@@ -14,6 +14,7 @@ use crate::unify::{substitute, unify_exp, valid_subst, Subst, E};
 use crate::visit::{walk_expr_mut, walk_pat_mut, walk_type_mut, MutVisitor, Visitor};
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet as HashSet;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Strip the locations of a rule, as `stripLocs` does.
 struct StripLocs;
@@ -102,6 +103,7 @@ pub static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic
 
 const ANY_ROOT: u8 = 255;
 
+#[derive(Serialize, Deserialize)]
 struct AnchorRule {
     rule_idx: u32,
     root: u8,
@@ -111,12 +113,89 @@ struct AnchorRule {
 
 pub struct Matcher {
     rules: Vec<HintRule>,
+    /// True for rules that must be skipped under `RebindableSyntax`.
+    rebindable_skip: Vec<bool>,
     name_ids: FxHashMap<Str, u32>,
     /// Dense table indexed by `anchor_id as usize`.
     by_anchor: Vec<Vec<AnchorRule>>,
     /// For each root constructor, the rules that require no names and may
     /// match it.
     unanchored_by_root: [Vec<u32>; NUM_TAGS],
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRule {
+    severity: crate::config::Severity,
+    name: String,
+    notes: Vec<Note>,
+    scope_idx: u32,
+    lhs: LExpr,
+    rhs: LExpr,
+    side: Option<LExpr>,
+}
+
+impl Serialize for Matcher {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Deduplicate shared `Scope` Arcs so the serialized form stays compact.
+        let mut scope_ids: FxHashMap<usize, u32> = FxHashMap::default();
+        let mut scopes: Vec<&Scope> = Vec::new();
+        let mut wire_rules: Vec<WireRule> = Vec::with_capacity(self.rules.len());
+        for r in &self.rules {
+            let ptr = std::sync::Arc::as_ptr(&r.scope.imports) as usize;
+            let scope_idx = *scope_ids.entry(ptr).or_insert_with(|| {
+                let id = scopes.len() as u32;
+                scopes.push(&r.scope);
+                id
+            });
+            wire_rules.push(WireRule {
+                severity: r.severity,
+                name: r.name.clone(),
+                notes: r.notes.clone(),
+                scope_idx,
+                lhs: r.lhs.clone(),
+                rhs: r.rhs.clone(),
+                side: r.side.clone(),
+            });
+        }
+        (&scopes, &wire_rules, &self.rebindable_skip, &self.name_ids, &self.by_anchor, self.unanchored_by_root.as_slice())
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Matcher {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (scopes, wire_rules, rebindable_skip, name_ids, by_anchor, unanchored_vec): (
+            Vec<Scope>,
+            Vec<WireRule>,
+            Vec<bool>,
+            FxHashMap<Str, u32>,
+            Vec<Vec<AnchorRule>>,
+            Vec<Vec<u32>>,
+        ) = Deserialize::deserialize(deserializer)?;
+        let unanchored_by_root: [Vec<u32>; NUM_TAGS] = unanchored_vec
+            .try_into()
+            .map_err(|v: Vec<Vec<u32>>| serde::de::Error::invalid_length(v.len(), &"48 unanchored_by_root buckets"))?;
+        if rebindable_skip.len() != wire_rules.len() {
+            return Err(serde::de::Error::custom("mismatched rebindable_skip length in compiled hints"));
+        }
+        let mut rules = Vec::with_capacity(wire_rules.len());
+        for w in wire_rules {
+            let scope = scopes
+                .get(w.scope_idx as usize)
+                .ok_or_else(|| serde::de::Error::custom("invalid scope index in compiled hints"))?
+                .clone();
+            rules.push(HintRule {
+                severity: w.severity,
+                name: w.name,
+                notes: w.notes,
+                scope,
+                lhs: w.lhs,
+                rhs: w.rhs,
+                side: w.side,
+            });
+        }
+        Ok(Matcher { rules, rebindable_skip, name_ids, by_anchor, unanchored_by_root })
+    }
 }
 
 /// `requiredNames`
@@ -138,8 +217,16 @@ fn root_constructor(lhs: &LExpr) -> Option<u8> {
 }
 
 impl Matcher {
-    pub fn new(rules: &[HintRule]) -> Matcher {
-        let rules: Vec<HintRule> = rules.iter().flat_map(read_rule).collect();
+    pub fn new(raw_rules: &[HintRule]) -> Matcher {
+        let mut rules: Vec<HintRule> = Vec::with_capacity(raw_rules.len());
+        let mut rebindable_skip: Vec<bool> = Vec::with_capacity(raw_rules.len());
+        for r in raw_rules {
+            let skip = uses_rebindable_syntax(r);
+            for expanded in read_rule(r) {
+                rules.push(expanded);
+                rebindable_skip.push(skip);
+            }
+        }
         let mut name_ids: FxHashMap<Str, u32> = FxHashMap::default();
         let mut required: Vec<Vec<u32>> = Vec::new();
         for r in &rules {
@@ -176,7 +263,7 @@ impl Matcher {
         let fits = |r: u8, t: u8| r == ANY_ROOT || r == t || (r == APP_TAG && t == OP_TAG);
         let unanchored_by_root: [Vec<u32>; NUM_TAGS] =
             std::array::from_fn(|t| unanchored.iter().copied().filter(|&i| fits(root_of[i as usize], t as u8)).collect());
-        Matcher { rules, name_ids, by_anchor, unanchored_by_root }
+        Matcher { rules, rebindable_skip, name_ids, by_anchor, unanchored_by_root }
     }
 
     pub fn num_rules(&self) -> usize {
@@ -216,7 +303,7 @@ impl Matcher {
     }
 
     /// `findIdeas`, reusing `wanted` (0=unset, 1=false, 2=true) across declarations.
-    pub fn find_ideas_with_buf(&self, ctx: &Ctx, decl: &LDecl, wanted: &mut Vec<u8>) -> Vec<Idea> {
+    pub fn find_ideas_with_buf(&self, ctx: &Ctx, decl: &LDecl, rebindable: bool, wanted: &mut Vec<u8>) -> Vec<Idea> {
         if self.rules.is_empty() {
             return vec![];
         }
@@ -255,6 +342,9 @@ impl Matcher {
                 }
                 for &ri in slice {
                     let i = ri as usize;
+                    if rebindable && self.rebindable_skip[i] {
+                        continue;
+                    }
                     let m = &self.rules[i];
                     let w = match wanted[i] {
                         2 => true,
@@ -283,7 +373,7 @@ impl Matcher {
 
     pub fn find_ideas(&self, ctx: &Ctx, decl: &LDecl) -> Vec<Idea> {
         let mut wanted = Vec::new();
-        self.find_ideas_with_buf(ctx, decl, &mut wanted)
+        self.find_ideas_with_buf(ctx, decl, false, &mut wanted)
     }
 
     /// `subjects`: every subexpression in pre-order with its range `(start, len)`

@@ -4,15 +4,16 @@
 use crate::ast::*;
 use crate::visit::{walk_expr_mut, walk_pat_mut, MutVisitor};
 use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Assoc {
     Left,
     Right,
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fixity {
     pub prec: i64,
     pub dir: FixityDir,

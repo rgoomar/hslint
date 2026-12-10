@@ -29,11 +29,12 @@ use crate::module::ModuleEx;
 use crate::scope::Scope;
 use crate::span::Span;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A pre-compiled wildcard pattern (`.` / `/` separated components with `*` and `**`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum WildcardPat {
     Any,
     MatchAll,
@@ -158,7 +159,7 @@ fn match_parts(ps: &[Box<str>], m: &str) -> bool {
     go(ps, ms)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CompiledEntry {
     severity: Severity,
     hint: String,
@@ -184,6 +185,7 @@ impl std::ops::Deref for ModCls<'_> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct ModuleClassifiers {
     entries: Vec<(Severity, WildcardPat)>,
     any_hint: Vec<usize>,
@@ -256,6 +258,7 @@ impl ModuleClassifiers {
 }
 
 /// Pre-indexed classifications shared across all modules in a run.
+#[derive(Serialize, Deserialize)]
 pub struct CompiledClassifiers {
     pub all: Vec<Classify>,
     entries: Vec<CompiledEntry>,
@@ -329,7 +332,6 @@ impl CompiledClassifiers {
 
 /// Everything about a module that the hints use.
 pub struct Ctx<'a> {
-    pub settings: &'a [Setting],
     pub scope: &'a Scope,
     pub m: &'a ModuleEx,
     /// The classifications that apply to this module.
@@ -416,18 +418,19 @@ pub fn rspan(s: Span) -> RSpan {
 }
 
 /// The compiled hints, shared by every module.
+#[derive(Serialize, Deserialize)]
 pub struct Hints {
     pub matcher: matching::Matcher,
-    pub rebindable_matcher: matching::Matcher,
     pub classifiers: CompiledClassifiers,
     pub builtin: Vec<Builtin>,
     pub restrictions: restrict::Restrictions,
+    #[serde(skip)]
     pub filter: Filter,
     pub fixities: HashMap<String, crate::fixity::Fixity>,
     pub smells: HashMap<crate::config::SmellType, i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Builtin {
     List,
     ListRec,
@@ -514,7 +517,6 @@ impl Hints {
                 _ => None,
             })
             .collect();
-        let rebindable: Vec<HintRule> = rules.iter().filter(|r| !matching::uses_rebindable_syntax(r)).cloned().collect();
         let mut builtin = Vec::new();
         for s in settings {
             if let Setting::Builtin(x) = s {
@@ -542,11 +544,9 @@ impl Hints {
                 .collect(),
         );
         let matcher = matching::Matcher::new(&rules);
-        let rebindable_matcher = matching::Matcher::new(&rebindable);
         let restrictions = restrict::Restrictions::new(settings);
         Hints {
             matcher,
-            rebindable_matcher,
             classifiers,
             builtin,
             restrictions,
@@ -566,7 +566,7 @@ pub fn mod_name(m: &Module) -> String {
 }
 
 /// Apply all hints to one module: `applyHintsReal` for a single module.
-pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Idea> {
+pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
     let scope = Scope::create(&m.module.imports);
     let mut local_cls = Vec::new();
     for d in &m.module.decls {
@@ -584,7 +584,6 @@ pub fn apply_hints(hints: &Hints, settings: &[Setting], m: &ModuleEx) -> Vec<Ide
     let name = mod_name(&m.module);
     let mod_cls = hints.classifiers.for_module(&name, &local_cls);
     let ctx = Ctx {
-        settings,
         scope: &scope,
         m,
         cls: &mod_cls,
@@ -1093,8 +1092,7 @@ pub fn print_hint_times() {
 
 fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl, match_wanted: &mut Vec<u8>) -> Vec<Idea> {
     let mut out = Vec::new();
-    let matcher = if env.rebindable { &hints.rebindable_matcher } else { &hints.matcher };
-    out.extend(timed(0, || matcher.find_ideas_with_buf(ctx, d, match_wanted)));
+    out.extend(timed(0, || hints.matcher.find_ideas_with_buf(ctx, d, env.rebindable, match_wanted)));
     for b in &hints.builtin {
         let slot = 1 + ALL_BUILTINS.iter().position(|x| x == b).unwrap_or(0);
         timed(slot, || match b {

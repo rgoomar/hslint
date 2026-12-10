@@ -5,12 +5,13 @@ use crate::ast::*;
 use crate::exts::{config_extensions, ExtSet};
 use crate::fixity::{default_fixities, Assoc, FixityInfo, FixityTable};
 use crate::scope::Scope;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser as YParser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Severity {
     Ignore,
     Suggestion,
@@ -40,7 +41,7 @@ pub fn get_severity(s: &str) -> Option<Severity> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Note {
     IncreasesLaziness,
     DecreasesLaziness,
@@ -68,7 +69,7 @@ pub fn show_notes(ns: &[Note]) -> String {
     ns.iter().filter(|n| !matches!(n, Note::ValidInstance(..))).map(|n| n.to_string()).collect::<Vec<_>>().join(", ")
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Classify {
     pub severity: Severity,
     pub hint: String,
@@ -76,7 +77,7 @@ pub struct Classify {
     pub decl: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HintRule {
     pub severity: Severity,
     pub name: String,
@@ -87,7 +88,7 @@ pub struct HintRule {
     pub side: Option<LExpr>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum RestrictType {
     Module,
     Extension,
@@ -95,14 +96,14 @@ pub enum RestrictType {
     Function,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum RestrictIdents {
     NoRestrict,
     Forbid(Vec<String>),
     Only(Vec<String>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportStyle {
     Qualified,
     Unqualified,
@@ -111,20 +112,20 @@ pub enum ImportStyle {
     Unrestricted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualifiedStyle {
     Pre,
     Post,
     Unrestricted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RestrictTypeApp {
     Required(i64),
     Forbidden,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Restrict {
     pub rtype: RestrictType,
     pub default: bool,
@@ -139,7 +140,7 @@ pub struct Restrict {
     pub message: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SmellType {
     LongFunctions,
     LongTypeLists,

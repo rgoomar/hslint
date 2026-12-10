@@ -3,6 +3,7 @@
 use crate::ast::*;
 use crate::hs::noloc;
 use crate::span::Str;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A scope is a list of import declarations, shared because every hint
 /// rule from a configuration package carries the package's imports.
@@ -13,6 +14,19 @@ pub struct Scope {
     /// import/hiding list, in which case `"Prelude"` is always in
     /// `poss_modules(self, x)` for any non-special unqualified `x`.
     has_open_prelude: bool,
+}
+
+impl Serialize for Scope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (&*self.imports, self.has_open_prelude).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (imports, has_open_prelude) = <(Vec<ImportDecl>, bool)>::deserialize(deserializer)?;
+        Ok(Scope { imports: std::sync::Arc::new(imports), has_open_prelude })
+    }
 }
 
 fn simple_import(m: &str) -> ImportDecl {

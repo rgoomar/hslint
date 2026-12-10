@@ -3,8 +3,9 @@
 //! (GHC's `Data` instances) decides the order of children that hints see.
 
 use crate::span::{Span, Str, NO_SPAN};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Located<T> {
     pub span: Span,
     pub node: T,
@@ -20,7 +21,7 @@ impl<T: PartialEq> PartialEq for Located<T> {
 /// The parts of GHC's annotation of a list (alternatives, statements)
 /// that HLint's unification compares: explicit braces, and comments
 /// attached to the list. Equality (`astEq`) ignores them.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct ListAnn {
     pub braces: bool,
     pub comments: bool,
@@ -33,7 +34,7 @@ impl PartialEq for ListAnn {
 }
 
 /// A location that does not take part in equality.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Anno(pub Span);
 
 impl PartialEq for Anno {
@@ -54,7 +55,7 @@ impl<T> Located<T> {
 // ---------------------------------------------------------------------
 // Names
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NameSpace {
     Var,
     Data,
@@ -62,7 +63,7 @@ pub enum NameSpace {
     TcClsName,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RdrName {
     pub qual: Option<Str>,
     pub occ: Str,
@@ -127,7 +128,7 @@ pub type LName = Located<RdrName>;
 // ---------------------------------------------------------------------
 // Literals
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Lit {
     Char(Str, char),
     CharPrim(Str, char),
@@ -150,27 +151,27 @@ pub enum Lit {
     DoublePrim(FracLit),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IntegralLit {
     pub src: Str,
     pub neg: bool,
     pub val: i128,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FracLit {
     pub src: Str,
     pub neg: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum OverLitVal {
     Integral(IntegralLit),
     Fractional(FracLit),
     IsString(Str, String),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OverLit {
     pub val: OverLitVal,
 }
@@ -180,26 +181,26 @@ pub struct OverLit {
 
 pub type LExpr = Located<Expr>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LamVariant {
     Single,
     Case,
     Cases,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Boxity {
     Boxed,
     Unboxed,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TupArg {
     Present(LExpr),
     Missing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DoFlavour {
     DoExpr(Option<Str>),
     MDoExpr(Option<Str>),
@@ -208,7 +209,7 @@ pub enum DoFlavour {
     GhciStmt,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ArithSeqInfo {
     From(Box<LExpr>),
     FromThen(Box<LExpr>, Box<LExpr>),
@@ -216,7 +217,7 @@ pub enum ArithSeqInfo {
     FromThenTo(Box<LExpr>, Box<LExpr>, Box<LExpr>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Expr {
     Var(LName),
     UnboundVar(RdrName),
@@ -277,12 +278,12 @@ pub enum Expr {
     PBoxedSum(u32, u32, Box<LExpr>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PragE {
     Scc(Str, Str), // source text of the pragma, label
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Quote {
     ExpBr(Box<LExpr>, bool), // has e
     PatBr(LPat),
@@ -291,7 +292,7 @@ pub enum Quote {
     VarBr(bool, LName), // True: 'x, False: ''T
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Splice {
     /// `$x` or `$(e)`
     Expr(Box<LExpr>),
@@ -299,28 +300,28 @@ pub enum Splice {
     QuasiQuote(LName, Located<String>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecFields<A> {
     pub fields: Vec<Located<RecField<A>>>,
     /// The number of fields before `..`, if there is a `..`.
     pub dotdot: Option<Located<usize>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecField<A> {
     pub lhs: LName, // field label
     pub rhs: A,
     pub pun: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RecUpdFields {
     Regular(Vec<Located<RecField<LExpr>>>),
     /// OverloadedRecordUpdate: field paths
     Overloaded(Vec<Located<RecProjField>>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RecProjField {
     pub lhs: Located<Vec<Located<Str>>>,
     pub rhs: LExpr,
@@ -332,7 +333,7 @@ pub struct RecProjField {
 
 pub type LCmd = Located<Cmd>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cmd {
     ArrApp(Box<LExpr>, Box<LExpr>, bool, bool), // f -< arg; higher order?; left to right?
     /// The operator or function, whether it was infix, and the commands.
@@ -348,12 +349,12 @@ pub enum Cmd {
 
 pub type LCmdTop = Located<Box<LCmd>>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CmdMatchGroup {
     pub alts: Located<Vec<Located<CmdMatch>>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CmdMatch {
     pub pats: Vec<LPat>,
     pub grhss: Vec<Located<(Vec<LStmt>, LCmd)>>,
@@ -362,7 +363,7 @@ pub struct CmdMatch {
 
 pub type LCmdStmt = Located<CmdStmt>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CmdStmt {
     Bind(LPat, LCmd),
     Body(LCmd),
@@ -373,13 +374,13 @@ pub enum CmdStmt {
 // ---------------------------------------------------------------------
 // Matches and statements
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Origin {
     FromSource,
     Generated,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MatchGroup {
     pub origin: Origin,
     pub alts: Located<Vec<LMatch>>,
@@ -389,7 +390,7 @@ pub struct MatchGroup {
 
 pub type LMatch = Located<Match>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MatchContext {
     FunRhs { fun: LName, infix: bool, strict: bool },
     CaseAlt,
@@ -400,14 +401,14 @@ pub enum MatchContext {
     RecUpd,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Match {
     pub ctxt: MatchContext,
     pub pats: Located<Vec<LPat>>,
     pub grhss: GRHSs,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GRHSs {
     pub grhss: Vec<LGRHS>,
     pub binds: LocalBinds,
@@ -417,7 +418,7 @@ pub struct GRHSs {
 
 pub type LGRHS = Located<GRHS>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GRHS {
     pub guards: Vec<LStmt>,
     pub body: LExpr,
@@ -425,7 +426,7 @@ pub struct GRHS {
 
 pub type LStmt = Located<Stmt>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Stmt {
     Last(LExpr),
     Bind(LPat, LExpr),
@@ -441,7 +442,7 @@ pub enum Stmt {
     Rec(Located<Vec<LStmt>>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransForm {
     Then,
     Group,
@@ -450,7 +451,7 @@ pub enum TransForm {
 // ---------------------------------------------------------------------
 // Bindings
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum LocalBinds {
     Empty,
     /// Value bindings and signatures, each with their location.
@@ -468,7 +469,7 @@ impl LocalBinds {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IPBind {
     pub name: Located<Str>,
     pub expr: LExpr,
@@ -476,7 +477,7 @@ pub struct IPBind {
 
 pub type LBind = Located<Bind>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum MultAnn {
     None,
     /// `%1`
@@ -485,14 +486,14 @@ pub enum MultAnn {
     Ty(LType),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Bind {
     Fun { id: LName, matches: MatchGroup },
     Pat { lhs: LPat, mult: MultAnn, rhs: GRHSs },
     PatSyn(PatSynBind),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PatSynBind {
     pub id: LName,
     pub args: PatSynArgs,
@@ -500,14 +501,14 @@ pub struct PatSynBind {
     pub dir: PatSynDir,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PatSynArgs {
     Prefix(Vec<LName>),
     Infix(LName, LName),
     Record(Vec<LName>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PatSynDir {
     Unidirectional,
     ImplicitBidirectional,
@@ -516,7 +517,7 @@ pub enum PatSynDir {
 
 pub type LSig = Located<Sig>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Sig {
     TypeSig(Vec<LName>, LSigWcType),
     PatSynSig(Vec<LName>, LSigType),
@@ -533,7 +534,7 @@ pub enum Sig {
     CompleteMatchSig(Str, Vec<LName>, Option<LName>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BooleanFormula {
     Var(LName),
     And(Vec<Located<BooleanFormula>>),
@@ -541,7 +542,7 @@ pub enum BooleanFormula {
     Parens(Box<Located<BooleanFormula>>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InlinePragma {
     pub src: Str,
     pub kind: InlineSpec,
@@ -549,7 +550,7 @@ pub struct InlinePragma {
     pub activation: Activation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InlineSpec {
     Inline,
     Inlinable,
@@ -558,7 +559,7 @@ pub enum InlineSpec {
     NoUserInline,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Activation {
     Always,
     Active(Str, i64),    // [n]
@@ -566,14 +567,14 @@ pub enum Activation {
     Never,               // [~]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FixityDir {
     InfixL,
     InfixR,
     InfixN,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FixitySig {
     pub namespace: Option<bool>, // Some(true) = type, Some(false) = data
     pub names: Vec<LName>,
@@ -586,7 +587,7 @@ pub struct FixitySig {
 
 pub type LPat = Located<Pat>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Pat {
     Wild,
     Var(LName),
@@ -610,7 +611,7 @@ pub enum Pat {
     Invis(LType),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ConPatDetails {
     /// Type arguments (`@t`) and value arguments.
     Prefix(Vec<LType>, Vec<LPat>),
@@ -623,26 +624,26 @@ pub enum ConPatDetails {
 
 pub type LType = Located<Type>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Promoted {
     NotPromoted,
     IsPromoted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TupleSort {
     Unboxed,
     BoxedOrConstraint,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Arrow {
     Unrestricted,
     Linear,           // %1 -> or ⊸
     Explicit(Box<LType>), // %m ->
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Type {
     ForAll(Box<ForAllTelescope>, Box<LType>),
     Qual(Located<Vec<LType>>, Box<LType>),
@@ -667,20 +668,20 @@ pub enum Type {
     Wildcard,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TyLit {
     Num(Str, i128),
     Str(Str, String),
     Char(Str, char),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SrcBang {
     pub unpack: Option<(Str, bool)>, // source text, true = UNPACK, false = NOUNPACK
     pub strict: Option<bool>,       // Some(true) = !, Some(false) = ~
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ForAllTelescope {
     Vis(Vec<LTyVarBndr>),
     Invis(Vec<LTyVarBndr>),
@@ -688,7 +689,7 @@ pub enum ForAllTelescope {
 
 pub type LTyVarBndr = Located<TyVarBndr>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BndrFlag {
     Specified,
     Inferred,
@@ -697,14 +698,14 @@ pub enum BndrFlag {
     Invisible,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TyVarBndr {
     pub flag: BndrFlag,
     pub name: Option<LName>, // None for wildcard binder `_`
     pub kind: Option<LType>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SigType {
     /// Explicit outer forall binders, if written.
     pub bndrs: Option<Vec<LTyVarBndr>>,
@@ -716,7 +717,7 @@ pub type LSigWcType = LSigType;
 
 pub type LConDeclField = Located<ConDeclField>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConDeclField {
     pub names: Vec<LName>,
     /// The multiplicity of a GHC 9.14 field (`x %1 :: T`): `Linear` or
@@ -730,7 +731,7 @@ pub struct ConDeclField {
 
 pub type LDecl = Located<Decl>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Decl {
     TyCl(TyClDecl),
     Inst(InstDecl),
@@ -747,13 +748,13 @@ pub enum Decl {
     RoleAnnot(RoleAnnotDecl),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpliceDecl {
     pub splice: Splice,
     pub explicit: bool, // $(..) vs bare expression
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TyClDecl {
     Family(FamilyDecl),
     Syn { name: LName, tyvars: Vec<LTyVarBndr>, infix: bool, rhs: LType },
@@ -771,21 +772,21 @@ pub enum TyClDecl {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FamilyInfo {
     Data,
     Open,
     Closed(Option<Vec<Located<TyFamInstEqn>>>), // None = abstract `..`
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FamilyResultSig {
     NoSig,
     Kind(LType),
     Tyvar(LTyVarBndr),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FamilyDecl {
     pub info: FamilyInfo,
     pub top_level: bool,
@@ -796,7 +797,7 @@ pub struct FamilyDecl {
     pub injectivity: Option<Located<(LName, Vec<LName>)>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DataDefn {
     pub ctxt: Option<Located<Vec<LType>>>,
     pub ctype: Option<Located<(Str, Option<Str>, Str)>>,
@@ -805,7 +806,7 @@ pub struct DataDefn {
     pub derivs: Vec<LDerivingClause>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DataDefnCons {
     NewTypeCon(LConDecl),
     DataTypeCons(bool, Vec<LConDecl>), // is `type data`
@@ -825,7 +826,7 @@ impl DataDefnCons {
 
 pub type LConDecl = Located<ConDecl>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ConDecl {
     H98 {
         name: LName,
@@ -846,20 +847,20 @@ pub enum ConDecl {
     },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScaledType {
     pub mult: Arrow,
     pub ty: LType,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ConDetails {
     Prefix(Vec<ScaledType>),
     Infix(ScaledType, ScaledType),
     Rec(Located<Vec<LConDeclField>>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GADTDetails {
     Prefix(Vec<ScaledType>),
     Rec(Located<Vec<LConDeclField>>),
@@ -867,19 +868,19 @@ pub enum GADTDetails {
 
 pub type LDerivingClause = Located<DerivingClause>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DerivingClause {
     pub strategy: Option<Located<DerivStrategy>>,
     pub tys: Located<DerivClauseTys>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DerivClauseTys {
     Single(LSigType),
     Multi(Vec<LSigType>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DerivStrategy {
     Stock,
     Anyclass,
@@ -887,14 +888,14 @@ pub enum DerivStrategy {
     Via(LSigType),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InstDecl {
     ClsInst(ClsInstDecl),
     DataFamInst(DataFamInstDecl),
     TyFamInst(TyFamInstDecl),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClsInstDecl {
     pub poly_ty: LSigType,
     pub binds: Vec<LBind>,
@@ -904,7 +905,7 @@ pub struct ClsInstDecl {
     pub overlap: Option<Located<(Str, OverlapMode)>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlapMode {
     Overlappable,
     Overlapping,
@@ -912,7 +913,7 @@ pub enum OverlapMode {
     Incoherent,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TyFamInstEqn {
     pub tycon: LName,
     pub bndrs: Option<Vec<LTyVarBndr>>,
@@ -921,19 +922,19 @@ pub struct TyFamInstEqn {
     pub rhs: LType,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TypeArg {
     Val(LType),
     Ty(Anno, LType), // @k
     Arg(Anno),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TyFamInstDecl {
     pub eqn: TyFamInstEqn,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DataFamInstDecl {
     pub tycon: LName,
     pub bndrs: Option<Vec<LTyVarBndr>>,
@@ -942,72 +943,72 @@ pub struct DataFamInstDecl {
     pub defn: DataDefn,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DerivDecl {
     pub ty: LSigType,
     pub strategy: Option<Located<DerivStrategy>>,
     pub overlap: Option<Located<(Str, OverlapMode)>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandaloneKindSig {
     pub name: LName,
     pub kind: LSigType,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DefaultDecl {
     pub class: Option<LName>,
     pub tys: Vec<LType>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ForeignDecl {
     Import { name: LName, ty: LSigType, cconv: Str, safety: Option<Str>, entity: Option<Located<(Str, String)>> },
     Export { name: LName, ty: LSigType, cconv: Str, entity: Option<Located<(Str, String)>> },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarnDecls {
     pub src: Str,
     pub decls: Vec<Located<WarnDecl>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarnDecl {
     pub namespace: Option<bool>,
     pub names: Vec<LName>,
     pub txt: WarningTxt,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WarningTxt {
     pub deprecated: bool,
     pub category: Option<Located<Str>>,
     pub msgs: Vec<Located<(Str, String)>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnnDecl {
     pub src: Str,
     pub provenance: AnnProvenance,
     pub expr: LExpr,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AnnProvenance {
     Value(LName),
     Type(LName),
     Module,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuleDecls {
     pub src: Str,
     pub rules: Vec<Located<RuleDecl>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RuleDecl {
     pub name: Located<(Str, String)>,
     pub act: Activation,
@@ -1019,19 +1020,19 @@ pub struct RuleDecl {
 
 /// The binders of a rule or of a GHC 9.14 `SPECIALISE` pragma: `forall a.
 /// forall (x :: a).`
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuleBndrs {
     pub ty_bndrs: Option<Vec<LTyVarBndr>>,
     pub tm_bndrs: Vec<Located<RuleBndr>>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RuleBndr {
     Plain(LName),
     Sig(LName, LType),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoleAnnotDecl {
     pub name: LName,
     pub roles: Vec<Located<Option<Str>>>,
@@ -1042,20 +1043,20 @@ pub struct RoleAnnotDecl {
 
 pub type LImportDecl = Located<ImportDecl>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportQualified {
     Pre,
     Post,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImportListKind {
     Exactly,
     EverythingBut,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportDecl {
     pub module: Located<Str>,
     pub pkg_qual: Option<(Str, String)>,
@@ -1070,14 +1071,14 @@ pub struct ImportDecl {
 }
 
 /// `splice` or `quote` in an import.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ImportLevel {
     Splice,
     Quote,
 }
 
 /// Where the level of an import is: `import splice M` or `import M splice`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ImportLevelStyle {
     Pre(ImportLevel),
     Post(ImportLevel),
@@ -1085,7 +1086,7 @@ pub enum ImportLevelStyle {
 
 pub type LIE = Located<IE>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IEWrappedName {
     Name(LName),
     Pattern(Anno, LName),
@@ -1106,13 +1107,13 @@ impl IEWrappedName {
 
 pub type LIEWrappedName = Located<IEWrappedName>;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IEWildcard {
     No,
     Wildcard(usize),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IE {
     Var(LIEWrappedName),
     ThingAbs(LIEWrappedName),
@@ -1121,7 +1122,7 @@ pub enum IE {
     Module(Located<Str>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Module {
     pub name: Option<Located<Str>>,
     pub warning: Option<Located<WarningTxt>>,

@@ -131,7 +131,7 @@ fn builtin_summary(flags: &ParseFlags) -> Vec<BuiltinHint> {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            let ideas: Vec<Idea> = apply_hints(&hints, &[], &m);
+            let ideas: Vec<Idea> = apply_hints(&hints, &m);
             for i in ideas {
                 let to = i.to.map(|x| if x.starts_with("Combine with ") { x.replace('\\', "/") } else { x });
                 let key = BuiltinKey {

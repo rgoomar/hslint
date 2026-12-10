@@ -166,3 +166,125 @@ fn refactor_integration() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compiled_hints_parity_and_errors() {
+    let dir = temp_dir("compiled_hints");
+    let yaml = dir.join("custom.yaml");
+    let cache = dir.join("hints.bin");
+    let cache_914 = dir.join("hints914.bin");
+    let src_normal = dir.join("Normal.hs");
+    let src_rebind = dir.join("Rebind.hs");
+
+    std::fs::write(
+        &yaml,
+        r#"
+- arguments: [-XOverloadedStrings]
+- warn: {lhs: myFoo x, rhs: myBar x, name: "Use myBar"}
+- ignore: {name: "Eta reduce"}
+- functions:
+  - {name: [unsafeBad, otherBad], within: [Allowed], message: "do not call bad"}
+- modules:
+  - {name: [Data.UnsafeMod], within: [Allowed], message: "restricted mod"}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &src_normal,
+        "module Normal where\nimport Data.UnsafeMod\nf x = myFoo (id x)\ng xs = map (+ 1) xs\nh = unsafeBad 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &src_rebind,
+        "{-# LANGUAGE RebindableSyntax #-}\nmodule Rebind where\nf x = do { y <- x; return y }\ng x = myFoo x\n",
+    )
+    .unwrap();
+
+    // Compile hints once
+    let comp = Command::new(bin())
+        .arg(format!("--compile-hints={}", cache.display()))
+        .arg(format!("--hint={}", yaml.display()))
+        .output()
+        .expect("compile-hints");
+    assert!(comp.status.success(), "compile-hints failed: {}", String::from_utf8_lossy(&comp.stderr));
+
+    // Byte-identical JSON output across normal + RebindableSyntax files
+    let yaml_out = Command::new(bin())
+        .arg(format!("--hint={}", yaml.display()))
+        .arg("--json")
+        .arg(&src_normal)
+        .arg(&src_rebind)
+        .output()
+        .expect("yaml run");
+    let bin_out = Command::new(bin())
+        .arg(format!("--compiled-hints={}", cache.display()))
+        .arg("--json")
+        .arg(&src_normal)
+        .arg(&src_rebind)
+        .output()
+        .expect("compiled run");
+    assert_eq!(yaml_out.status.code(), bin_out.status.code());
+    assert_eq!(yaml_out.stdout, bin_out.stdout);
+    assert_eq!(yaml_out.stderr, bin_out.stderr);
+    let json = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(json.contains("Use myBar"), "custom rule missing: {json}");
+    assert!(json.contains("Avoid restricted function"), "restricted fn missing: {json}");
+    assert!(json.contains("Avoid restricted module"), "restricted mod missing: {json}");
+    assert!(!json.contains("Eta reduce"), "ignored hint appeared: {json}");
+
+    // CLI --ignore on top of --compiled-hints
+    let ign_yaml = Command::new(bin())
+        .arg(format!("--hint={}", yaml.display()))
+        .arg("--ignore=Use myBar")
+        .arg("--json")
+        .arg(&src_normal)
+        .output()
+        .expect("yaml ignore");
+    let ign_bin = Command::new(bin())
+        .arg(format!("--compiled-hints={}", cache.display()))
+        .arg("--ignore=Use myBar")
+        .arg("--json")
+        .arg(&src_normal)
+        .output()
+        .expect("compiled ignore");
+    assert_eq!(ign_yaml.stdout, ign_bin.stdout);
+    assert!(!String::from_utf8_lossy(&ign_bin.stdout).contains("Use myBar"));
+
+    // GHC 9.14 compiled hints + mismatch error
+    let comp_914 = Command::new(bin())
+        .arg(format!("--compile-hints={}", cache_914.display()))
+        .arg("--ghc-version=9.14")
+        .arg(format!("--hint={}", yaml.display()))
+        .output()
+        .expect("compile 914");
+    assert!(comp_914.status.success());
+    let mismatch = Command::new(bin())
+        .arg(format!("--compiled-hints={}", cache_914.display()))
+        .arg("--ghc-version=9.12")
+        .arg(&src_normal)
+        .output()
+        .expect("mismatch");
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("was built for GHC 9.14"));
+
+    // Invalid combinations and corrupt cache file
+    let combo = Command::new(bin())
+        .arg(format!("--compiled-hints={}", cache.display()))
+        .arg(format!("--hint={}", yaml.display()))
+        .arg(&src_normal)
+        .output()
+        .expect("combo");
+    assert_eq!(combo.status.code(), Some(1));
+
+    let bad = dir.join("bad.bin");
+    std::fs::write(&bad, b"not a cache file").unwrap();
+    let corrupt = Command::new(bin())
+        .arg(format!("--compiled-hints={}", bad.display()))
+        .arg(&src_normal)
+        .output()
+        .expect("corrupt");
+    assert_eq!(corrupt.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("not a valid compiled hints file"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

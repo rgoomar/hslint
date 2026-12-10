@@ -2,11 +2,12 @@
 //! columns are 1-based, the end column is exclusive, and a tab advances the
 //! column to the next multiple of 8 plus one.
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 
 pub type Str = compact_str::CompactString;
 
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 pub struct Loc {
     pub line: u32,
     pub col: u32,
@@ -38,6 +39,23 @@ pub struct Span {
     pub el: u32,
     pub ec: u32,
     pub file: u32,
+}
+
+impl Serialize for Span {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let opt = if *self == NO_SPAN { None } else { Some((self.sl, self.sc, self.el, self.ec, self.file)) };
+        opt.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Span {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let opt = Option::<(u32, u32, u32, u32, u32)>::deserialize(deserializer)?;
+        Ok(match opt {
+            None => NO_SPAN,
+            Some((sl, sc, el, ec, file)) => Span { sl, sc, el, ec, file },
+        })
+    }
 }
 
 pub const NO_SPAN: Span = Span { sl: 0, sc: 0, el: 0, ec: 0, file: 0 };

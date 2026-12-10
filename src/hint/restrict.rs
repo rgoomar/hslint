@@ -12,26 +12,20 @@ use crate::scope::poss_modules;
 use crate::span::Span;
 use crate::visit::{walk_expr, walk_pat, Visitor};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RestrictItem {
     as_: Vec<String>,
     as_required: Option<bool>,
     import_style: Option<ImportStyle>,
     qualified_style: Option<QualifiedStyle>,
-    within: Vec<(WildcardPat, WildcardPat)>,
+    /// Indices into `Restrictions::within_pool`.
+    within: Vec<u32>,
     idents: RestrictIdents,
-    message: Option<String>,
-}
-
-fn concat_msg(a: &Option<String>, b: &Option<String>) -> Option<String> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(format!("{}{}", x, y)),
-        (Some(x), None) => Some(x.clone()),
-        (None, Some(y)) => Some(y.clone()),
-        (None, None) => None,
-    }
+    /// Indices into `Restrictions::msg_pool` (concatenated in order).
+    message: Vec<u32>,
 }
 
 fn compile_within(xs: &[(String, String)]) -> Vec<(WildcardPat, WildcardPat)> {
@@ -43,7 +37,7 @@ impl RestrictItem {
         let mut as_ = self.as_.clone();
         as_.extend(o.as_.iter().cloned());
         let mut within = self.within.clone();
-        within.extend(o.within.iter().cloned());
+        within.extend_from_slice(&o.within);
         let idents = match (&self.idents, &o.idents) {
             (RestrictIdents::NoRestrict, x) | (x, RestrictIdents::NoRestrict) => x.clone(),
             (RestrictIdents::Forbid(a), RestrictIdents::Forbid(b)) => RestrictIdents::Forbid(a.iter().chain(b.iter()).cloned().collect()),
@@ -53,6 +47,8 @@ impl RestrictItem {
                 std::process::exit(1)
             }
         };
+        let mut message = self.message.clone();
+        message.extend_from_slice(&o.message);
         RestrictItem {
             as_,
             as_required: self.as_required.or(o.as_required),
@@ -60,29 +56,34 @@ impl RestrictItem {
             qualified_style: self.qualified_style.or(o.qualified_style),
             within,
             idents,
-            message: concat_msg(&self.message, &o.message),
+            message,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct FunEntry {
-    within: Vec<(WildcardPat, WildcardPat)>,
-    message: Option<String>,
+    /// Indices into `Restrictions::within_pool`.
+    within: Vec<u32>,
+    /// Indices into `Restrictions::msg_pool` (concatenated in order).
+    message: Vec<u32>,
     type_app: Option<(usize, RestrictTypeApp)>,
 }
 
 fn combine_fun(a: &FunEntry, b: &FunEntry) -> FunEntry {
     let mut w = a.within.clone();
-    w.extend(b.within.iter().cloned());
+    w.extend_from_slice(&b.within);
+    let mut message = a.message.clone();
+    message.extend_from_slice(&b.message);
     let ta = match (a.type_app, b.type_app) {
         (Some(x), Some(y)) => Some(if x.0 >= y.0 { x } else { y }),
         (x, None) => x,
         (None, y) => y,
     };
-    FunEntry { within: w, message: concat_msg(&a.message, &b.message), type_app: ta }
+    FunEntry { within: w, message, type_app: ta }
 }
 
+#[derive(Serialize, Deserialize)]
 struct RestrictGroup {
     default: bool,
     exact: FxHashMap<String, RestrictItem>,
@@ -91,9 +92,13 @@ struct RestrictGroup {
 }
 
 /// The restrictions from the settings, computed once.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Restrictions {
     fun_default: bool,
+    /// Shared compiled `within` tables referenced by `FunEntry` and `RestrictItem`.
+    within_pool: Vec<Vec<(WildcardPat, WildcardPat)>>,
+    /// Shared restriction messages referenced by `FunEntry` and `RestrictItem`.
+    msg_pool: Vec<String>,
     /// name -> sorted `(module or None, entry)`
     functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>>,
     others: FxHashMap<RestrictType, RestrictGroup>,
@@ -108,9 +113,36 @@ impl Restrictions {
                 _ => None,
             })
             .collect();
+        let mut within_pool: Vec<Vec<(WildcardPat, WildcardPat)>> = Vec::new();
+        let mut msg_pool: Vec<String> = Vec::new();
+        let mut push_within = |w: &[(String, String)]| -> Vec<u32> {
+            if w.is_empty() {
+                Vec::new()
+            } else {
+                let id = within_pool.len() as u32;
+                within_pool.push(compile_within(w));
+                vec![id]
+            }
+        };
+        let mut push_msg = |m: &Option<String>| -> Vec<u32> {
+            match m {
+                None => Vec::new(),
+                Some(s) => {
+                    let id = msg_pool.len() as u32;
+                    msg_pool.push(s.clone());
+                    vec![id]
+                }
+            }
+        };
+
         let rfs: Vec<&Restrict> = rs.iter().copied().filter(|r| r.rtype == RestrictType::Function).collect();
         let mut functions_tmp: FxHashMap<String, BTreeMap<Option<String>, FunEntry>> = FxHashMap::default();
         for (i, r) in rfs.iter().enumerate() {
+            if r.name.is_empty() {
+                continue;
+            }
+            let within = push_within(&r.within);
+            let message = push_msg(&r.message);
             for s in &r.name {
                 let (modu, name) = match s.rfind('.') {
                     Some(k) => {
@@ -119,7 +151,7 @@ impl Restrictions {
                     }
                     None => (None, s.clone()),
                 };
-                let entry = FunEntry { within: compile_within(&r.within), message: r.message.clone(), type_app: r.type_app.map(|t| (i, t)) };
+                let entry = FunEntry { within: within.clone(), message: message.clone(), type_app: r.type_app.map(|t| (i, t)) };
                 let m = functions_tmp.entry(name).or_default();
                 match m.get(&modu) {
                     Some(old) => {
@@ -144,15 +176,20 @@ impl Restrictions {
             let def = group.iter().all(|r| r.default);
             let mut m: BTreeMap<String, RestrictItem> = BTreeMap::new();
             for r in group.iter().rev() {
+                if r.name.is_empty() {
+                    continue;
+                }
+                let within = push_within(&r.within);
+                let message = push_msg(&r.message);
                 for s in &r.name {
                     let item = RestrictItem {
                         as_: r.as_.clone(),
                         as_required: r.as_required,
                         import_style: r.import_style,
                         qualified_style: r.qualified_style,
-                        within: compile_within(&r.within),
+                        within: within.clone(),
                         idents: r.idents.clone(),
-                        message: r.message.clone(),
+                        message: message.clone(),
                     };
                     let c = match m.get(s) {
                         Some(old) => item.combine(old),
@@ -173,22 +210,36 @@ impl Restrictions {
             wild.reverse();
             others.insert(t, RestrictGroup { default: def, exact, wild });
         }
-        Restrictions { fun_default, functions, others }
+        Restrictions { fun_default, within_pool, msg_pool, functions, others }
     }
 }
 
 #[inline]
-fn within(modu: &str, func: &str, xs: &[(WildcardPat, WildcardPat)]) -> bool {
-    xs.iter().any(|(a, b)| a.matches(modu) && b.matches(func))
+fn within(modu: &str, func: &str, pool: &[Vec<(WildcardPat, WildcardPat)>], idxs: &[u32]) -> bool {
+    idxs.iter().any(|&i| pool[i as usize].iter().any(|(a, b)| a.matches(modu) && b.matches(func)))
 }
 
 fn note_may_break() -> Note {
     Note::Note("may break the code".to_string())
 }
 
-fn idea_message(message: &Option<String>, mut i: Idea) -> Idea {
-    i.notes = vec![match message {
-        Some(m) => Note::Note(m.clone()),
+fn resolve_message(pool: &[String], idxs: &[u32]) -> Option<String> {
+    match idxs {
+        [] => None,
+        [i] => Some(pool[*i as usize].clone()),
+        _ => {
+            let mut s = String::new();
+            for &i in idxs {
+                s.push_str(&pool[i as usize]);
+            }
+            Some(s)
+        }
+    }
+}
+
+fn idea_message(pool: &[String], idxs: &[u32], mut i: Idea) -> Idea {
+    i.notes = vec![match resolve_message(pool, idxs) {
+        Some(m) => Note::Note(m),
         None => note_may_break(),
     }];
     i
@@ -207,7 +258,7 @@ fn check_pragmas(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
         let Some(grp) = r.others.get(&tag) else { continue };
         for (c, les) in xs.iter() {
             let is_good = |x: &String| match grp.exact.get(x) {
-                Some(it) => within(modu, "", &it.within),
+                Some(it) => within(modu, "", &r.within_pool, &it.within),
                 None => grp.default,
             };
             if les.iter().all(is_good) {
@@ -216,7 +267,7 @@ fn check_pragmas(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
             let notes = les
                 .iter()
                 .filter(|x| !is_good(x))
-                .map(|x| match grp.exact.get(x).and_then(|it| it.message.clone()) {
+                .map(|x| match grp.exact.get(x).and_then(|it| resolve_message(&r.msg_pool, &it.message)) {
                     Some(m) => Note::Note(m),
                     None => note_may_break(),
                 })
@@ -266,10 +317,10 @@ fn show_import(i: &ImportDecl) -> String {
     show(&ppr_import(i))
 }
 
-fn check_import(ctx: &Ctx, modu: &str, i: &LImportDecl, it: &RestrictItem) -> Option<Idea> {
+fn check_import(ctx: &Ctx, r: &Restrictions, modu: &str, i: &LImportDecl, it: &RestrictItem) -> Option<Idea> {
     let d = &i.node;
     let warn_ = |hint: &str, to: Option<String>| ctx.raw_idea(Severity::Warning, hint, i.span, show_import(d), to, vec![], vec![]);
-    if !within(modu, "", &it.within) {
+    if !within(modu, "", &r.within_pool, &it.within) {
         return Some(warn_("Avoid restricted module", None));
     }
     if !matches!(it.idents, RestrictIdents::NoRestrict) {
@@ -366,13 +417,13 @@ fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
         if grp.wild.is_empty() {
             match exact {
                 Some(it) => {
-                    if let Some(idea) = check_import(ctx, modu, i, it) {
-                        out.push(idea_message(&it.message, idea));
+                    if let Some(idea) = check_import(ctx, r, modu, i, it) {
+                        out.push(idea_message(&r.msg_pool, &it.message, idea));
                     }
                 }
                 None if !grp.default => {
                     let idea = ctx.raw_idea(Severity::Warning, "Avoid restricted module", i.span, show_import(&i.node), None, vec![], vec![]);
-                    out.push(idea_message(&None, idea));
+                    out.push(idea_message(&r.msg_pool, &[], idea));
                 }
                 None => {}
             }
@@ -387,16 +438,16 @@ fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
         match exact {
             Some(ex) => {
                 if wild_hits.is_empty() {
-                    if let Some(idea) = check_import(ctx, modu, i, ex) {
-                        out.push(idea_message(&ex.message, idea));
+                    if let Some(idea) = check_import(ctx, r, modu, i, ex) {
+                        out.push(idea_message(&r.msg_pool, &ex.message, idea));
                     }
                 } else {
                     let mut acc = ex.clone();
                     for w in wild_hits {
                         acc = acc.combine(w);
                     }
-                    if let Some(idea) = check_import(ctx, modu, i, &acc) {
-                        out.push(idea_message(&acc.message, idea));
+                    if let Some(idea) = check_import(ctx, r, modu, i, &acc) {
+                        out.push(idea_message(&r.msg_pool, &acc.message, idea));
                     }
                 }
             }
@@ -404,12 +455,12 @@ fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
                 if wild_hits.is_empty() {
                     if !grp.default {
                         let idea = ctx.raw_idea(Severity::Warning, "Avoid restricted module", i.span, show_import(&i.node), None, vec![], vec![]);
-                        out.push(idea_message(&None, idea));
+                        out.push(idea_message(&r.msg_pool, &[], idea));
                     }
                 } else {
                     for it in wild_hits {
-                        if let Some(idea) = check_import(ctx, modu, i, it) {
-                            out.push(idea_message(&it.message, idea));
+                        if let Some(idea) = check_import(ctx, r, modu, i, it) {
+                            out.push(idea_message(&r.msg_pool, &it.message, idea));
                         }
                     }
                 }
@@ -541,7 +592,7 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
                 if !r.fun_default {
                     let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
                     let mut i = ctx.raw_idea(Severity::Warning, "Avoid restricted function", x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
-                    i = idea_message(&None, i);
+                    i = idea_message(&r.msg_pool, &[], i);
                     i.decl = vec![dname.clone()];
                     out.push(i);
                 }
@@ -570,14 +621,14 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
                 if !r.fun_default {
                     let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
                     let mut i = ctx.raw_idea(Severity::Warning, "Avoid restricted function", x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
-                    i = idea_message(&None, i);
+                    i = idea_message(&r.msg_pool, &[], i);
                     i.decl = vec![dname.clone()];
                     out.push(i);
                 }
                 return;
             };
             let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
-            let hint = if !within(modu, dname, &entry.within) {
+            let hint = if !within(modu, dname, &r.within_pool, &entry.within) {
                 Some("Avoid restricted function")
             } else {
                 match entry.type_app {
@@ -599,7 +650,7 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
             };
             if let Some(h) = hint {
                 let mut i = ctx.raw_idea(Severity::Warning, h, x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
-                i = idea_message(&entry.message, i);
+                i = idea_message(&r.msg_pool, &entry.message, i);
                 i.decl = vec![dname.clone()];
                 out.push(i);
             }

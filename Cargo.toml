@@ -10,8 +10,10 @@ name = "hslint"
 path = "src/main.rs"
 
 [dependencies]
-compact_str = "0.8"
+compact_str = { version = "0.8", features = ["serde"] }
+postcard = { version = "1", features = ["alloc"] }
 rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
 yaml-rust2 = "0.9"
 unicode-general-category = "1.0"
 mimalloc = { version = "0.1", default-features = false }

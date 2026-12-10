@@ -1,11 +1,12 @@
 //! Command line handling: a port of HLint's `CmdLine` and `HLint` modules.
 
+use crate::cache::CompiledHints;
 use crate::config::{read_config, settings_from_config, Classify, ConfigItem, Setting, Severity, HLINT_YAML};
 use crate::cpp::CppOptions;
 use crate::exts::{default_extensions, read_extension, Ext, Language};
-use crate::fixity::{default_fixities, fixity_info_to_fixity};
+use crate::fixity::{default_fixities, fixity_info_to_fixity, FixityInfo};
 use crate::header::BaseFlags;
-use crate::hint::{apply_hints, classify, Hints};
+use crate::hint::{apply_hints, classify, CompiledClassifiers, Hints};
 use crate::idea::{show_ideas_json, show_refactorings, Idea};
 use crate::module::{decode_source, parse_module_ex, CppMode, ParseFailure, ParseFlags};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,8 @@ pub struct Cmd {
     pub generate_json: Vec<String>,
     pub generate_config: Vec<String>,
     pub ghc_version: Option<String>,
+    pub compile_hints: Option<String>,
+    pub compiled_hints: Option<String>,
 }
 
 const HELP: &str = "hslint: a fast, HLint-compatible Haskell linter (implements HLint v3.11)
@@ -94,6 +97,10 @@ Common flags:
      --cpp-ansi                            Use CPP in ANSI compatibility mode
      --ghc-version=VERSION                 Parse as GHC 9.12 (the default, as
                                            HLint 3.11 does) or GHC 9.14
+     --compile-hints=FILE                  Compile configured hints to a binary
+                                           cache file and exit
+     --compiled-hints=FILE                 Load pre-compiled hints from a file
+                                           created by --compile-hints
      --json                                Display hint data as JSON
      --cc                                  Display hint data as Code Climate
                                            Issues
@@ -152,6 +159,8 @@ const VALUE_FLAGS: &[(&str, Option<char>)] = &[
     ("refactor-options", None),
     ("with-refactor", None),
     ("ghc-version", None),
+    ("compile-hints", None),
+    ("compiled-hints", None),
 ];
 
 /// Flags that take an optional value.
@@ -231,6 +240,8 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
             }
             cmd.ghc_version = Some(v)
         }
+        "compile-hints" => cmd.compile_hints = Some(v),
+        "compiled-hints" => cmd.compiled_hints = Some(v),
         _ => {}
     }
     Ok(())
@@ -411,6 +422,17 @@ pub fn get_extensions(args: &[String]) -> Result<(Option<Language>, Vec<Ext>, Ve
 
 /// The parse flags for a command (`cmdParseFlags`).
 pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String> {
+    let infix: Vec<FixityInfo> = settings
+        .iter()
+        .filter_map(|s| match s {
+            Setting::Infix(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+    parse_flags_with_infix(cmd, &infix)
+}
+
+fn parse_flags_with_infix(cmd: &Cmd, infix: &[FixityInfo]) -> Result<ParseFlags, String> {
     let (language, enabled, disabled) = get_extensions(&cmd.language)?;
     let cpp = if cmd.cpp_simple {
         CppMode::Simple
@@ -425,13 +447,7 @@ pub fn parse_flags(cmd: &Cmd, settings: &[Setting]) -> Result<ParseFlags, String
         defines.push(("__GLASGOW_HASKELL__".to_string(), crate::ghc::version().glasgow_haskell().to_string()));
         CppMode::Cpphs(CppOptions { defines, includes: cmd.cpp_include.clone(), pre_include: cmd.cpp_file.clone(), ansi: cmd.cpp_ansi })
     };
-    let mut fixities: Vec<_> = settings
-        .iter()
-        .filter_map(|s| match s {
-            Setting::Infix(f) => Some(fixity_info_to_fixity(f)),
-            _ => None,
-        })
-        .collect();
+    let mut fixities: Vec<_> = infix.iter().map(fixity_info_to_fixity).collect();
     fixities.extend(default_fixities());
     let fixity_table = crate::fixity::FixityTable::new(&fixities);
     Ok(ParseFlags { cpp, base: BaseFlags::new(language, enabled, disabled), fixities, fixity_table })
@@ -813,9 +829,8 @@ fn parse_failure_idea(e: ParseFailure, cls: &[Classify]) -> Idea {
     i
 }
 
-/// Lint one file.
 /// Lint a file: its ideas, and whether it failed to parse.
-pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: &str) -> (Vec<Idea>, bool) {
+pub fn lint_file(flags: &ParseFlags, hints: &Hints, file: &str) -> (Vec<Idea>, bool) {
     let bytes = if file == "-" {
         let mut v = Vec::new();
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut v);
@@ -834,7 +849,7 @@ pub fn lint_file(flags: &ParseFlags, settings: &[Setting], hints: &Hints, file: 
         Err(e) => return (vec![parse_failure_idea(e, &hints.classifiers.all)], true),
     };
     match crate::timing::timed("Parse", file, || parse_module_ex(flags, file, &src)) {
-        Ok(m) => (crate::timing::timed("Execute hints", file, || apply_hints(hints, settings, &m)), false),
+        Ok(m) => (crate::timing::timed("Execute hints", file, || apply_hints(hints, &m)), false),
         Err(e) if e.fatal => {
             eprintln!("hslint: {}", e.msg);
             std::process::exit(1)
@@ -897,6 +912,9 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if let Some(out_path) = cmd.compile_hints.clone() {
+        return compile_hints(&args, cmd, &out_path);
+    }
     if cmd.default {
         return print_default(&args, cmd);
     }
@@ -1019,19 +1037,102 @@ fn add_git_files(mut cmd: Cmd) -> Result<Cmd, String> {
 /// Set when linting a file panicked.
 static INTERNAL_ERROR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `--compile-hints=FILE`: parse all configured YAML hints and write a binary
+/// cache file for reuse with `--compiled-hints=FILE`.
+fn compile_hints(args: &[String], cmd: Cmd, out_path: &str) -> i32 {
+    if cmd.compiled_hints.is_some() {
+        eprintln!("hslint: --compile-hints cannot be combined with --compiled-hints");
+        return 1;
+    }
+    let run = || -> Result<(), String> {
+        let (_cmd, settings) = read_all_settings(args, cmd)?;
+        let arguments: Vec<String> = settings
+            .iter()
+            .filter_map(|s| match s {
+                Setting::Argument(a) => Some(a.clone()),
+                _ => None,
+            })
+            .collect();
+        let infix: Vec<FixityInfo> = settings
+            .iter()
+            .filter_map(|s| match s {
+                Setting::Infix(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect();
+        let hints = Hints::new(&settings);
+        let compiled = CompiledHints {
+            arguments,
+            ghc_version: crate::ghc::version(),
+            infix,
+            hints,
+        };
+        compiled.save(Path::new(out_path))
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{}", e);
+            1
+        }
+    }
+}
+
 /// Lint the files of a command, returning the command after the settings
 /// files' arguments are applied, and the ideas to show.
 fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>), String> {
-    let (cmd, settings) = read_all_settings(args, cmd.clone())?;
-    let flags = parse_flags(&cmd, &settings)?;
+    let (cmd, flags, mut hints) = if let Some(cache_path) = cmd.compiled_hints.clone() {
+        if !cmd.hints.is_empty() || !cmd.with_groups.is_empty() || !cmd.find.is_empty() {
+            return Err("hslint: --compiled-hints cannot be combined with --hint, --with-group, or --find".to_string());
+        }
+        let mut compiled = crate::timing::timed("Config", &cache_path, || CompiledHints::load(Path::new(&cache_path)))?;
+        let cli_ignores = cmd.ignore.clone();
+        let cmd = if compiled.arguments.is_empty() {
+            cmd.clone()
+        } else {
+            let mut all = compiled.arguments.clone();
+            all.extend(args.iter().cloned());
+            add_git_files(parse_args(&all)?)?
+        };
+        if let Some(requested) = cmd.ghc_version.as_deref().and_then(crate::ghc::GhcVersion::read) {
+            if requested != compiled.ghc_version {
+                return Err(format!(
+                    "hslint: compiled hints file '{}' was built for GHC {} but --ghc-version={} was requested; regenerate it with --ghc-version={}",
+                    cache_path,
+                    compiled.ghc_version.name(),
+                    requested.name(),
+                    requested.name(),
+                ));
+            }
+        }
+        crate::ghc::set_version(compiled.ghc_version);
+        if !cli_ignores.is_empty() {
+            let mut all = compiled.hints.classifiers.all;
+            for x in cli_ignores {
+                all.push(Classify { severity: Severity::Ignore, hint: x, module: String::new(), decl: String::new() });
+            }
+            compiled.hints.classifiers = CompiledClassifiers::new(all);
+        }
+        let flags = parse_flags_with_infix(&cmd, &compiled.infix)?;
+        (cmd, flags, compiled.hints)
+    } else {
+        let (cmd, settings) = read_all_settings(args, cmd.clone())?;
+        let flags = parse_flags(&cmd, &settings)?;
+        let hints = Hints::new(&settings);
+        (cmd, flags, hints)
+    };
     // `hlint lint FILE` is the old multi-mode command line, unless there is
     // a `lint` directory
     let given: &[String] = if cmd.files.first().is_some_and(|f| f == "lint") && !Path::new("lint").is_dir() { &cmd.files[1..] } else { &cmd.files };
-    let threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads };
-    let threads = threads.max(1);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).stack_size(1024 * 1024 * 1024).build().expect("thread pool");
+    const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+    let max_threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads }.max(1);
+    // Avoid spinning up a rayon thread pool for explicit file lists (the common
+    // case in single-file / Buck2 / pre-commit invocations).
+    let has_dir = max_threads > 1 && given.iter().any(|f| f != "-" && Path::new(f).is_dir());
+    let mut dir_pool: Option<rayon::ThreadPool> = None;
     let mut files = Vec::new();
-    if threads > 1 {
+    if has_dir {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(max_threads).stack_size(WORKER_STACK_SIZE).build().expect("thread pool");
         let res: Result<Vec<Vec<String>>, String> = pool.install(|| {
             use rayon::prelude::*;
             given.par_iter().map(|f| resolve_file(&cmd, f)).collect()
@@ -1039,6 +1140,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         for xs in res? {
             files.extend(xs);
         }
+        dir_pool = Some(pool);
     } else {
         for f in given {
             files.extend(resolve_file(&cmd, f)?);
@@ -1063,7 +1165,6 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         }
         stdin_tmp = Some(tmp);
     }
-    let mut hints = Hints::new(&settings);
     hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
     let filtered: Vec<Severity> = if cmd.show_all {
         vec![]
@@ -1073,31 +1174,48 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         vec![Severity::Ignore]
     };
     let keep = |i: &Idea| !filtered.contains(&i.severity) && (cmd.only.is_empty() || cmd.only.contains(&i.hint));
-    let results: Vec<(Vec<Idea>, bool)> = pool.install(|| {
-        use rayon::prelude::*;
-        let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();
-        files
-            .par_iter()
-            .map(|f| {
-                let t = std::time::Instant::now();
-                // a bug on one file should not stop the others being linted
-                let linted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lint_file(&flags, &settings, &hints, f)));
-                let (r, failed) = match linted {
-                    Ok(x) => x,
-                    Err(_) => {
-                        eprintln!("hslint: internal error while linting {}; please report it", f);
-                        INTERNAL_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
-                        (Vec::new(), false)
-                    }
-                };
-                let r: Vec<Idea> = r.into_iter().filter(|i| keep(i)).collect();
-                if timing {
-                    eprintln!("TIMING {:.3} {}", t.elapsed().as_secs_f64(), f);
-                }
-                (r, failed)
-            })
-            .collect()
-    });
+    let timing = std::env::var_os("HSLINT_FILE_TIMING").is_some();
+    let run_one = |f: &String| -> (Vec<Idea>, bool) {
+        let t = std::time::Instant::now();
+        // a bug on one file should not stop the others being linted
+        let linted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lint_file(&flags, &hints, f)));
+        let (r, failed) = match linted {
+            Ok(x) => x,
+            Err(_) => {
+                eprintln!("hslint: internal error while linting {}; please report it", f);
+                INTERNAL_ERROR.store(true, std::sync::atomic::Ordering::Relaxed);
+                (Vec::new(), false)
+            }
+        };
+        let r: Vec<Idea> = r.into_iter().filter(|i| keep(i)).collect();
+        if timing {
+            eprintln!("TIMING {:.3} {}", t.elapsed().as_secs_f64(), f);
+        }
+        (r, failed)
+    };
+    let lint_threads = max_threads.min(files.len()).max(1);
+    let results: Vec<(Vec<Idea>, bool)> = if lint_threads <= 1 {
+        // Run on a single worker thread with a large stack so deeply nested
+        // ASTs do not overflow the OS default main-thread stack, without
+        // spawning a full rayon pool.
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK_SIZE)
+                .spawn_scoped(s, || files.iter().map(run_one).collect())
+                .expect("worker thread")
+                .join()
+                .expect("worker thread panicked")
+        })
+    } else {
+        let pool = match dir_pool {
+            Some(p) if lint_threads == max_threads => p,
+            _ => rayon::ThreadPoolBuilder::new().num_threads(lint_threads).stack_size(WORKER_STACK_SIZE).build().expect("thread pool"),
+        };
+        pool.install(|| {
+            use rayon::prelude::*;
+            files.par_iter().map(run_one).collect()
+        })
+    };
     let mut cmd = cmd;
     cmd.files = files;
     // `--cross` lints the modules together, after reporting every file

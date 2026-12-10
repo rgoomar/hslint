@@ -1,5 +1,6 @@
 pub mod annotate;
 pub mod ast;
+pub mod cache;
 pub mod cli;
 pub mod compute;
 pub mod config;

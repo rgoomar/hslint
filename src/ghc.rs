@@ -6,9 +6,10 @@
 //! 9.14.1.20251220. A run lints every file with one version, so the version
 //! is a process-wide setting, chosen before any file is parsed.
 
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum GhcVersion {
     /// GHC 9.12.1, the parser of HLint 3.10.
     V912,
