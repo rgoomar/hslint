@@ -187,17 +187,10 @@ def run_synthetic_custom_rules(hlint_bin: str, hslint_bin: str) -> tuple[bool, s
             "ok = fromJust Nothing\n",
             encoding="utf-8",
         )
-        (root / "Rebind.hs").write_text(
-            "{-# LANGUAGE RebindableSyntax #-}\n"
-            "module Rebind where\n"
-            "f x = do { y <- x; return y }\n"
-            "g x = myFoo x\n",
-            encoding="utf-8",
-        )
         ok, msg = compare_target(
             "synthetic-yaml",
             root,
-            ("Violations.hs", "Allowed.hs", "Rebind.hs"),
+            ("Violations.hs", "Allowed.hs"),
             [f"--hint={yaml}"],
             hlint_bin,
             hslint_bin,

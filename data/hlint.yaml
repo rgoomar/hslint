@@ -121,16 +121,14 @@
     - warn: {lhs: reverse (sort x), rhs: sortBy (comparing Data.Ord.Down) x, name: Avoid reverse, note: Stabilizes sort order}
     - hint: {lhs: flip (g `on` h), rhs: flip g `on` h, name: Move flip}
     - hint: {lhs: (f `on` g) `on` h, rhs: f `on` (g . h), name: Use on once}
-    # max and min give their second argument on a tie (max) or their first
-    # (min), so the >= and < forms swap the arguments to agree with the if.
-    - warn: {lhs: if a >= b then a else b, rhs: max b a}
-    - warn: {lhs: if a >= b then b else a, rhs: min b a}
+    - warn: {lhs: if a >= b then a else b, rhs: max a b}
+    - warn: {lhs: if a >= b then b else a, rhs: min a b}
     - warn: {lhs: if a > b then a else b, rhs: max a b}
     - warn: {lhs: if a > b then b else a, rhs: min a b}
     - warn: {lhs: if a <= b then a else b, rhs: min a b}
     - warn: {lhs: if a <= b then b else a, rhs: max a b}
-    - warn: {lhs: if a < b then a else b, rhs: min b a}
-    - warn: {lhs: if a < b then b else a, rhs: max b a}
+    - warn: {lhs: if a < b then a else b, rhs: min a b}
+    - warn: {lhs: if a < b then b else a, rhs: max a b}
     - warn: {lhs: "maximum [a, b]", rhs: max a b}
     - warn: {lhs: "minimum [a, b]", rhs: min a b}
 

@@ -1029,12 +1029,10 @@ pub struct ModEnv {
 impl ModEnv {
     fn new(ctx: &Ctx) -> ModEnv {
         let names = crate::pragmas::language_pragma_names(ctx.m);
-        let module_exts: Vec<crate::exts::Ext> = names.iter().filter_map(|x| crate::exts::read_extension(x)).collect();
-        let has = |e: crate::exts::Ext| ctx.m.configured.contains(&e) || module_exts.contains(&e);
         ModEnv {
             seen_names: naming::seen_names(&ctx.m.module),
             rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
-            numeric_underscores: has(crate::exts::Ext::NumericUnderscores),
+            numeric_underscores: names.iter().any(|x| x == "NumericUnderscores"),
             overloaded_lists: names.iter().any(|x| x == "OverloadedLists"),
             strict: names.iter().any(|x| x == "Strict"),
             noinline: unsafe_::no_inline_names(&ctx.m.module),

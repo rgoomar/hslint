@@ -2,7 +2,7 @@
 
 use super::{rspan, Ctx};
 use crate::ast::*;
-use crate::config::{Note, Severity};
+use crate::config::Severity;
 use crate::hs::{decl_exprs, noloc, universe_expr};
 use crate::idea::{Idea, RType, Refactoring};
 use crate::pretty::ppr::show_expr;
@@ -102,8 +102,7 @@ pub fn num_literal_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
             }
             let y = noloc(Expr::OverLit(ol2));
             let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(x.span), subts: vec![("a".into(), rspan(y.span))], orig: "a".into() };
-            let mut i = ctx.raw_idea(Severity::Suggestion, "Use underscore", x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
-            i.notes = vec![Note::RequiresExtension("NumericUnderscores".into())];
+            let i = ctx.raw_idea(Severity::Suggestion, "Use underscore", x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
             out.push(i);
         }
     }

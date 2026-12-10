@@ -8,7 +8,7 @@ jobs:
   parity:
     runs-on: ubuntu-24.04
     env:
-      HLINT_REF: 9a7a63e43b4755732629a0fa781df537e2f4a0e1
+      HLINT_VERSION: "3.11"
     steps:
       - uses: actions/checkout@v4
 
@@ -17,40 +17,40 @@ jobs:
       - name: Build hslint
         run: cargo build --release --locked
 
-      - name: Cache reference HLint binary
+      - name: Cache upstream HLint 3.11 binary
         id: cache-hlint
         uses: actions/cache@v4
         with:
-          path: ~/.local/hlint-oracle
-          key: hlint-oracle-${{ runner.os }}-${{ env.HLINT_REF }}
+          path: ~/.local/hlint-3.11
+          key: hlint-${{ env.HLINT_VERSION }}-ghc-9.10.1-${{ runner.os }}
 
-      - name: Set up GHC & Cabal (only on oracle cache miss)
+      - name: Set up GHC & Cabal (only on HLint 3.11 cache miss)
         if: steps.cache-hlint.outputs.cache-hit != 'true'
         uses: haskell-actions/setup@v2
         with:
           ghc-version: "9.10.1"
           cabal-version: "3.12.1.0"
 
-      - name: Build reference HLint oracle
+      - name: Build upstream HLint 3.11 from Hackage
         if: steps.cache-hlint.outputs.cache-hit != 'true'
         run: |
-          mkdir -p /tmp/hlint-oracle-src ~/.local/hlint-oracle/bin ~/.local/hlint-oracle/share
-          git clone https://github.com/rgoomar/hlint.git /tmp/hlint-oracle-src
-          git -C /tmp/hlint-oracle-src checkout "$HLINT_REF"
-          cd /tmp/hlint-oracle-src
+          mkdir -p /tmp/hlint-3.11-src ~/.local/hlint-3.11/bin ~/.local/hlint-3.11/share
           cabal update
+          cd /tmp/hlint-3.11-src
+          cabal get "hlint-${HLINT_VERSION}"
+          cd "hlint-${HLINT_VERSION}"
           cabal install exe:hlint \
             --install-method=copy \
             --overwrite-policy=always \
-            --installdir="$HOME/.local/hlint-oracle/bin"
-          cp -r data "$HOME/.local/hlint-oracle/share/data"
+            --installdir="$HOME/.local/hlint-3.11/bin"
+          cp -r data "$HOME/.local/hlint-3.11/share/data"
 
-      - name: Run live differential parity across real-world Haskell codebases
+      - name: Run live differential parity against upstream HLint 3.11
         env:
-          hlint_datadir: ${{ github.workspace }}/.hlint-oracle-data
+          hlint_datadir: ${{ github.workspace }}/.hlint-3.11-data
         run: |
-          ln -sfn "$HOME/.local/hlint-oracle/share/data" "$hlint_datadir"
+          ln -sfn "$HOME/.local/hlint-3.11/share/data" "$hlint_datadir"
           python3 scripts/parity-check.py \
-            --hlint "$HOME/.local/hlint-oracle/bin/hlint" \
+            --hlint "$HOME/.local/hlint-3.11/bin/hlint" \
             --hslint ./target/release/hslint \
             --work-dir /tmp/hslint-parity-corpus
