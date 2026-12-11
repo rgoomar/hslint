@@ -1,5 +1,5 @@
 //! The test cases embedded in HLint's hint sources and data files
-//! (`tests/hints/inputs`), checked against HLint 3.10's JSON output for
+//! (`tests/hints/inputs`), checked against HLint 3.11's JSON output for
 //! them (`tests/hints/expected.json`).
 
 use std::path::PathBuf;

@@ -1,6 +1,6 @@
-//! The GHC version whose parser hslint-rs follows.
+//! The GHC version whose parser hslint follows.
 //!
-//! HLint 3.10 parses with GHC 9.12.1's parser (`ghc-lib-parser`
+//! HLint 3.11 parses with GHC 9.12.1's parser (`ghc-lib-parser`
 //! 9.12.1.20250105), and that is the default. `--ghc-version=9.14` selects
 //! GHC 9.14.1's parser instead, as in HLint built with `ghc-lib-parser`
 //! 9.14.1.20251220. A run lints every file with one version, so the version
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 pub enum GhcVersion {
-    /// GHC 9.12.1, the parser of HLint 3.10.
+    /// GHC 9.12.1, the parser of HLint 3.11.
     V912,
     /// GHC 9.14.1.
     V914,
@@ -35,7 +35,7 @@ impl GhcVersion {
     }
 
     /// The value of `__GLASGOW_HASKELL__` for CPP. HLint defines it as the
-    /// version of the GHC that compiled HLint: GHC 9.10 for the HLint 3.10
+    /// version of the GHC that compiled HLint: GHC 9.10 for the HLint 3.11
     /// builds, and GHC 9.14 for HLint built for GHC 9.14.
     pub fn glasgow_haskell(self) -> &'static str {
         match self {

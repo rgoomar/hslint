@@ -1267,7 +1267,7 @@ fn fun_has_args(m: &MatchGroup) -> bool {
 /// span is in (a `LINE` pragma can name another file).
 pub fn parse_module(src: &str, file: &str, exts: ExtSet) -> Result<ParsedModule, (ParseError, String)> {
     match parse_module_with(src, file, exts, false) {
-        // GHC 9.12.1's lexer crashes on this file, which stops HLint 3.10.
+        // GHC 9.12.1's lexer crashes on this file, which stops HLint 3.11.
         // Lex it as GHC 9.12.3, which fixed the crash, does.
         Err((e, _)) if e.code == crate::lexer::LEXER_CRASH => parse_module_with(src, file, exts, true),
         r => r,

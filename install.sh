@@ -6,7 +6,7 @@
 #
 # Options (via environment variables or flags):
 #   HSLINT_INSTALL_DIR  Target directory (default: $HOME/.local/bin)
-#   HSLINT_VERSION      Specific release tag, e.g. v0.1.0 (default: latest)
+#   HSLINT_VERSION      Specific release tag, e.g. v0.2.0 (default: latest)
 #   HSLINT_REPO         GitHub repository (default: rgoomar/hslint)
 #   --as-hlint          Also create a `hlint` symlink pointing to `hslint`
 set -eu
@@ -20,7 +20,18 @@ for arg in "$@"; do
   case "$arg" in
     --as-hlint) AS_HLINT=1 ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      cat <<'EOF'
+Install hslint from GitHub Releases (macOS and Linux).
+
+Usage:
+  curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh
+
+Options (via environment variables or flags):
+  HSLINT_INSTALL_DIR  Target directory (default: $HOME/.local/bin)
+  HSLINT_VERSION      Specific release tag, e.g. v0.2.0 (default: latest)
+  HSLINT_REPO         GitHub repository (default: rgoomar/hslint)
+  --as-hlint          Also create a `hlint` symlink pointing to `hslint`
+EOF
       exit 0
       ;;
     *)

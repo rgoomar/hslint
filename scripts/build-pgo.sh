@@ -13,11 +13,22 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-SYSROOT=$(mise exec -- rustc --print sysroot)
+run_tool() {
+  if command -v "$1" >/dev/null 2>&1; then
+    "$@"
+  elif command -v mise >/dev/null 2>&1; then
+    mise exec -- "$@"
+  else
+    echo "error: '$1' not found on PATH (install Rust 1.100.1+ via rustup or mise)" >&2
+    exit 1
+  fi
+}
+
+SYSROOT=$(run_tool rustc --print sysroot)
 PROFDATA=$(find "$SYSROOT" -name 'llvm-profdata' 2>/dev/null | head -1 || true)
 if [ -z "$PROFDATA" ]; then
   echo "llvm-profdata not found in $SYSROOT; installing llvm-tools component..." >&2
-  mise exec -- rustup component add llvm-tools
+  run_tool rustup component add llvm-tools
   PROFDATA=$(find "$SYSROOT" -name 'llvm-profdata' | head -1)
 fi
 
@@ -27,7 +38,7 @@ mkdir -p "$WORK/prof"
 
 echo "1/3 Building instrumented binary..." >&2
 RUSTFLAGS="-Cprofile-generate=$WORK/prof" \
-  mise exec -- cargo build --release --target-dir="$WORK/inst-target"
+  run_tool cargo build --release --target-dir="$WORK/inst-target"
 
 INST="$WORK/inst-target/release/hslint"
 export LLVM_PROFILE_FILE="$WORK/prof/hslint-%p-%m.profraw"
@@ -50,6 +61,6 @@ unset LLVM_PROFILE_FILE
 
 echo "3/3 Building PGO-optimized binary into target/release/hslint..." >&2
 RUSTFLAGS="-Cprofile-use=$WORK/merged.profdata" \
-  mise exec -- cargo build --release
+  run_tool cargo build --release
 
 echo "Done: $ROOT/target/release/hslint" >&2
