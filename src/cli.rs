@@ -58,6 +58,7 @@ pub struct Cmd {
     pub ghc_version: Option<String>,
     pub compile_hints: Option<String>,
     pub compiled_hints: Option<String>,
+    pub migrate_ignores: Option<crate::migrate::MigrateMode>,
 }
 
 const HELP: &str = "hslint: a fast, HLint-compatible Haskell linter (implements HLint v3.11)
@@ -128,6 +129,12 @@ Common flags:
                                            severity level (default level: warn,
                                            alternatives: ignore, suggest,
                                            error)
+     --migrate-ignores[=MODE]              Migrate module/declaration-level
+                                           HLINT/HSLINT/ANN ignore pragmas to
+                                           inline `-- hslint-ignore-next-line`
+                                           and `-- hslint-disable`/`enable`
+                                           comments (write, dry-run, check,
+                                           stdout; default: write)
   -? --help                                Display help message
   -V --version                             Print version information
      --numeric-version                     Print just the version number of
@@ -173,6 +180,7 @@ const OPT_FLAGS: &[(&str, Option<char>)] = &[
     ("generate-summary", None),
     ("generate-summary-json", None),
     ("generate-config", None),
+    ("migrate-ignores", None),
 ];
 
 /// Flags without a value.
@@ -242,6 +250,7 @@ fn set_value(cmd: &mut Cmd, name: &str, v: String) -> Result<(), String> {
         }
         "compile-hints" => cmd.compile_hints = Some(v),
         "compiled-hints" => cmd.compiled_hints = Some(v),
+        "migrate-ignores" => cmd.migrate_ignores = Some(crate::migrate::MigrateMode::parse(&v)?),
         _ => {}
     }
     Ok(())
@@ -928,6 +937,9 @@ pub fn run(args: Vec<String>) -> i32 {
         print!("{}", HELP);
         return 0;
     }
+    if let Some(mode) = cmd.migrate_ignores {
+        return run_migrate_ignores(&args, &cmd, mode);
+    }
     let (cmd, ideas, stdin_tmp) = match lint(&args, &cmd) {
         Ok(x) => x,
         Err(e) => {
@@ -1078,10 +1090,10 @@ fn compile_hints(args: &[String], cmd: Cmd, out_path: &str) -> i32 {
     }
 }
 
-/// Lint the files of a command, returning the command after the settings
-/// files' arguments are applied, and the ideas to show.
-fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>), String> {
-    let (cmd, flags, mut hints) = if let Some(cache_path) = cmd.compiled_hints.clone() {
+const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+
+fn load_hints_and_flags(args: &[String], cmd: &Cmd) -> Result<(Cmd, ParseFlags, Hints), String> {
+    if let Some(cache_path) = cmd.compiled_hints.clone() {
         if !cmd.hints.is_empty() || !cmd.with_groups.is_empty() || !cmd.find.is_empty() {
             return Err("hslint: --compiled-hints cannot be combined with --hint, --with-group, or --find".to_string());
         }
@@ -1114,18 +1126,19 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
             compiled.hints.classifiers = CompiledClassifiers::new(all);
         }
         let flags = parse_flags_with_infix(&cmd, &compiled.infix)?;
-        (cmd, flags, compiled.hints)
+        Ok((cmd, flags, compiled.hints))
     } else {
         let (cmd, settings) = read_all_settings(args, cmd.clone())?;
         let flags = parse_flags(&cmd, &settings)?;
         let hints = Hints::new(&settings);
-        (cmd, flags, hints)
-    };
+        Ok((cmd, flags, hints))
+    }
+}
+
+fn resolve_all_files(cmd: &Cmd, max_threads: usize) -> Result<(Vec<String>, Option<rayon::ThreadPool>), String> {
     // `hlint lint FILE` is the old multi-mode command line, unless there is
     // a `lint` directory
     let given: &[String] = if cmd.files.first().is_some_and(|f| f == "lint") && !Path::new("lint").is_dir() { &cmd.files[1..] } else { &cmd.files };
-    const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
-    let max_threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads }.max(1);
     // Avoid spinning up a rayon thread pool for explicit file lists (the common
     // case in single-file / Buck2 / pre-commit invocations).
     let has_dir = max_threads > 1 && given.iter().any(|f| f != "-" && Path::new(f).is_dir());
@@ -1135,7 +1148,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         let pool = rayon::ThreadPoolBuilder::new().num_threads(max_threads).stack_size(WORKER_STACK_SIZE).build().expect("thread pool");
         let res: Result<Vec<Vec<String>>, String> = pool.install(|| {
             use rayon::prelude::*;
-            given.par_iter().map(|f| resolve_file(&cmd, f)).collect()
+            given.par_iter().map(|f| resolve_file(cmd, f)).collect()
         });
         for xs in res? {
             files.extend(xs);
@@ -1143,12 +1156,175 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         dir_pool = Some(pool);
     } else {
         for f in given {
-            files.extend(resolve_file(&cmd, f)?);
+            files.extend(resolve_file(cmd, f)?);
         }
     }
     if files.is_empty() {
         return Err("No files found".to_string());
     }
+    Ok((files, dir_pool))
+}
+
+/// Migrate module/declaration-level ignore pragmas to inline line ignores.
+fn run_migrate_ignores(args: &[String], cmd: &Cmd, mode: crate::migrate::MigrateMode) -> i32 {
+    let (cmd, flags, mut hints) = match load_hints_and_flags(args, cmd) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let max_threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads }.max(1);
+    let (files, dir_pool) = match resolve_all_files(&cmd, max_threads) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    hints.filter = crate::hint::Filter { show_all: false, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
+
+    enum FileOutcome {
+        Ok(crate::migrate::MigrateResult),
+        Err(String),
+    }
+
+    let migrate_one = |f: &String| -> (String, FileOutcome) {
+        let bytes = if f == "-" {
+            let mut v = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut v);
+            v
+        } else {
+            match std::fs::read(f) {
+                Ok(b) => b,
+                Err(e) => return (f.clone(), FileOutcome::Err(format!("{f}: {e}"))),
+            }
+        };
+        let src = match decode_source(f, &bytes) {
+            Ok(s) => s,
+            Err(e) => return (f.clone(), FileOutcome::Err(format!("{f}: {}", e.msg))),
+        };
+        match crate::migrate::migrate_source(&flags, &hints, f, &src) {
+            Ok(res) => (f.clone(), FileOutcome::Ok(res)),
+            Err(e) => (f.clone(), FileOutcome::Err(format!("{f}: {}", e.msg))),
+        }
+    };
+
+    let worker_threads = if files.iter().any(|f| f == "-") { 1 } else { max_threads.min(files.len()).max(1) };
+    let results: Vec<(String, FileOutcome)> = if worker_threads <= 1 {
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .stack_size(WORKER_STACK_SIZE)
+                .spawn_scoped(s, || files.iter().map(migrate_one).collect())
+                .expect("worker thread")
+                .join()
+                .expect("worker thread panicked")
+        })
+    } else {
+        let pool = match dir_pool {
+            Some(p) if worker_threads == max_threads => p,
+            _ => rayon::ThreadPoolBuilder::new().num_threads(worker_threads).stack_size(WORKER_STACK_SIZE).build().expect("thread pool"),
+        };
+        pool.install(|| {
+            use rayon::prelude::*;
+            files.par_iter().map(migrate_one).collect()
+        })
+    };
+
+    let mut had_error = false;
+    let mut changed_files = 0usize;
+    let mut total_removed = 0usize;
+    let mut total_inserted = 0usize;
+    let mut total_kept = 0usize;
+
+    for (file, outcome) in results {
+        match outcome {
+            FileOutcome::Err(msg) => {
+                eprintln!("hslint: {msg}");
+                had_error = true;
+            }
+            FileOutcome::Ok(res) => {
+                if res.changed {
+                    changed_files += 1;
+                    total_removed += res.removed_pragmas;
+                    total_inserted += res.inserted_lines;
+                }
+                total_kept += res.kept_pragmas;
+                match mode {
+                    crate::migrate::MigrateMode::Stdout => {
+                        print!("{}", res.output);
+                    }
+                    crate::migrate::MigrateMode::Write if file == "-" => {
+                        print!("{}", res.output);
+                    }
+                    crate::migrate::MigrateMode::Write => {
+                        if res.changed {
+                            if let Err(e) = std::fs::write(&file, &res.output) {
+                                eprintln!("hslint: {file}: {e}");
+                                had_error = true;
+                                continue;
+                            }
+                            if !cmd.quiet {
+                                println!(
+                                    "Migrated {} (removed {} {}, inserted {} inline {})",
+                                    file,
+                                    res.removed_pragmas,
+                                    if res.removed_pragmas == 1 { "pragma" } else { "pragmas" },
+                                    res.inserted_lines,
+                                    if res.inserted_lines == 1 { "ignore" } else { "ignores" },
+                                );
+                            }
+                        }
+                    }
+                    crate::migrate::MigrateMode::DryRun => {
+                        if res.changed && !cmd.quiet {
+                            println!(
+                                "Would migrate {} (remove {} {}, insert {} inline {})",
+                                file,
+                                res.removed_pragmas,
+                                if res.removed_pragmas == 1 { "pragma" } else { "pragmas" },
+                                res.inserted_lines,
+                                if res.inserted_lines == 1 { "ignore" } else { "ignores" },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !cmd.quiet && !cmd.no_summary && !matches!(mode, crate::migrate::MigrateMode::Stdout) && !files.iter().any(|f| f == "-") {
+        if changed_files == 0 {
+            println!("No module-level ignores to migrate");
+        } else {
+            let verb = if mode == crate::migrate::MigrateMode::DryRun { "Would migrate" } else { "Migrated" };
+            let kept_note = if total_kept > 0 {
+                format!(", kept {} unplaceable {}", total_kept, if total_kept == 1 { "pragma" } else { "pragmas" })
+            } else {
+                String::new()
+            };
+            println!(
+                "{verb} {changed_files} {} (removed {total_removed} {}, inserted {total_inserted} inline {}{kept_note})",
+                if changed_files == 1 { "file" } else { "files" },
+                if total_removed == 1 { "pragma" } else { "pragmas" },
+                if total_inserted == 1 { "ignore" } else { "ignores" },
+            );
+        }
+    }
+
+    if had_error || (mode == crate::migrate::MigrateMode::DryRun && changed_files > 0 && !cmd.no_exit_code) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Lint the files of a command, returning the command after the settings
+/// files' arguments are applied, and the ideas to show.
+fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>), String> {
+    let (cmd, flags, mut hints) = load_hints_and_flags(args, cmd)?;
+    let max_threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads }.max(1);
+    let (mut files, dir_pool) = resolve_all_files(&cmd, max_threads)?;
     // When `--refactor` is given with `-` (stdin), write stdin to a temporary
     // file so both linting and `refactor` operate on a real path, as HLint does.
     let mut stdin_tmp: Option<PathBuf> = None;

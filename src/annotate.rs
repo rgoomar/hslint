@@ -17,7 +17,11 @@ pub struct Comments {
 
 impl Comments {
     pub fn new(cs: &[Comment]) -> Comments {
-        let mut spans: Vec<Span> = cs.iter().map(|c| c.span).collect();
+        let mut spans: Vec<Span> = cs
+            .iter()
+            .filter(|c| !crate::inline_ignore::is_inline_directive_comment(c))
+            .map(|c| c.span)
+            .collect();
         spans.sort_by_key(|s| (s.file, s.sl, s.sc, s.el, s.ec));
         Comments { spans }
     }
