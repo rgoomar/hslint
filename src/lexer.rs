@@ -332,7 +332,7 @@ pub struct Lexer<'a> {
     pub pending: Vec<LexError>,
     /// Lex strings as GHC 9.12.3 and 9.14 do, with only the string rules
     /// in multiline strings and tabs in gaps. Set for GHC 9.14. HLint
-    /// 3.10's lexer (GHC 9.12.1) crashes on some multiline strings;
+    /// 3.11's lexer (GHC 9.12.1) crashes on some multiline strings;
     /// `parse_module` lexes such a file again with this set.
     pub strings_9_12_3: bool,
     in_rule_prag: bool,

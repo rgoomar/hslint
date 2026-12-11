@@ -1,5 +1,6 @@
-//! Files on which HLint 3.10 crashes, because of two bugs in the lexer of
-//! GHC 9.12.1 that GHC 9.12.3 fixed (GHC issues #25609 and #25937).
+//! Files on which HLint 3.11 (with `ghc-lib-parser` 9.12.1) crashes, because of
+//! two bugs in the lexer of GHC 9.12.1 that GHC 9.12.3 fixed (GHC issues #25609
+//! and #25937).
 //! HLint has no output to compare with, so `tests/lexer_crashes/expected.json`
 //! is hslint's own output, checked by hand: each file is linted, and its
 //! strings are read as GHC 9.12.3 reads them.

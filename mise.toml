@@ -1,3 +1,2 @@
 [tools]
-mr-boxington = "latest"
-rust = { version = "latest", mr_boxington = true }
+rust = "1.100.1"

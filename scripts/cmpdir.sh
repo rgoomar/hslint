@@ -2,10 +2,14 @@
 # Compare hslint with reference HLint on a directory: cmpdir.sh DIR NAME [extra args]
 #
 # Environment variables:
-#   REF      the reference HLint binary (default: the HLint 3.10 fork build)
+#   REF      the reference HLint binary (default: `hlint` on PATH)
 #   NEWARGS  extra arguments for hslint only, such as --ghc-version=9.14
 #   TAG      a prefix for the cached outputs in /tmp/cmp, one for each REF
-REF=${REF:-/nix/store/2fr9ma87vhdvynsv9l162dbc4qv3dryl-hlint-3.10/bin/.hlint-wrapped}
+REF=${REF:-hlint}
+if ! command -v "$REF" >/dev/null 2>&1; then
+  echo "error: reference HLint binary '$REF' not found (install hlint or set REF=/path/to/hlint)" >&2
+  exit 1
+fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NEW=$ROOT/target/release/hslint
 DIR=$1; NAME=${TAG:+$TAG.}$2; shift 2

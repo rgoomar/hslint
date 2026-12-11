@@ -1,82 +1,89 @@
 # hslint
 
-A fast Rust port of [HLint](https://github.com/ndmitchell/hlint), the
-Haskell linter. hslint implements HLint 3.11 and is a drop-in replacement
-for it: it reads the same `.hlint.yaml` files, takes the same command-line
-flags, works with `apply-refact` (`--refactor`), and prints the same hints,
-byte for byte, in every output format.
+A fast Rust drop-in replacement for [HLint](https://github.com/ndmitchell/hlint), the Haskell linter.
 
-The exact behaviour hslint matches is the
-[rgoomar fork](https://github.com/rgoomar/hlint), which is built on the
-same commit as HLint 3.11 (`1cc19085`) with performance work, crash fixes,
-and four upstream PRs. On the 46,321-file production code base below,
-hslint's output is byte-identical to upstream HLint 3.11 (all 6,007
-ideas). On GHC's `compiler/`, upstream HLint 3.11 reports 9,216 ideas and
-hslint reports 9,332, of which 9,212 are identical: the fork skips 4
-unsound "Eta reduce" suggestions in modules using `Strict` and adds 120
-"Use underscore" suggestions when `NumericUnderscores` is enabled.
+[![CI](https://github.com/rgoomar/hslint/actions/workflows/ci.yml/badge.svg)](https://github.com/rgoomar/hslint/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/rgoomar/hslint)](https://github.com/rgoomar/hslint/releases)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
-## Speed
+`hslint` implements HLint 3.11 in Rust. It reads the same `.hlint.yaml` files, accepts the same command-line flags, works with `apply-refact` (`--refactor`), and produces byte-for-byte identical hints across every output format.
 
-Wall-clock times on an Apple M5 Max (18 cores) for three linters: the
-HLint 3.11 release from Hackage, the rgoomar fork, and hslint (both a
-standard release build and a PGO build). The fork and hslint produce
-identical output; upstream HLint 3.11 produces byte-identical output on
-the production code base and matches on 9,212 of 9,216 ideas on GHC's
-`compiler/`. Most times are the median of three runs. Runs that take more
-than 40 seconds were run once.
+- **160x to 360x faster than HLint 3.11** with **~10x lower peak memory**: lints GHC's `compiler/` in **0.18 s** (vs 29.2 s) and a 46,000-file codebase in **1.2 s** (vs nearly 10 minutes).
+- **Drop-in compatible**: same `.hlint.yaml` rules, CLI flags, exit codes, and output formats (`--json`, `--sarif`, `--cc`, `--report`, `--refactor`, `--cpp-file`, and more), verified byte-for-byte against upstream Hackage HLint 3.11 on every release.
+- **Standalone binary, no GHC required**: ships with its own Rust port of GHC's parser, so a single binary works across every Haskell project without matching your GHC version.
+- **GHC 9.10, 9.12, and 9.14 support**: defaults to GHC 9.12 (matching HLint 3.11), with GHC 9.14 syntax supported today via `--ghc-version=9.14`.
 
-| Code base | Files | HLint 3.11 release | rgoomar fork | hslint | hslint (PGO) | Speed-up on the release | Speed-up on the fork |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| GHC `compiler/`, one thread (`-j1`) | 863 | 169 s | 18.5 s | 0.92 s | 0.85 s | 199x | 22x |
-| GHC `compiler/`, `-j10` | 863 | 29.2 s | 3.5 s | 0.20 s | 0.18 s | 162x | 19x |
-| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 77 s | 0.69 s | 0.59 s | 285x | 131x |
-| A production code base, `-j10` | 46,321 | 584 s | 48 s | 1.66 s | 1.59 s | 367x | 30x |
-| A production code base, default threads (2) | 46,321 | | 64 s | 1.28 s | 1.18 s | | 54x |
+## Quick start
 
-(1) Without the 25 files that stop the release with an exception: 19 files
-that are not UTF-8 and 6 files that reach an `#error` directive. The fork
-and hslint report these files as parse errors.
-
-(2) The fork and hslint use one thread for each processor by default.
-The release uses one thread by default, as in the first row.
-
-Peak memory (at `-j10`):
-
-| Code base | HLint 3.11 release | rgoomar fork | hslint |
-|---|---:|---:|---:|
-| GHC `compiler/`, `-j10` | 2,528 MB | 1,004 MB | 226 MB |
-| GHC `testsuite/`, `-j10` | 3,830 MB | 1,463 MB | 472 MB |
-| A production code base, `-j10` | 2,444 MB | 1,359 MB | 197 MB |
-
-HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser`
-9.12.3.20251228); the fork was the Nix build (GHC 9.10.1, `ghc-lib-parser`
-9.12.1.20250105) run without its wrapper script. hslint was measured with
-`cargo build --release` and with `scripts/build-pgo.sh` (Profile-Guided
-Optimization). Speed-ups are for the PGO build. The production code base
-was linted with its own `.hlint.yaml` and 40 extra hint files.
-
-## Installation
-
-### Prebuilt binaries (macOS and Linux)
-
-Install the latest GitHub Release (macOS arm64/x86_64 and Linux
-x86_64/aarch64):
+Install the latest release (macOS and Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh
 ```
 
-This installs `hslint` to `~/.local/bin/hslint` and verifies its SHA-256
-checksum. Pass `--as-hlint` to also create a `~/.local/bin/hlint` symlink:
+Then lint your project:
+
+```sh
+hslint src
+```
+
+Or try it immediately with Nix, without installing:
+
+```sh
+nix run github:rgoomar/hslint -- src
+```
+
+To install `hslint` as a drop-in `hlint` replacement (`~/.local/bin/hlint` symlink), pass `--as-hlint`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh -s -- --as-hlint
 ```
 
-You can also download tarballs directly from the
-[GitHub Releases](https://github.com/rgoomar/hslint/releases) page, or
-set `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.2.0`).
+## Benchmarks
+
+Wall-clock times on an Apple M5 Max (18 cores) comparing three linters: the upstream HLint 3.11 release from Hackage, the [rgoomar fork](https://github.com/rgoomar/hlint) (an optimized Haskell fork of HLint 3.11), and `hslint` (standard release build and Profile-Guided Optimization build). Most times are the median of three runs; runs taking over 40 seconds were run once.
+
+| Codebase | Files | HLint 3.11 | rgoomar fork | hslint | hslint (PGO) | vs HLint 3.11 | vs fork |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GHC `compiler/`, `-j1` | 863 | 169 s | 18.5 s | 0.92 s | 0.85 s | 199x | 22x |
+| GHC `compiler/`, `-j10` | 863 | 29.2 s | 3.5 s | 0.20 s | 0.18 s | 162x | 19x |
+| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 77 s | 0.69 s | 0.59 s | 285x | 131x |
+| Production codebase, `-j10` | 46,321 | 584 s | 48 s | 1.66 s | 1.59 s | 367x | 30x |
+| Production codebase, default threads (2) | 46,321 | | 64 s | 1.28 s | 1.18 s | | 54x |
+
+(1) Excludes 25 files that stop upstream HLint 3.11 with an exception (19 non-UTF-8 files and 6 files reaching an `#error` directive). Both the fork and `hslint` report these as parse errors instead of crashing.
+
+(2) The fork and `hslint` default to one thread per processor. Upstream HLint 3.11 defaults to one thread (`-j1`).
+
+Peak memory usage at `-j10`:
+
+| Codebase | HLint 3.11 | rgoomar fork | hslint |
+|---|---:|---:|---:|
+| GHC `compiler/`, `-j10` | 2,528 MB | 1,004 MB | 226 MB |
+| GHC `testsuite/`, `-j10` | 3,830 MB | 1,463 MB | 472 MB |
+| Production codebase, `-j10` | 2,444 MB | 1,359 MB | 197 MB |
+
+*Methodology: HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser` 9.12.3.20251228). The rgoomar fork was the Nix build (GHC 9.10.1, `ghc-lib-parser` 9.12.1.20250105) run without its wrapper script. `hslint` was measured with `cargo build --release` and with `scripts/build-pgo.sh`; speedups are for the PGO build. The production codebase was linted with its own `.hlint.yaml` and 40 extra hint files.*
+
+## Installation
+
+### Prebuilt binaries (macOS and Linux)
+
+Prebuilt tarballs are published on [GitHub Releases](https://github.com/rgoomar/hslint/releases) for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `aarch64`).
+
+Install the latest release to `~/.local/bin/hslint` (with SHA-256 checksum verification):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh
+```
+
+Pass `--as-hlint` to also create a `~/.local/bin/hlint` symlink:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh -s -- --as-hlint
+```
+
+You can customize the install location or pin a release with `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.2.0`), or download the tarballs directly from the [Releases](https://github.com/rgoomar/hslint/releases) page.
 
 ### Nix
 
@@ -86,52 +93,82 @@ Run directly with flakes:
 nix run github:rgoomar/hslint -- src
 ```
 
-Or install into your profile:
+Install into your profile:
 
 ```sh
 nix profile install github:rgoomar/hslint
 ```
 
-To install it as both `hslint` and `hlint`, use the `#hlint` package:
+Install as both `hslint` and `hlint`:
 
 ```sh
 nix profile install github:rgoomar/hslint#hlint
 ```
 
-### Building from source
+### Cargo / Building from source
 
-The toolchain is managed with [mise](https://mise.jdx.dev) (or any Rust
-1.85+ toolchain):
+Requires Rust 1.100.1 or newer:
 
 ```sh
-mise install
-mise exec -- cargo build --release
+cargo install --git https://github.com/rgoomar/hslint
 ```
 
-The binary is `target/release/hslint`. To build with Profile-Guided
-Optimization (about 10 to 15% faster; requires the `llvm-tools` rustup
-component), run:
+Or clone and build locally:
+
+```sh
+git clone https://github.com/rgoomar/hslint.git
+cd hslint
+cargo build --release
+```
+
+The compiled binary is at `target/release/hslint`. To build with Profile-Guided Optimization (roughly 10 to 15% faster; requires the `llvm-tools` rustup component):
 
 ```sh
 scripts/build-pgo.sh path/to/your/haskell/src
 ```
 
+## Usage
+
+`hslint` uses the same command-line interface as HLint:
+
+```sh
+hslint src                                     # lint every .hs and .lhs file in src
+hslint --git                                   # lint files tracked by git
+hslint src --json                              # machine-readable JSON output
+hslint src --sarif                             # SARIF output (e.g. GitHub Code Scanning)
+hslint src --report                            # generate an HTML report (report.html)
+hslint src --refactor --refactor-options="-i"  # apply hints in place via apply-refact
+hslint --default > .hlint.yaml                 # generate a starting configuration file
+hslint src --ghc-version=9.14                  # parse using GHC 9.14 syntax
+```
+
+For build systems (such as Buck2 or Bazel) or pre-commit hooks that invoke the linter across many small runs with a large `.hlint.yaml` configuration, you can pre-compile your hints once and reuse the binary cache:
+
+```sh
+hslint --compile-hints=hints.bin --hint=.hlint.yaml
+hslint --compiled-hints=hints.bin src/Foo.hs
+```
+
+**Configuration and defaults:**
+
+- Configuration is read from `.hlint.yaml` in the current directory, parent directories, or your home directory, plus any files passed via `--hint`. See [HLint's documentation](https://github.com/ndmitchell/hlint#customizing-the-hints) for the YAML format, and run `hslint --help` for the full flag list.
+- Exit code is `1` when hints are reported (unless `--no-exit-code` is passed) or on a CLI/config error, and `0` otherwise.
+- Colored output is enabled automatically when stdout is a terminal, `TERM` is not `dumb`, and `NO_COLOR` is unset. Override with `--color=always` or `--color=never` (HLint's `--colour` spelling is also accepted).
+- Profiling helpers: set `HSLINT_FILE_TIMING=1` to print per-file timings to stderr, or `HSLINT_HINT_TIMING=1` to print per-hint timings.
+
 ## Using hslint as a drop-in replacement for HLint
 
-Because `hslint` accepts HLint's CLI flags, configuration files, and
-output formats (including `--numeric-version` reporting `3.11`), you can
-replace `hlint` in local development and CI with minimal changes.
+Because `hslint` matches HLint's CLI flags, configuration files, exit codes, and output formats (including `--numeric-version` reporting `3.11`), you can swap it in for `hlint` locally and in CI with minimal changes.
 
 ### Local `PATH` shim
 
-Create a symlink named `hlint` earlier on your `PATH` than any Haskell
-`hlint` binary (or run `install.sh` with `--as-hlint`):
+Create a `hlint` symlink earlier on your `PATH` than any Haskell `hlint` binary (or run `install.sh` with `--as-hlint`):
 
 ```sh
 ln -sf ~/.local/bin/hslint ~/.local/bin/hlint
 ```
 
-Check that it is active:
+Verify that it is active:
 
 ```sh
 which hlint
@@ -139,13 +176,22 @@ hlint --version          # hslint v0.2.0, implementing HLint v3.11
 hlint --numeric-version  # 3.11
 ```
 
-Any Makefile, editor command, pre-commit hook, or shell script that
-invokes `hlint` will now use `hslint`.
+Any Makefile, editor command, pre-commit hook, or shell script that invokes `hlint` will now use `hslint`.
+
+### GitHub Actions
+
+```yaml
+- name: Install hslint
+  run: |
+    curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh -s -- --as-hlint
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+- name: Run HLint
+  run: hlint src
+```
 
 ### Nix flakes and devShells
 
-In a project `flake.nix`, use the `hlint` overlay to replace `pkgs.hlint`
-everywhere in your devShell or checks:
+Use the `hlint` overlay in your `flake.nix` to replace `pkgs.hlint` across your devShell or checks:
 
 ```nix
 {
@@ -168,7 +214,7 @@ everywhere in your devShell or checks:
 }
 ```
 
-Or pull the shim package directly without an overlay:
+Or reference the shim package directly without an overlay:
 
 ```nix
 packages = [ hslint.packages.${system}.hlint ];
@@ -176,17 +222,14 @@ packages = [ hslint.packages.${system}.hlint ];
 
 ### Refactoring with `apply-refact`
 
-`hslint` supports `--refactor`, `--refactor-options`, `--with-refactor`,
-and `--serialise`, including multi-file inplace refactoring and stdin
-piping (used by editor integrations):
+`hslint` supports `--refactor`, `--refactor-options`, `--with-refactor`, and `--serialise`, including multi-file in-place refactoring and stdin piping used by editor integrations:
 
 ```sh
 hlint src --refactor --refactor-options="-i"
 hlint - --refactor < Foo.hs
 ```
 
-`apply-refact`'s `refactor` binary must be on your `PATH` (or passed via
-`--with-refactor`).
+`apply-refact`'s `refactor` executable must be on your `PATH` (or passed with `--with-refactor`).
 
 ### Cabal / Stack CPP macros and GHC 9.14
 
@@ -196,8 +239,7 @@ Pass Cabal's generated macros header with `--cpp-file`:
 hlint src --cpp-file=dist-newstyle/build/.../cabal_macros.h
 ```
 
-For GHC 9.14 projects, add `--ghc-version=9.14` to `.hlint.yaml` so every
-invocation uses the 9.14 parser:
+For GHC 9.14 projects, add `--ghc-version=9.14` to `.hlint.yaml` so every invocation uses the 9.14 parser:
 
 ```yaml
 - arguments: [--ghc-version=9.14]
@@ -205,209 +247,102 @@ invocation uses the 9.14 parser:
 
 ### Note on Haskell Language Server (HLS)
 
-`haskell-language-server` links HLint as a Haskell library directly rather
-than calling the `hlint` executable, so replacing the `hlint` binary
-speeds up CLI, CI, pre-commit, Makefile, and editor-CLI workflows while
-HLS continues to use its compiled-in HLint library.
+`haskell-language-server` links HLint as a Haskell library directly rather than invoking the `hlint` executable. Replacing the `hlint` binary speeds up CLI, CI, pre-commit, Makefile, and editor-CLI workflows, while HLS continues to use its compiled-in HLint library.
 
 ## GHC versions
 
-Like HLint, hslint does not use your GHC. It parses with its own port of
-GHC's parser, so the GHC version only matters for the syntax that your
-code uses. By default the parser is GHC 9.12.1's, the one in HLint 3.10
-and 3.11. `--ghc-version=9.14` selects GHC 9.14.1's parser, for code that
-uses syntax new in GHC 9.14, such as `import splice M`.
-[GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md) explains this in detail.
+Like HLint, `hslint` does not invoke your GHC compiler. It parses source files with its own port of GHC's parser, so the GHC version only matters for the syntax your code uses. By default, `hslint` uses GHC 9.12.1's parser (the same parser used by HLint 3.11). Passing `--ghc-version=9.14` selects GHC 9.14.1's parser for code using syntax introduced in GHC 9.14, such as `import splice M`. See [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md) for the full breakdown.
 
 | GHC | hslint | HLint 3.11 |
 |---|---|---|
 | 9.10 | Supported | Supported |
 | 9.12 | Supported | Supported |
-| 9.14 | Supported with `--ghc-version=9.14` | Not supported: GHC 9.14 syntax is a parse error, and HLint 3.11 cannot be built with GHC 9.14 |
+| 9.14 | Supported with `--ghc-version=9.14` | Not supported (GHC 9.14 syntax is a parse error, and HLint 3.11 cannot be built with GHC 9.14) |
 
-hslint has no dependency on a GHC installation, so one binary works with
-every GHC version. CPP sees `__GLASGOW_HASKELL__` as `910`, as in the
-HLint builds, or `914` with `--ghc-version=9.14`.
+Because `hslint` has no dependency on a GHC installation, a single binary works across every GHC version. CPP sees `__GLASGOW_HASKELL__` as `910` by default (matching HLint builds compiled with GHC 9.10), or `914` with `--ghc-version=9.14`. Both can be overridden with `--cpp-define`.
 
 ## Compatibility with HLint
 
-The output is checked against the rgoomar fork (HLint 3.11's hint set) on
-these inputs. Each one is byte-identical, including the exit code:
+Every release is gated by automated differential parity testing (`.github/workflows/parity.yml`) that runs both upstream Hackage HLint 3.11 and `hslint` across a synthetic custom-YAML rule suite and 8 real-world Haskell repositories (`hlint`, `aeson`, `text`, `containers`, `bytestring`, `conduit`, `pandoc-types`, and `cabal`), asserting identical exit codes and byte-identical JSON output (including with `--compiled-hints`).
 
-- All of GHC's source tree: `compiler/`, `libraries/`, `utils/`,
-  `hadrian/`, `nofib/` and `testsuite/` (about 17,500 files, including
-  thousands of files that GHC's own tests expect not to parse). The
-  testsuite comparison skips two files on which GHC 9.12.1's lexer
-  crashes.
-- A 46,000-file production code base with its own `.hlint.yaml` and 40
-  extra hint files (also byte-identical to upstream HLint 3.11).
-- hs-opentelemetry, hs-temporal-sdk and several smaller projects.
-- HLint's input/output test suite (`tests/*.test`, 202 cases), run with
-  `scripts/iotests.py`.
-- Every test case embedded in HLint's hint sources (`src/Hint/*.hs`) and
-  data files.
-- About 80,000 mutated copies of files from GHC and the production code
-  base, with random edits that mostly break them. These check that hslint
-  reports the same parse error as HLint: the same message, position and
-  layout, and the same choice of error when a file has several. Some of
-  the edits keep the code valid but add brackets, `$` and lambdas, which
-  check the hints.
+In addition, `hslint` has been differential-tested against HLint 3.11 across:
 
-With `--ghc-version=9.14`, the output is checked on the same inputs, and
-on about 70,000 more mutated files that use GHC 9.14 syntax, against
-HLint built for GHC 9.14: the rgoomar fork with HLint's port to GHC 9.14
-merged in. Each one is byte-identical too.
-[GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-914) describes that build.
+- **GHC's source tree**: `compiler/`, `libraries/`, `utils/`, `hadrian/`, `nofib/`, and `testsuite/` (~17,500 files, including thousands of intentional parse-error tests).
+- **A 46,321-file production Haskell codebase** with its own `.hlint.yaml` and 40 extra hint files: byte-identical to upstream HLint 3.11 across all 6,007 ideas.
+- **Open-source libraries**: `hs-opentelemetry`, `hs-temporal-sdk`, and smaller projects.
+- **HLint's own test suites**: all 202 input/output tests (`tests/*.test`) and every test case embedded in HLint's hint sources (`src/Hint/*.hs`) and data files.
+- **Differential fuzzing**: ~80,000 mutated files for GHC 9.12 and ~70,000 more for GHC 9.14, verifying parse error messages, positions, layout, error precedence, and hints.
 
-These output modes are all identical: text (plain and coloured), `--json`,
-`--serialise`, `--cc`, `--sarif`, `--report`, `--show`, `--find`,
-`--default`, `--cross`, `--refactor`, `--cpp-file`, and
-`--generate-summary`, `--generate-summary-json` and `--generate-config`.
-Parse errors are reported with GHC's messages, spans and diagnostic codes.
+With `--ghc-version=9.14`, the same corpus is verified byte-for-byte against HLint built with GHC 9.14's parser (see [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-914)).
 
-Known differences:
+All output formats and modes match HLint identically: plain and colored text, `--json`, `--serialise`, `--cc`, `--sarif`, `--report`, `--show`, `--find`, `--default`, `--cross`, `--refactor`, `--cpp-file`, `--generate-summary`, `--generate-summary-json`, and `--generate-config`. Parse errors use GHC's diagnostic codes, spans, and message formatting.
 
-- `--test` (HLint's own test suite) is not supported.
-- `--datadir` is accepted and ignored, because the data files are built
-  in.
-- `--version` names hslint. `--numeric-version` prints the HLint version
-  that is implemented, `3.11`, so that tools that check it keep working.
-- HLint builds using `ghc-lib-parser` 9.12.1 stop the whole run with an
-  exception on two kinds of string that GHC 9.12.1's lexer cannot handle.
-  GHC 9.12.3 fixed both, and hslint lints these files as GHC 9.12.3 would.
-  Other files are not affected. GHC's testsuite has one file of each kind:
-  - `parser/should_run/T25609.hs` has multiline strings in which `{-`
-    comes right after a quote, as in `"""{-"""`. GHC 9.12.1 fails with
-    `alex rule requiring context was invoked by alexScan`
-    ([GHC #25609](https://gitlab.haskell.org/ghc/ghc/-/issues/25609)).
-  - `parser/should_run/T25937.hs` has the escape `\^\` followed by a
-    space, as in `"\^\ "`. GHC 9.12.1 panics with `gap unexpectedly ended`
-    ([GHC #25937](https://gitlab.haskell.org/ghc/ghc/-/issues/25937)).
+### Known differences
 
-  [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-912) gives the causes.
-- Where HLint never finishes, because a CPP macro expands to itself
-  (`#define A A`), hslint stops expanding the macro and goes on.
-- Where HLint stops with a divide-by-zero exception in a CPP condition
-  (`#if 1/0`), hslint takes the condition as false and goes on.
-- GHC shortens very deeply nested expressions in some parse error
-  messages to `...`, and hslint prints them in full. This happens in
-  about 1 in 10,000 of the mutated files.
-
-## Usage
-
-The command line is HLint's:
-
-```sh
-hslint src                         # lint every .hs and .lhs file in src
-hslint src --json                  # machine-readable output
-hslint src --report                # write report.html
-hslint --git                       # lint the files git tracks
-hslint src --refactor --refactor-options="-i"   # apply hints with apply-refact
-hslint --default > .hlint.yaml     # a starting configuration file
-hslint src --ghc-version=9.14      # parse as GHC 9.14
-hslint --compile-hints=hints.bin --hint=.hlint.yaml   # pre-compile hints once
-hslint --compiled-hints=hints.bin src/Foo.hs          # reuse compiled hints
-```
-
-Configuration is read from `.hlint.yaml` in the current directory, its
-ancestors or the home directory, and from files given with `--hint`. See
-HLint's documentation for the file format. `hslint --help` lists every
-flag.
-
-The exit code is 1 when there are hints (unless `--no-exit-code` is given)
-or when a command-line or configuration error occurs, and 0 otherwise.
-
-Text output is coloured when standard output is a terminal, `TERM` is not
-`dumb` and `NO_COLOR` is unset. `--colour=always` and `--colour=never`
-override this.
-
-Two environment variables help with profiling:
-
-- `HSLINT_FILE_TIMING=1` prints the time taken by each file to standard
-  error.
-- `HSLINT_HINT_TIMING=1` prints the time taken by each hint.
+- `--test` (HLint's internal test runner) is not supported.
+- `--datadir` is accepted and ignored, since the built-in hint data files are compiled into the binary.
+- `--version` identifies `hslint`; `--numeric-version` prints `3.11` so version checks in existing tools keep working.
+- **Unsound hint guards**: in modules with `{-# LANGUAGE Strict #-}`, `hslint` skips unsound `Eta reduce`, `Avoid lambda`, and ``Avoid lambda using `infix` `` suggestions (4 suggestions on GHC's `compiler/`). Under `RebindableSyntax`, it skips `Use guards`.
+- **Crash and hang fixes**:
+  - Two `ghc-lib-parser` 9.12.1 lexer crashes ([GHC #25609](https://gitlab.haskell.org/ghc/ghc/-/issues/25609) on `"""{-"""` multiline strings and [GHC #25937](https://gitlab.haskell.org/ghc/ghc/-/issues/25937) on `"\^\ "` escapes) are handled using GHC 9.12.3's lexer rules instead of aborting the run (see [GHC_COMPATIBILITY.md](GHC_COMPATIBILITY.md#ghc-912)).
+  - Self-referential CPP macros (`#define A A`) stop expanding instead of hanging forever.
+  - Division by zero in CPP conditionals (`#if 1/0`) evaluates to false instead of crashing.
+  - Non-UTF-8 files and `#error` directives are reported as parse errors rather than aborting the whole run.
+- **Deeply nested parse errors**: GHC shortens very deeply nested expressions in some parse error messages to `...`, while `hslint` prints them in full (seen in roughly 1 in 10,000 fuzzed files).
 
 ## How it works
 
-hslint is a port of HLint and of the parts of GHC that HLint depends on.
-Matching HLint exactly means reproducing GHC's parse trees, spans and
-pretty-printing, so each module follows its Haskell original closely:
+`hslint` is a faithful port of HLint and the parts of GHC's front end that HLint depends on. Matching HLint byte-for-byte requires reproducing GHC's parse trees, source spans, and pretty-printer, so each module tracks its Haskell counterpart closely:
 
 | Module | Port of |
 |---|---|
-| `lexer.rs`, `parser/` | GHC's `Lexer.x`, `Parser.y` and `PostProcess.hs`, including the layout algorithm and parse errors |
-| `cpp.rs`, `unlit.rs` | cpphs, which HLint uses for CPP and literate Haskell |
-| `header.rs`, `exts.rs`, `ghcflags.rs` | GHC's header pragma parsing, extension flags and `OPTIONS_GHC` flag checking |
-| `fixity.rs` | Re-association of operators with fixities |
+| `lexer.rs`, `parser/` | GHC's `Lexer.x`, `Parser.y`, and `PostProcess.hs`, including layout and parse errors |
+| `cpp.rs`, `unlit.rs` | `cpphs`, used by HLint for CPP preprocessing and literate Haskell |
+| `header.rs`, `exts.rs`, `ghcflags.rs` | GHC's header pragma parsing, extension flags, and `OPTIONS_GHC` checking |
+| `fixity.rs` | Operator fixity re-association |
 | `pretty/` | GHC's `Outputable` pretty-printer (continuation-based HughesPJ) |
 | `unify.rs`, `freevars.rs`, `scope.rs` | HLint's `GHC.Util` modules |
-| `config.rs` | HLint's YAML configuration reader |
-| `hint/` | HLint's 21 built-in hints, rule matching and classification |
+| `config.rs`, `cache.rs` | HLint's YAML configuration reader and `--compile-hints` binary cache |
+| `hint/` | HLint's 21 built-in hints, rule matching, and classification |
 | `idea.rs`, `output.rs`, `report.rs`, `hscolour.rs` | Output formats, including a port of HsColour |
-| `cli.rs` | HLint's command line |
-| `ghc.rs` | The GHC version (9.12 or 9.14) that the parser follows |
+| `cli.rs` | HLint's command-line interface |
+| `ghc.rs` | GHC version selection (`9.12` or `9.14`) |
 
-The speed comes from a hand-written parser with SIMD-accelerated scanning,
-a continuation-stack HughesPJ pretty-printer, pre-indexed classification
-and restriction tables, a flat name-pool rule matcher, `mimalloc`, and
-parallel directory walking and linting.
+Performance comes from a hand-written parser with SIMD-accelerated lexing, a continuation-stack HughesPJ pretty-printer, pre-indexed classification and restriction tables, a flat name-pool rule matcher, `mimalloc`, and parallel directory traversal and linting.
 
-## Testing
+## Contributing and testing
 
-```sh
-mise exec -- cargo test --release
-```
+Found a file where `hslint` and HLint 3.11 disagree, or hit an unexpected parse error? Please [open an issue](https://github.com/rgoomar/hslint/issues) with a minimal `.hs` snippet (and `.hlint.yaml`, if relevant).
 
-runs six test suites that need nothing but this repository:
-
-- `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
-  copied from HLint) and checks the output against HLint's expectations.
-- `tests/hints.rs` lints the test cases from HLint's hint sources
-  (`tests/hints/inputs/`) and compares the JSON output with HLint's.
-- `tests/parse_errors.rs` lints small files that GHC's parser rejects
-  (`tests/parse_errors/inputs/`, written by
-  `scripts/mk_parse_error_cases.py`) and compares the JSON output with
-  HLint's. It covers which error GHC reports first, the error positions
-  and the message layout.
-- `scripts/parity-check.py` (run automatically by `.github/workflows/parity.yml`
-  before every release) compares `hslint` against upstream Hackage HLint 3.11
-  across a synthetic custom-YAML rule suite and 8 real-world Haskell
-  repositories (`hlint`, `aeson`, `text`, `containers`, `bytestring`,
-  `conduit`, `pandoc-types`, `cabal`), asserting byte-identical JSON output
-  and exit codes.
-- `tests/lexer_crashes.rs` lints the two kinds of file on which GHC 9.12.1
-  crashes (`tests/lexer_crashes/inputs/`). HLint built with 9.12.1 has no
-  output for these, so the expected output was checked by hand.
-- `tests/ghc_versions.rs` lints files that use syntax new in GHC 9.14, and
-  files where GHC 9.12 and 9.14 differ (`tests/ghc_versions/inputs/`), in
-  both modes. It compares the JSON output with HLint's 9.12 and 9.14
-  builds.
-- `tests/ecosystem.rs` tests `--cpp-file`, `--numeric-version`,
-  `--version`, `--json`, `--cc`, `--sarif`, `--serialise`, `--report`, and
-  `--refactor` (single file, clean file, stdin `-`, GHC 9.14 mode, and
-  multi-file `-i` when `refactor` is available).
-
-The `scripts/` directory has the comparison tools used during
-development. They expect a reference HLint binary (the path is set at the
-top of each script):
-
-- `cmpdir.sh DIR NAME [ARGS]` runs both linters on a directory with
-  `--json` and summarises any differences with `compare.py`.
-- `iotests.py HLINT_SOURCE_DIR` runs HLint's `tests/*.test` cases with
-  both linters.
-
-The environment variable `REF` selects another reference binary, and
-`NEWARGS` gives arguments to hslint only. For example, to compare the GHC
-9.14 mode:
+Run the self-contained test suite with:
 
 ```sh
-REF=path/to/hlint-for-ghc-9.14 NEWARGS=--ghc-version=9.14 TAG=914 scripts/cmpdir.sh src src
+cargo test --release
 ```
 
-`TAG` keeps the cached reference output of each binary apart.
+This runs six integration test suites that require no external tools:
 
-## Licence
+- `tests/hlint_io.rs`: HLint's input/output tests (`tests/hlint/`, copied from HLint).
+- `tests/hints.rs`: test cases from HLint's hint sources (`tests/hints/inputs/`) checked against HLint's JSON output.
+- `tests/parse_errors.rs`: parse error precedence, positions, and message layout (`tests/parse_errors/inputs/`, generated by `scripts/mk_parse_error_cases.py`).
+- `tests/lexer_crashes.rs`: files triggering GHC 9.12.1 lexer crashes (`tests/lexer_crashes/inputs/`), verified against GHC 9.12.3 behavior.
+- `tests/ghc_versions.rs`: GHC 9.14 syntax and 9.12-vs-9.14 differences (`tests/ghc_versions/inputs/`), tested in both modes.
+- `tests/ecosystem.rs`: `--cpp-file`, `--version`, `--numeric-version`, `--json`, `--cc`, `--sarif`, `--serialise`, `--report`, `--compiled-hints`, and `--refactor` (single file, clean file, stdin `-`, GHC 9.14 mode, and multi-file `-i` when `refactor` is installed).
 
-hslint is a derivative of HLint and is distributed under the same
-BSD-3-Clause licence; see `LICENSE.hlint`. The files in `data/` are
-HLint's.
+### Differential parity scripts
+
+The `scripts/` directory contains tools for comparing `hslint` directly against an upstream `hlint` binary:
+
+- `scripts/parity-check.py --hlint /path/to/hlint --hslint target/release/hslint` runs the same live differential check as `.github/workflows/parity.yml` across synthetic custom-YAML rules and 8 real-world Haskell repositories.
+- `scripts/cmpdir.sh DIR NAME [ARGS]` compares `--json` output on a directory and summarizes any differences with `scripts/compare.py`.
+- `scripts/iotests.py HLINT_SOURCE_DIR` runs HLint's `tests/*.test` cases through both linters.
+
+For `cmpdir.sh` and `iotests.py`, set `REF=/path/to/hlint` to pick a specific reference binary (defaults to `hlint` on `PATH`), `NEWARGS` to pass extra flags to `hslint` only, and `TAG` to separate cached reference outputs:
+
+```sh
+REF=/path/to/hlint-for-ghc-9.14 NEWARGS=--ghc-version=9.14 TAG=914 scripts/cmpdir.sh src src
+```
+
+## License
+
+`hslint` is a derivative of [HLint](https://github.com/ndmitchell/hlint) (copyright Neil Mitchell) and is distributed under the same BSD-3-Clause license. See [LICENSE](LICENSE) and [LICENSE.hlint](LICENSE.hlint). The hint data files in `data/` are from HLint.

@@ -2,8 +2,13 @@
 name = "hslint"
 version = "0.2.0"
 edition = "2024"
-description = "A fast Rust port of HLint, the Haskell linter"
+rust-version = "1.100.1"
+description = "A fast Rust drop-in replacement for HLint, the Haskell linter"
+readme = "README.md"
+repository = "https://github.com/rgoomar/hslint"
 license = "BSD-3-Clause"
+keywords = ["haskell", "hlint", "linter", "static-analysis"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "hslint"

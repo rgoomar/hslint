@@ -1,5 +1,5 @@
 //! Small files that GHC's parser rejects, or that only just parse, checked
-//! against HLint 3.10's JSON output for them (`tests/parse_errors/expected.json`).
+//! against HLint 3.11's JSON output for them (`tests/parse_errors/expected.json`).
 //! They cover the order in which GHC reports errors, its message layout and
 //! the error positions.
 
