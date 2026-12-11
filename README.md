@@ -41,29 +41,29 @@ curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh
 
 ## Benchmarks
 
-Wall-clock times on an Apple M5 Max (18 cores) comparing three linters: the upstream HLint 3.11 release from Hackage, the [rgoomar fork](https://github.com/rgoomar/hlint) (an optimized Haskell fork of HLint 3.11), and `hslint` (standard release build and Profile-Guided Optimization build). Most times are the median of three runs; runs taking over 40 seconds were run once.
+Wall-clock times on an Apple M5 Max (18 cores) comparing the upstream HLint 3.11 release from Hackage with `hslint` (standard release build and Profile-Guided Optimization build). Most times are the median of three runs; runs taking over 40 seconds were run once.
 
-| Codebase | Files | HLint 3.11 | rgoomar fork | hslint | hslint (PGO) | vs HLint 3.11 | vs fork |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| GHC `compiler/`, `-j1` | 863 | 169 s | 18.5 s | 0.92 s | 0.85 s | 199x | 22x |
-| GHC `compiler/`, `-j10` | 863 | 29.2 s | 3.5 s | 0.20 s | 0.18 s | 162x | 19x |
-| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 77 s | 0.69 s | 0.59 s | 285x | 131x |
-| Production codebase, `-j10` | 46,321 | 584 s | 48 s | 1.66 s | 1.59 s | 367x | 30x |
-| Production codebase, default threads (2) | 46,321 | | 64 s | 1.28 s | 1.18 s | | 54x |
+| Codebase | Files | HLint 3.11 | hslint | hslint (PGO) | vs HLint 3.11 |
+|---|---:|---:|---:|---:|---:|
+| GHC `compiler/`, `-j1` | 863 | 169 s | 0.92 s | 0.85 s | 199x |
+| GHC `compiler/`, `-j10` | 863 | 29.2 s | 0.20 s | 0.18 s | 162x |
+| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 0.69 s | 0.59 s | 285x |
+| Production codebase, `-j10` | 46,321 | 584 s | 1.66 s | 1.59 s | 367x |
+| Production codebase, default threads (2) | 46,321 | | 1.28 s | 1.18 s | |
 
-(1) Excludes 25 files that stop upstream HLint 3.11 with an exception (19 non-UTF-8 files and 6 files reaching an `#error` directive). Both the fork and `hslint` report these as parse errors instead of crashing.
+(1) Excludes 25 files that stop upstream HLint 3.11 with an exception (19 non-UTF-8 files and 6 files reaching an `#error` directive). `hslint` reports these as parse errors instead of crashing.
 
-(2) The fork and `hslint` default to one thread per processor. Upstream HLint 3.11 defaults to one thread (`-j1`).
+(2) `hslint` defaults to one thread per processor. Upstream HLint 3.11 defaults to one thread (`-j1`).
 
 Peak memory usage at `-j10`:
 
-| Codebase | HLint 3.11 | rgoomar fork | hslint |
-|---|---:|---:|---:|
-| GHC `compiler/`, `-j10` | 2,528 MB | 1,004 MB | 226 MB |
-| GHC `testsuite/`, `-j10` | 3,830 MB | 1,463 MB | 472 MB |
-| Production codebase, `-j10` | 2,444 MB | 1,359 MB | 197 MB |
+| Codebase | HLint 3.11 | hslint |
+|---|---:|---:|
+| GHC `compiler/`, `-j10` | 2,528 MB | 226 MB |
+| GHC `testsuite/`, `-j10` | 3,830 MB | 472 MB |
+| Production codebase, `-j10` | 2,444 MB | 197 MB |
 
-*Methodology: HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser` 9.12.3.20251228). The rgoomar fork was the Nix build (GHC 9.10.1, `ghc-lib-parser` 9.12.1.20250105) run without its wrapper script. `hslint` was measured with `cargo build --release` and with `scripts/build-pgo.sh`; speedups are for the PGO build. The production codebase was linted with its own `.hlint.yaml` and 40 extra hint files.*
+*Methodology: HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser` 9.12.3.20251228). `hslint` was measured with `cargo build --release` and with `scripts/build-pgo.sh`; speedups are for the PGO build. The production codebase was linted with its own `.hlint.yaml` and 40 extra hint files.*
 
 ## Installation
 
@@ -291,6 +291,8 @@ All output formats and modes match HLint identically: plain and colored text, `-
 - **Deeply nested parse errors**: GHC shortens very deeply nested expressions in some parse error messages to `...`, while `hslint` prints them in full (seen in roughly 1 in 10,000 fuzzed files).
 
 ## How it works
+
+`hslint` started as a Rust port of the [rgoomar fork](https://github.com/rgoomar/hlint), an optimized Haskell fork of HLint 3.11. It now targets the upstream HLint 3.11 release from Hackage.
 
 `hslint` is a faithful port of HLint and the parts of GHC's front end that HLint depends on. Matching HLint byte-for-byte requires reproducing GHC's parse trees, source spans, and pretty-printer, so each module tracks its Haskell counterpart closely:
 
