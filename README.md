@@ -310,7 +310,7 @@ All output formats and modes match HLint identically: plain and colored text, `-
 | `cli.rs` | HLint's command-line interface |
 | `ghc.rs` | GHC version selection (`9.12` or `9.14`) |
 
-Performance comes from a hand-written parser with SIMD-accelerated lexing, a continuation-stack HughesPJ pretty-printer, pre-indexed classification and restriction tables, a flat name-pool rule matcher, `mimalloc`, and parallel directory traversal and linting.
+Performance comes from a recursive-descent parser with SIMD-accelerated lexing, a continuation-stack HughesPJ pretty-printer, pre-indexed classification and restriction tables, a flat name-pool rule matcher, `mimalloc`, and parallel directory traversal and linting.
 
 ## Contributing and testing
 
