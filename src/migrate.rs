@@ -650,3 +650,245 @@ fn apply_inline_cuts(line: &str, cuts: &[(usize, usize)]) -> String {
 fn format_hints(hints: &[String]) -> String {
     hints.iter().map(|h| crate::pretty::ppr::show_string(h)).collect::<Vec<_>>().join(", ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{parse_args, parse_flags, read_all_settings};
+    use crate::hint::apply_hints;
+    use crate::span::Loc;
+    use std::sync::OnceLock;
+
+    fn default_flags_and_hints() -> &'static (ParseFlags, Hints) {
+        static CACHE: OnceLock<(ParseFlags, Hints)> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let cmd = parse_args(&[]).expect("default args");
+            let (cmd, settings) = read_all_settings(&[], cmd).expect("default settings");
+            let flags = parse_flags(&cmd, &settings).expect("default flags");
+            let hints = Hints::new(&settings);
+            (flags, hints)
+        })
+    }
+
+    fn lint_active(flags: &ParseFlags, hints: &Hints, file: &str, src: &str) -> Vec<(String, i64)> {
+        let m = parse_module_ex(flags, file, src).expect("migrated source must parse");
+        apply_hints(hints, &m)
+            .into_iter()
+            .filter(|i| i.severity != Severity::Ignore)
+            .map(|i| (i.hint, i.span.sl))
+            .collect()
+    }
+
+    #[test]
+    fn migrate_mode_parse_accepts_prefixes_and_rejects_unknown() {
+        assert_eq!(MigrateMode::parse(""), Ok(MigrateMode::Write));
+        assert_eq!(MigrateMode::parse("write"), Ok(MigrateMode::Write));
+        assert_eq!(MigrateMode::parse("W"), Ok(MigrateMode::Write));
+        assert_eq!(MigrateMode::parse("stdout"), Ok(MigrateMode::Stdout));
+        assert_eq!(MigrateMode::parse("s"), Ok(MigrateMode::Stdout));
+        assert_eq!(MigrateMode::parse("dry-run"), Ok(MigrateMode::DryRun));
+        assert_eq!(MigrateMode::parse("d"), Ok(MigrateMode::DryRun));
+        assert_eq!(MigrateMode::parse("check"), Ok(MigrateMode::DryRun));
+        assert_eq!(MigrateMode::parse("C"), Ok(MigrateMode::DryRun));
+        assert!(MigrateMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn helper_split_lines_col_to_byte_indent_and_inline_cuts() {
+        assert_eq!(split_lines("a\nb\n"), (vec!["a", "b"], "\n", true));
+        assert_eq!(split_lines("a\nb"), (vec!["a", "b"], "\n", false));
+        assert_eq!(split_lines("a\r\nb\r\n"), (vec!["a", "b"], "\r\n", true));
+        assert_eq!(split_lines(""), (vec![""], "\n", false));
+
+        // Tab at col 1 advances to col 9 (GHC 8-column stops).
+        assert_eq!(col_to_byte("\tfoo", 1), 0);
+        assert_eq!(col_to_byte("\tfoo", 9), 1);
+        assert_eq!(col_to_byte("λx", 2), "λ".len());
+
+        assert_eq!(indent_width("  foo", false), 2);
+        assert_eq!(indent_width("\tfoo", false), 8);
+        assert_eq!(indent_width(">   foo", true), 3);
+
+        assert_eq!(apply_inline_cuts("{-# HLINT ignore foo #-};foo = 1", &[(0, 24)]), "foo = 1");
+        assert_eq!(apply_inline_cuts("foo = 1 {-# HLINT ignore foo #-}", &[(8, 32)]), "foo = 1");
+    }
+
+    #[test]
+    fn migrate_source_noop_when_no_pragmas_and_errors_on_parse_failure() {
+        let (flags, hints) = default_flags_and_hints();
+        let src = "module Test where\nfoo xs = length xs == 0\n";
+        let res = migrate_source(flags, hints, "Test.hs", src).expect("migrate");
+        assert!(!res.changed);
+        assert_eq!(res.output, src);
+        assert_eq!(res.removed_pragmas, 0);
+        assert_eq!(res.kept_pragmas, 0);
+        assert_eq!(res.inserted_lines, 0);
+
+        let bad = "module Test where\nfoo = (\n";
+        assert!(migrate_source(flags, hints, "Bad.hs", bad).is_err());
+    }
+
+    #[test]
+    fn migrate_source_exact_counts_for_single_stale_and_block() {
+        let (flags, hints) = default_flags_and_hints();
+
+        // Single pragma -> 1 inline ignore
+        let res1 = migrate_source(flags, hints, "T.hs", "{-# HLINT ignore \"Use null\" #-}\nmodule T where\nf xs = length xs == 0\n").expect("ok");
+        assert!(res1.changed);
+        assert_eq!(res1.removed_pragmas, 1);
+        assert_eq!(res1.kept_pragmas, 0);
+        assert_eq!(res1.inserted_lines, 1);
+        assert!(lint_active(flags, hints, "T.hs", &res1.output).is_empty());
+
+        // Stale pragma -> 0 inline ignores
+        let res2 = migrate_source(flags, hints, "T.hs", "{-# HLINT ignore \"Use null\" #-}\nmodule T where\nf = 1\n").expect("ok");
+        assert!(res2.changed);
+        assert_eq!(res2.removed_pragmas, 1);
+        assert_eq!(res2.inserted_lines, 0);
+        assert_eq!(res2.output, "module T where\nf = 1\n");
+
+        // Multi-hint merged block: 3 lines each with 2 hints -> 1 merged block (2 inserted lines)
+        let src3 = "\
+{-# HLINT ignore #-}
+module T where
+a xs = (length xs == 0)
+b xs = (length xs == 0)
+c xs = (length xs == 0)
+";
+        let res3 = migrate_source(flags, hints, "T.hs", src3).expect("ok");
+        assert_eq!(res3.removed_pragmas, 1);
+        assert_eq!(res3.inserted_lines, 2, "output:\n{}", res3.output);
+        assert!(
+            res3.output.contains("-- hslint-disable \"Redundant bracket\", \"Use null\""),
+            "expected merged disable line:\n{}",
+            res3.output
+        );
+        assert!(
+            res3.output.contains("-- hslint-enable \"Redundant bracket\", \"Use null\""),
+            "expected merged enable line:\n{}",
+            res3.output
+        );
+        assert!(lint_active(flags, hints, "T.hs", &res3.output).is_empty());
+    }
+
+    #[test]
+    fn migrate_source_preserves_no_trailing_newline_and_collapses_duplicate_blank_lines() {
+        let (flags, hints) = default_flags_and_hints();
+
+        // File without trailing newline
+        let no_nl = "{-# HLINT ignore \"Use null\" #-}\nmodule T where\nf xs = length xs == 0";
+        let res = migrate_source(flags, hints, "T.hs", no_nl).expect("ok");
+        assert!(!res.output.ends_with('\n'), "should preserve absent trailing newline: {:?}", res.output);
+        assert_eq!(res.output, "module T where\n-- hslint-ignore-next-line \"Use null\"\nf xs = length xs == 0");
+
+        // Pragma surrounded by blank lines should not leave a double blank line
+        let blanks = "module T where\n\n{-# HLINT ignore \"Use null\" #-}\n\nf xs = length xs == 0\n";
+        let res2 = migrate_source(flags, hints, "T.hs", blanks).expect("ok");
+        assert!(!res2.output.contains("\n\n\n"), "should not leave double blank line:\n{:?}", res2.output);
+        assert!(lint_active(flags, hints, "T.hs", &res2.output).is_empty());
+    }
+
+    #[test]
+    fn migrate_source_handles_multiline_pragmas_and_tabs() {
+        let (flags, hints) = default_flags_and_hints();
+
+        let multiline = "{-# HLINT ignore\n    \"Use null\" #-}\nmodule T where\nf xs = do\n\tprint (length xs == 0)\n";
+        let res = migrate_source(flags, hints, "T.hs", multiline).expect("ok");
+        assert_eq!(res.removed_pragmas, 1);
+        assert_eq!(res.inserted_lines, 1);
+        assert!(!res.output.contains("HLINT"), "multiline pragma should be fully removed:\n{}", res.output);
+        assert!(res.output.contains("\t-- hslint-ignore-next-line \"Use null\"\n\tprint (length xs == 0)"), "tab indent preserved:\n{}", res.output);
+        assert!(lint_active(flags, hints, "T.hs", &res.output).is_empty());
+    }
+
+    #[test]
+    fn migrate_source_block_respects_layout_scope_and_threshold() {
+        let (flags, hints) = default_flags_and_hints();
+
+        // Two occurrences (< BLOCK_MIN_LINES=3) stay per-line
+        let two = "{-# HLINT ignore \"Use null\" #-}\nmodule T where\na xs = length xs == 0\nb xs = length xs == 0\n";
+        let res_two = migrate_source(flags, hints, "T.hs", two).expect("ok");
+        assert!(!res_two.output.contains("hslint-disable"), "2 occurrences should not form a block:\n{}", res_two.output);
+        assert_eq!(res_two.inserted_lines, 2);
+
+        // Indented lines separated by a shallower top-level decl must NOT merge into one block
+        let cross_scope = "\
+{-# HLINT ignore \"Use null\" #-}
+module T where
+f xs = do
+  print (length xs == 0)
+  print (length xs == 0)
+g xs = do
+  print (length xs == 0)
+";
+        let res_cross = migrate_source(flags, hints, "T.hs", cross_scope).expect("ok");
+        assert!(!res_cross.output.contains("hslint-disable"), "must not bridge across shallower top-level decl `g`:\n{}", res_cross.output);
+        assert_eq!(res_cross.inserted_lines, 3);
+        assert!(lint_active(flags, hints, "T.hs", &res_cross.output).is_empty());
+    }
+
+    #[test]
+    fn migrate_source_haddock_edge_cases() {
+        let (flags, hints) = default_flags_and_hints();
+
+        // `-- ^` documents the PREVIOUS item, so the next declaration is NOT preceded by next-decl Haddock
+        let prev_doc = "\
+{-# HLINT ignore \"Use null\" #-}
+module T where
+data R = R
+  { rA :: Int
+  -- ^ doc for rA
+  , rB :: Int
+  }
+foo xs = length xs == 0
+";
+        let res_prev = migrate_source(flags, hints, "T.hs", prev_doc).expect("ok");
+        assert!(res_prev.output.contains("-- hslint-ignore-next-line \"Use null\"\nfoo xs"), "output:\n{}", res_prev.output);
+
+        // Multi-line block Haddock `{- | ... -}` directly above a declaration
+        let block_haddock = "\
+{-# HLINT ignore \"Use null\" #-}
+module T where
+{- | Multi-line
+   block Haddock
+-}
+foo xs = length xs == 0
+";
+        let res_bh = migrate_source(flags, hints, "T.hs", block_haddock).expect("ok");
+        assert!(
+            res_bh.output.contains("-}\nfoo xs = length xs == 0 -- hslint-ignore-line \"Use null\""),
+            "multi-line block Haddock should trigger trailing ignore:\n{}",
+            res_bh.output
+        );
+        assert!(lint_active(flags, hints, "T.hs", &res_bh.output).is_empty());
+
+        // Pragma sitting between Haddock doc and decl gets removed; Haddock is still detected above the removed line
+        let pragma_between = "\
+module T where
+-- | Doc for foo
+{-# HLINT ignore foo \"Use null\" #-}
+foo xs = length xs == 0
+";
+        let res_pb = migrate_source(flags, hints, "T.hs", pragma_between).expect("ok");
+        assert!(
+            res_pb.output.contains("-- | Doc for foo\nfoo xs = length xs == 0 -- hslint-ignore-line \"Use null\""),
+            "Haddock above removed pragma should still be preserved:\n{}",
+            res_pb.output
+        );
+        assert!(lint_active(flags, hints, "T.hs", &res_pb.output).is_empty());
+    }
+
+    #[test]
+    fn haddock_start_before_stops_at_inline_directive() {
+        let raw = vec!["-- | Doc", "-- hslint-ignore-next-line \"Eta reduce\"", "foo xs = length xs == 0"];
+        let removed = vec![false; 4];
+        let dir_comment = Comment {
+            kind: CommentKind::Line,
+            text: "-- hslint-ignore-next-line \"Eta reduce\"".to_string(),
+            span: Span::new(0, Loc::new(2, 1), Loc::new(2, 40)),
+            prior_tok: Span::default(),
+        };
+        let cs = vec![&dir_comment];
+        assert_eq!(haddock_start_before(3, &raw, &removed, false, &cs), None);
+    }
+}

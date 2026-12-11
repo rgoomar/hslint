@@ -979,3 +979,71 @@ foo xs = length xs == 0 -- hslint: ignore \"Use null\"
     assert_eq!(code_s, 1);
     assert!(stdout_s.contains("\"severity\":\"Ignore\"") && stdout_s.contains("\"hint\":\"Use null\""), "stdout:\n{stdout_s}");
 }
+
+#[test]
+fn migrate_cli_error_cases_and_compiled_hints() {
+    let dir = temp_dir("migrate_cli_edges");
+    let bad = dir.join("Bad.hs");
+    let bad_src = "module Bad where\nfoo = (\n";
+    std::fs::write(&bad, bad_src).expect("write bad");
+
+    // Invalid mode argument rejected
+    let bad_mode = run_hslint(&["--migrate-ignores=bogus", &bad.to_string_lossy()], None);
+    assert_eq!(bad_mode.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_mode.stderr).contains("expected one of: write dry-run check stdout"));
+
+    // Parse error returns exit 1 and leaves file unmodified
+    let parse_err = run_hslint(&["--migrate-ignores", &bad.to_string_lossy()], None);
+    assert_eq!(parse_err.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&bad).expect("read bad"), bad_src);
+
+    // --migrate-ignores works with --compiled-hints
+    let cache = dir.join("hints.bin");
+    let comp = run_hslint(&["--compile-hints", &cache.to_string_lossy()], None);
+    assert_eq!(comp.status.code(), Some(0), "compile-hints stderr: {}", String::from_utf8_lossy(&comp.stderr));
+
+    let good = dir.join("Good.hs");
+    std::fs::write(&good, "{-# HLINT ignore \"Use null\" #-}\nmodule Good where\nf xs = length xs == 0\n").expect("write good");
+    let mig = run_hslint(&["--compiled-hints", &cache.to_string_lossy(), "--migrate-ignores=stdout", &good.to_string_lossy()], None);
+    assert_eq!(mig.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&mig.stderr));
+    let out = String::from_utf8_lossy(&mig.stdout);
+    assert!(out.contains("-- hslint-ignore-next-line \"Use null\""), "stdout:\n{out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrate_keeps_pragma_covering_cpp_included_file_hint() {
+    let dir = temp_dir("migrate_cpp_include");
+    let inc = dir.join("Included.inc");
+    std::fs::write(&inc, "incFn xs = length xs == 0\n").expect("write inc");
+
+    let main_hs = dir.join("Main.hs");
+    let src = "\
+{-# LANGUAGE CPP #-}
+{-# HLINT ignore \"Use null\" #-}
+{-# HLINT ignore \"Eta reduce\" #-}
+module Main where
+#include \"Included.inc\"
+localFn x = f x
+";
+    std::fs::write(&main_hs, src).expect("write main");
+
+    let out = run_hslint(&["--cpp-include", &dir.to_string_lossy(), "--migrate-ignores=stdout", &main_hs.to_string_lossy()], None);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let migrated = String::from_utf8_lossy(&out.stdout).into_owned();
+
+    // Pragma for "Use null" (triggered inside Included.inc) must be kept;
+    // pragma for "Eta reduce" (localFn in Main.hs) must be migrated.
+    assert!(migrated.contains("{-# HLINT ignore \"Use null\" #-}"), "pragma covering included file must be kept:\n{migrated}");
+    assert!(!migrated.contains("{-# HLINT ignore \"Eta reduce\" #-}"), "local pragma should be migrated:\n{migrated}");
+    assert!(migrated.contains("-- hslint-ignore-next-line \"Eta reduce\"\nlocalFn x = f x"), "migrated:\n{migrated}");
+
+    // Re-linting migrated Main.hs with the same include dir must produce 0 hints
+    let main_hs2 = dir.join("Main2.hs");
+    std::fs::write(&main_hs2, &migrated).expect("write main2");
+    let lint = run_hslint(&["--cpp-include", &dir.to_string_lossy(), &main_hs2.to_string_lossy()], None);
+    assert_eq!(lint.status.code(), Some(0), "stdout: {}\nstderr: {}", String::from_utf8_lossy(&lint.stdout), String::from_utf8_lossy(&lint.stderr));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
