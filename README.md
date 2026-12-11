@@ -327,6 +327,84 @@ Two environment variables help with profiling:
   error.
 - `HSLINT_HINT_TIMING=1` prints the time taken by each hint.
 
+## Inline ignores and migration
+
+Module- and declaration-level pragmas accept both `HLINT` and `HSLINT`
+(`{-# HLINT ignore ... #-}`, `{-# HSLINT ignore ... #-}`,
+`{- HLINT ignore ... -}`, `{- HSLINT ignore ... -}`, and
+`{-# ANN ... "HLint: ignore ..." #-}` / `"HSLint: ignore ..."`).
+
+In addition, hslint supports line-level and block-level ignore comments
+using the explicit `hslint` prefix. Files that do not use these directives
+remain byte-identical to HLint.
+
+### Line ignores
+
+Use `-- hslint: ignore` or hyphenated oxlint/eslint-style `-- hslint-ignore-next-line`
+(case-insensitive):
+
+```haskell
+-- Trailing comment ignores hints starting on the same line:
+foo xs = length xs == 0 -- hslint: ignore "Use null"
+bar xs = (length xs == 0) -- hslint: ignore "Use null", "Redundant bracket" -- optional reason
+baz xs = (length xs == 0) -- hslint-ignore-line
+
+-- Standalone comment ignores hints starting on the next line (stackable):
+-- hslint-ignore-next-line "Use null"
+-- hslint-ignore-next-line "Redundant bracket"
+qux xs = (length xs == 0)
+```
+
+Both `-- hslint: <directive>` and `-- hslint-<directive>` (with an optional
+trailing `:`) support `ignore`, `ignore-line`, `ignore-next-line`,
+`disable-line`, and `disable-next-line`, as well as block comment forms
+(`{- hslint: ... -}`, `{- hslint-ignore-next-line ... -}`,
+`{- HSLINT ignore-next-line ... -}`, `{-# HSLINT ignore-line ... #-}`).
+Single hint names may be unquoted (`-- hslint-ignore-next-line Use null`).
+
+### Ignore blocks
+
+Disable hints across a range of lines with `disable` and re-enable them with
+`enable` (an unclosed `disable` lasts until the end of the file):
+
+```haskell
+-- hslint-disable "Use null"
+foo xs = length xs == 0
+bar xs = length xs == 0
+-- hslint-enable "Use null"
+
+-- hslint: disable
+baz x = f x
+-- hslint: enable
+```
+
+Block comment forms (`{- HSLINT disable ... -}` / `{- HSLINT enable ... -}`,
+`{-# HSLINT disable ... #-}` / `{-# HSLINT enable ... #-}`, `{- hslint: ... -}`,
+and `{- hslint-disable ... -}`) work the same way.
+
+### Migrating module-level ignores
+
+`--migrate-ignores` converts module- and declaration-level `HLINT`/`HSLINT`
+and `ANN` ignore pragmas into inline `hslint` comments:
+
+- Emits `-- hslint-ignore-next-line "..."` above individual offending lines.
+- Preserves leading Haddock doc comments (`-- |` and `{- | ... -}`) by using a
+  trailing `-- hslint-ignore-line "..."` (or `{- hslint-ignore-line "..." -}`
+  when the line already has a trailing `--` comment).
+- Groups dense runs of 3 or more nearby occurrences of the same hint at the
+  same layout level (with no active un-ignored occurrence in between) into
+  `-- hslint-disable "..."` / `-- hslint-enable "..."` blocks.
+
+```sh
+hslint --migrate-ignores src            # rewrite files in place
+hslint --migrate-ignores=dry-run src    # report changes without modifying files (exit 1 if any)
+hslint --migrate-ignores=stdout Foo.hs  # print migrated source to stdout
+hslint --migrate-ignores - < Foo.hs     # migrate stdin to stdout
+```
+
+Non-ignore pragmas (`warn`, `suggest`, `error`) and pragmas suppressing hints
+without a placeable line span in the file are preserved.
+
 ## How it works
 
 hslint is a port of HLint and of the parts of GHC that HLint depends on.
@@ -344,6 +422,7 @@ pretty-printing, so each module follows its Haskell original closely:
 | `config.rs` | HLint's YAML configuration reader |
 | `hint/` | HLint's 21 built-in hints, rule matching and classification |
 | `idea.rs`, `output.rs`, `report.rs`, `hscolour.rs` | Output formats, including a port of HsColour |
+| `inline_ignore.rs`, `migrate.rs` | Line/block ignore directives and module-to-line ignore migration |
 | `cli.rs` | HLint's command line |
 | `ghc.rs` | The GHC version (9.12 or 9.14) that the parser follows |
 
@@ -358,7 +437,7 @@ parallel directory walking and linting.
 mise exec -- cargo test --release
 ```
 
-runs six test suites that need nothing but this repository:
+runs seven test suites that need nothing but this repository:
 
 - `tests/hlint_io.rs` runs HLint's input/output tests (`tests/hlint/`,
   copied from HLint) and checks the output against HLint's expectations.
@@ -386,6 +465,10 @@ runs six test suites that need nothing but this repository:
   `--version`, `--json`, `--cc`, `--sarif`, `--serialise`, `--report`, and
   `--refactor` (single file, clean file, stdin `-`, GHC 9.14 mode, and
   multi-file `-i` when `refactor` is available).
+- `tests/inline_ignores.rs` tests line ignores, block `disable`/`enable`
+  directives, error reporting on malformed directives, `--show` and `--json`
+  interaction, and `--migrate-ignores` (`write`, `dry-run`, `stdout`, stdin,
+  and `.lhs`).
 
 The `scripts/` directory has the comparison tools used during
 development. They expect a reference HLint binary (the path is set at the

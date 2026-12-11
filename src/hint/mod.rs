@@ -566,7 +566,6 @@ pub fn mod_name(m: &Module) -> String {
 
 /// Apply all hints to one module: `applyHintsReal` for a single module.
 pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
-    let scope = Scope::create(&m.module.imports);
     let mut local_cls = Vec::new();
     for d in &m.module.decls {
         if let Decl::Ann(a) = &d.node {
@@ -580,8 +579,16 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
             local_cls.extend(read_comment(m, c));
         }
     }
+    apply_hints_with_local_cls(hints, m, &local_cls)
+}
+
+/// Apply all hints to one module using an explicit set of module/declaration-level
+/// local classifiers (plus inline line/block ignore directives in `m`).
+pub fn apply_hints_with_local_cls(hints: &Hints, m: &ModuleEx, local_cls: &[Classify]) -> Vec<Idea> {
+    let scope = Scope::create(&m.module.imports);
     let name = mod_name(&m.module);
-    let mod_cls = hints.classifiers.for_module(&name, &local_cls);
+    let inline_ignores = crate::inline_ignore::InlineIgnores::from_module(m);
+    let mod_cls = hints.classifiers.for_module(&name, local_cls);
     let ctx = Ctx {
         scope: &scope,
         m,
@@ -614,8 +621,9 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
         }
     }
     module_ideas = merge_ideas(module_ideas, decl_ideas);
+    let directive_errors = inline_ignores.error_ideas(m, &name);
     if module_ideas.is_empty() {
-        return module_ideas;
+        return directive_errors;
     }
     let unsound = unsound_hints(m);
     // `removeRequiresExtensionNotes` looks only at the module's comments
@@ -623,7 +631,8 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
         let (mc, _) = crate::pragmas::mod_and_first_decl_comments(m);
         crate::pragmas::language_pragmas(&crate::pragmas::pragmas(&mc)).into_iter().flat_map(|(_, xs)| xs).collect()
     };
-    module_ideas
+    let has_inline = !inline_ignores.is_empty();
+    let classified: Vec<Idea> = module_ideas
         .into_iter()
         .filter(|i| !unsound.contains(&i.hint.as_str()))
         .map(|mut i| {
@@ -632,9 +641,17 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
                 _ => true,
             });
             i.severity = mod_cls.classify_severity(i.severity, &i.hint, &i.decl);
+            if has_inline && i.severity != Severity::Ignore && inline_ignores.is_ignored(&i.span, &i.hint) {
+                i.severity = Severity::Ignore;
+            }
             i
         })
-        .collect()
+        .collect();
+    if directive_errors.is_empty() {
+        classified
+    } else {
+        merge_ideas(classified, directive_errors)
+    }
 }
 
 fn unsound_hints(m: &ModuleEx) -> Vec<&'static str> {
@@ -849,7 +866,7 @@ fn star_match(p: &[u8], s: &[u8]) -> bool {
 // ---------------------------------------------------------------------
 // Classification from the source (Config.Haskell)
 
-fn read_pragma(a: &AnnDecl) -> Option<Classify> {
+pub(crate) fn read_pragma(a: &AnnDecl) -> Option<Classify> {
     let name = match &a.provenance {
         AnnProvenance::Value(n) | AnnProvenance::Type(n) => n.node.occ.to_string(),
         AnnProvenance::Module => String::new(),
@@ -857,8 +874,16 @@ fn read_pragma(a: &AnnDecl) -> Option<Classify> {
     fn f(e: &LExpr, name: &str) -> Option<Classify> {
         match &e.node {
             Expr::Lit(Lit::String(_, s)) | Expr::OverLit(OverLit { val: OverLitVal::IsString(_, s) }) => {
-                if s.to_lowercase().starts_with("hlint:") {
-                    let rest = s.chars().skip(6).collect::<String>();
+                let lower = s.to_lowercase();
+                let prefix_len = if lower.starts_with("hlint:") {
+                    Some(6)
+                } else if lower.starts_with("hslint:") {
+                    Some(7)
+                } else {
+                    None
+                };
+                if let Some(n) = prefix_len {
+                    let rest = s.chars().skip(n).collect::<String>();
                     let rest = rest.trim_start();
                     let (a, b) = match rest.find(char::is_whitespace) {
                         Some(i) => (&rest[..i], &rest[i..]),
@@ -890,8 +915,8 @@ pub fn comment_text(c: &crate::lexer::Comment) -> &str {
     s.strip_suffix("-}").unwrap_or(s)
 }
 
-fn read_comment(m: &ModuleEx, c: &crate::lexer::Comment) -> Vec<Classify> {
-    if c.kind != crate::lexer::CommentKind::Block {
+pub(crate) fn read_comment(m: &ModuleEx, c: &crate::lexer::Comment) -> Vec<Classify> {
+    if c.kind != crate::lexer::CommentKind::Block || crate::inline_ignore::is_inline_directive_comment(c) {
         return vec![];
     }
     let x = comment_text(c);
@@ -900,16 +925,20 @@ fn read_comment(m: &ModuleEx, c: &crate::lexer::Comment) -> Vec<Classify> {
         None => (false, x),
     };
     let x = x.trim();
-    let (hlint, x) = word1(x);
-    if hlint.to_lowercase() != "hlint" {
+    let (tool, x) = word1(x);
+    let tool_lower = tool.to_lowercase();
+    if tool_lower != "hlint" && tool_lower != "hslint" {
         return vec![];
     }
+    let label = if tool_lower == "hslint" { "HSLINT" } else { "HLINT" };
     let bad = || -> ! {
         let h = if hash { "#" } else { "" };
         eprintln!(
-            "{}: Error while reading hint file, bad HLINT pragma, expected:\n    {{-{} HLINT <severity> <identifier> \"Hint name\" {}-}}\n{}",
+            "{}: Error while reading hint file, bad {} pragma, expected:\n    {{-{} {} <severity> <identifier> \"Hint name\" {}-}}\n{}",
             crate::idea::show_src_span(&m.ispan(c.span)),
+            label,
             h,
+            label,
             h,
             c.text
         );
