@@ -18,7 +18,7 @@
       mkHslint = pkgs:
         pkgs.rustPlatform.buildRustPackage {
           pname = "hslint";
-          version = "0.3.0";
+          version = "0.3.1";
           src = pkgs.lib.cleanSourceWith {
             src = self;
             filter = path: type:

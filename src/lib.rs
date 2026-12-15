@@ -1,3 +1,10 @@
+//! A fast Rust drop-in replacement for [HLint](https://github.com/ndmitchell/hlint),
+//! the Haskell linter.
+//!
+//! `hslint` is primarily distributed as a command-line binary (`cargo install hslint`).
+//! The library modules exported here are internal implementation details and are not
+//! covered by semantic versioning guarantees.
+
 pub mod annotate;
 pub mod ast;
 pub mod cache;
