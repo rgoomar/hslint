@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.0)"
         required: true
 
 permissions:
@@ -59,6 +59,9 @@ jobs:
     needs: [build, parity]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -68,7 +71,43 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create GitHub Release
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          changelog = pathlib.Path("CHANGELOG.md")
+          out_path = pathlib.Path("release-notes.md")
+          has_notes = False
+
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"^## \[?v?{re.escape(ver)}\]?(?:\s*\([^)]*\))?[ \t]*\n(.*?)(?=^## |\Z)"
+              match = re.search(pattern, text, re.MULTILINE | re.DOTALL)
+              if match:
+                  body = match.group(1).strip()
+                  if body:
+                      out_path.write_text(body + "\n", encoding="utf-8")
+                      has_notes = True
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_notes={'true' if has_notes else 'false'}\n")
+          PY
+      - name: Create GitHub Release (with release notes)
+        if: steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: dist/*
+          body_path: release-notes.md
+          generate_release_notes: false
+      - name: Create GitHub Release (auto-generated notes)
+        if: steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
