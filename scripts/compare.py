@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare hslint-rs JSON output with reference HLint JSON output."""
+"""Compare hslint JSON output with reference HLint JSON output."""
 import json, sys, collections
 
 def load(p):

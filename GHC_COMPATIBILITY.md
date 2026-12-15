@@ -11,7 +11,7 @@ select GHC 9.14, and what changes when you do.
 | 9.12 | Supported. The default parser is a port of GHC 9.12.1's. | Supported. It parses with GHC 9.12.1's parser. |
 | 9.14 | Supported with `--ghc-version=9.14`, which selects a port of GHC 9.14.1's parser. | Not supported. Syntax new in GHC 9.14 is a parse error, and HLint 3.11 cannot be built with GHC 9.14 ([hlint#1672](https://github.com/ndmitchell/hlint/issues/1672)). |
 
-To lint a GHC 9.14 code base, add the option to the command line:
+To lint a GHC 9.14 codebase, add the option to the command line:
 
 ```sh
 hslint src --ghc-version=9.14
@@ -104,7 +104,7 @@ hslint src '--cpp-define=MIN_VERSION_base(a,b,c)=1'
 
 GHC 9.12.1's parser reads code written for GHC 9.10, and the GHC 9.12
 release notes list new syntax but no removed syntax. The 46,321-file
-production code base that hslint is tested on is built with GHC 9.10.1,
+production codebase that hslint is tested on is built with GHC 9.10.1,
 and none of its files fails to parse because of the GHC version. (Its one
 parse error comes from its configuration, which turns off
 `ForeignFunctionInterface`.)
@@ -154,7 +154,7 @@ reaches a point where GHC 9.12.1 crashes, hslint reads that file again
 with GHC 9.12.3's rules, which include the fix for tabs in string gaps.
 Files that HLint 3.11 can lint give the same result as before. GHC's tests
 `parser/should_run/T25609.hs` and `parser/should_run/T25937.hs` show both
-crashes, and `tests/lexer_crashes/` checks the behaviour.
+crashes, and `tests/lexer_crashes/` checks the behavior.
 
 ## GHC 9.14
 
@@ -211,9 +211,9 @@ HLint's port to it:
   `splice` or `quote`, and HLint's import hints ignore the level, as in
   HLint's port.
 
-Hints otherwise behave as in 9.12 mode. Where the port changes behaviour
+Hints otherwise behave as in 9.12 mode. Where the port changes behavior
 only by accident (for example, it inverts the "decreases laziness" note
-of "Use newtype instead of data"), hslint keeps HLint 3.11's behaviour.
+of "Use newtype instead of data"), hslint keeps HLint 3.11's behavior.
 
 ### How it is checked
 
@@ -223,7 +223,7 @@ requests ([hlint#1673](https://github.com/ndmitchell/hlint/pull/1673) and
 9.14 mode is checked against a reference built for this purpose:
 
 - the rgoomar fork of HLint 3.11, with hlint#1713 merged in;
-- the conflicts resolved to keep the fork's hint behaviour, and two
+- the conflicts resolved to keep the fork's hint behavior, and two
   accidental changes in the pull request undone (the inverted "decreases
   laziness" note, and type arguments counted as constructor arguments in
   "Use record patterns");
@@ -236,7 +236,7 @@ output to that reference:
 - All of GHC's source tree: `compiler/`, `libraries/`, `utils/`,
   `hadrian/`, `nofib/` and `testsuite/`. The checkout is newer than GHC
   9.14, so its testsuite has many files that use GHC 9.14 syntax.
-- The 46,321-file production code base with its own configuration.
+- The 46,321-file production codebase with its own configuration.
 - HLint's 202 input/output tests.
 - The roughly 80,000 fuzzed files used for GHC 9.12, and about 70,000
   more that mutate files using GHC 9.14 syntax. The only difference is the

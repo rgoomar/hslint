@@ -7,7 +7,7 @@
 //! multiline strings, and new extensions and flags. Some cover parse errors
 //! and hints where GHC 9.12 and 9.14 differ.
 //!
-//! `expected-9.12.json` is the output of HLint 3.10 (the rgoomar fork, with
+//! `expected-9.12.json` is the output of HLint 3.11 (the rgoomar fork, with
 //! `ghc-lib-parser` 9.12.1). `expected-9.14.json` is the output of the same
 //! fork with HLint's port to GHC 9.14 (ndmitchell/hlint#1713) merged in, built
 //! with GHC 9.14.1 and `ghc-lib-parser` 9.14.1. Both were made with

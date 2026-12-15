@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -45,7 +45,7 @@ jobs:
           STAGE="hslint-${TAG}-${TARGET}"
           mkdir -p "$STAGE"
           cp "target/${TARGET}/release/hslint" "$STAGE/hslint"
-          cp README.md LICENSE.hlint "$STAGE/"
+          cp README.md LICENSE LICENSE.hlint "$STAGE/"
           tar -czf "dist/${STAGE}.tar.gz" "$STAGE"
       - uses: actions/upload-artifact@v4
         with:

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 
-REF = os.environ.get("REF", "/nix/store/2fr9ma87vhdvynsv9l162dbc4qv3dryl-hlint-3.10/bin/.hlint-wrapped")
+REF = os.environ.get("REF") or shutil.which("hlint") or "hlint"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NEW = os.path.join(ROOT, "target", "release", "hslint")
 NEWARGS = shlex.split(os.environ.get("NEWARGS", ""))

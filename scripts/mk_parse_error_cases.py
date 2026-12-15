@@ -85,7 +85,7 @@ add("{-# LANGUAGE TemplateHaskell, TypeFamilies #-}\n", ['x = [d|\n ;  y = 1 |]'
   'f = do\n  let x = 1 in\n \u201c y', 'f = do\n\u201cx', 'x = 1\n\u201c'])
 add("{-# LANGUAGE GADTs, UnboxedTuples, LinearTypes, NoViewPatterns #-}\n", ['data T where\n [ NoObservation :: T', 'data T where\n  [] :: T', 'data T where\n  () :: T', 'data T where\n  (# #) :: T',
   'f (SubRange (lowerrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr, upperrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr) %1 -> value) = 1'])
-d = os.path.expanduser('~/Developer/hslint-rs/tests/parse_errors/inputs')
+d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tests', 'parse_errors', 'inputs')
 for f in os.listdir(d): os.remove(os.path.join(d, f))
 for i, c in enumerate(cases):
     open(os.path.join(d, f'E{i:03d}.hs'), 'w').write(c)
