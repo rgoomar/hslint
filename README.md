@@ -3,6 +3,7 @@
 A fast Rust drop-in replacement for [HLint](https://github.com/ndmitchell/hlint), the Haskell linter.
 
 [![CI](https://github.com/rgoomar/hslint/actions/workflows/ci.yml/badge.svg)](https://github.com/rgoomar/hslint/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/hslint.svg)](https://crates.io/crates/hslint)
 [![Release](https://img.shields.io/github/v/release/rgoomar/hslint)](https://github.com/rgoomar/hslint/releases)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 
@@ -83,7 +84,7 @@ Pass `--as-hlint` to also create a `~/.local/bin/hlint` symlink:
 curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh -s -- --as-hlint
 ```
 
-You can customize the install location or pin a release with `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.3.0`), or download the tarballs directly from the [Releases](https://github.com/rgoomar/hslint/releases) page.
+You can customize the install location or pin a release with `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.3.1`), or download the tarballs directly from the [Releases](https://github.com/rgoomar/hslint/releases) page.
 
 ### Nix
 
@@ -107,10 +108,10 @@ nix profile install github:rgoomar/hslint#hlint
 
 ### Cargo / Building from source
 
-Requires Rust 1.100.1 or newer:
+Requires Rust 1.88 or newer:
 
 ```sh
-cargo install --git https://github.com/rgoomar/hslint
+cargo install hslint
 ```
 
 Or clone and build locally:
@@ -168,7 +169,7 @@ Verify that it is active:
 
 ```sh
 which hlint
-hlint --version          # hslint v0.3.0, implementing HLint v3.11
+hlint --version          # hslint v0.3.1, implementing HLint v3.11
 hlint --numeric-version  # 3.11
 ```
 

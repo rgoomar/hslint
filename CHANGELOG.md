@@ -2,6 +2,21 @@
 
 All notable changes to `hslint` are documented in this file.
 
+## v0.3.1 (2026-12-15)
+
+### Highlights
+
+- **Published `hslint` to crates.io**: install directly with `cargo install hslint` (requires Rust 1.88 or newer).
+
+### Changes
+
+- Trimmed the crates.io package archive via `include` in `Cargo.toml` so only source files, built-in data files, licenses, and documentation are shipped (omitting test fixtures and helper scripts).
+- Lowered `rust-version` (MSRV) from `1.100.1` to `1.88` and added an MSRV check to CI.
+- Added crate-level documentation to `src/lib.rs`.
+- Removed PGO benchmarks and build instructions from `README.md` so benchmarks reflect the standard release binary (#6), and updated Cargo install instructions and badges for crates.io.
+
+**Full Changelog**: https://github.com/rgoomar/hslint/compare/v0.3.0...v0.3.1
+
 ## v0.3.0 (2026-12-15)
 
 ### Highlights

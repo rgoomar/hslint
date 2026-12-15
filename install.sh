@@ -6,7 +6,7 @@
 #
 # Options (via environment variables or flags):
 #   HSLINT_INSTALL_DIR  Target directory (default: $HOME/.local/bin)
-#   HSLINT_VERSION      Specific release tag, e.g. v0.3.0 (default: latest)
+#   HSLINT_VERSION      Specific release tag, e.g. v0.3.1 (default: latest)
 #   HSLINT_REPO         GitHub repository (default: rgoomar/hslint)
 #   --as-hlint          Also create a `hlint` symlink pointing to `hslint`
 set -eu
@@ -28,7 +28,7 @@ Usage:
 
 Options (via environment variables or flags):
   HSLINT_INSTALL_DIR  Target directory (default: $HOME/.local/bin)
-  HSLINT_VERSION      Specific release tag, e.g. v0.3.0 (default: latest)
+  HSLINT_VERSION      Specific release tag, e.g. v0.3.1 (default: latest)
   HSLINT_REPO         GitHub repository (default: rgoomar/hslint)
   --as-hlint          Also create a `hlint` symlink pointing to `hslint`
 EOF
