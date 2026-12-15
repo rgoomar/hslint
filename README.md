@@ -28,11 +28,11 @@ than 40 seconds were run once.
 
 | Code base | Files | HLint 3.11 release | rgoomar fork | hslint | hslint (PGO) | Speed-up on the release | Speed-up on the fork |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| GHC `compiler/`, one thread (`-j1`) | 863 | 169 s | 18.5 s | 0.92 s | 0.85 s | 199x | 22x |
-| GHC `compiler/`, `-j10` | 863 | 29.2 s | 3.5 s | 0.20 s | 0.18 s | 162x | 19x |
-| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 77 s | 0.69 s | 0.59 s | 285x | 131x |
-| A production code base, `-j10` | 46,321 | 584 s | 48 s | 1.66 s | 1.59 s | 367x | 30x |
-| A production code base, default threads (2) | 46,321 | | 64 s | 1.28 s | 1.18 s | | 54x |
+| GHC `compiler/`, one thread (`-j1`) | 863 | 169 s | 18.5 s | 0.56 s | 0.52 s | 326x | 36x |
+| GHC `compiler/`, `-j10` | 863 | 29.2 s | 3.5 s | 0.10 s | 0.09 s | 311x | 37x |
+| GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 77 s | 0.17 s | 0.15 s | 1,091x | 500x |
+| A production code base, `-j10` | 46,321 | 584 s | 48 s | 0.94 s | 0.90 s | 651x | 54x |
+| A production code base, default threads (2) | 46,321 | | 64 s | 0.81 s | 0.75 s | | 86x |
 
 (1) Without the 25 files that stop the release with an exception: 19 files
 that are not UTF-8 and 6 files that reach an `#error` directive. The fork
@@ -45,9 +45,9 @@ Peak memory (at `-j10`):
 
 | Code base | HLint 3.11 release | rgoomar fork | hslint |
 |---|---:|---:|---:|
-| GHC `compiler/`, `-j10` | 2,528 MB | 1,004 MB | 226 MB |
-| GHC `testsuite/`, `-j10` | 3,830 MB | 1,463 MB | 472 MB |
-| A production code base, `-j10` | 2,444 MB | 1,359 MB | 197 MB |
+| GHC `compiler/`, `-j10` | 2,528 MB | 1,004 MB | 153 MB |
+| GHC `testsuite/`, `-j10` | 3,830 MB | 1,463 MB | 297 MB |
+| A production code base, `-j10` | 2,444 MB | 1,359 MB | 152 MB |
 
 HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser`
 9.12.3.20251228); the fork was the Nix build (GHC 9.10.1, `ghc-lib-parser`

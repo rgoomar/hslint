@@ -959,13 +959,14 @@ fn resolve_file(cmd: &Cmd, file: &str) -> Result<Vec<String>, String> {
     let paths: Vec<String> = if cmd.path.is_empty() { vec![".".to_string()] } else { cmd.path.clone() };
     for p in &paths {
         let full = join(p, file);
-        let pp = Path::new(&full);
-        if pp.is_dir() {
-            let par_depth = if cmd.threads == 1 { 0 } else { 5 };
-            return Ok(walk_dir_acyclic(&full, &exts, &cmd.ignore_glob, &[], par_depth, true));
-        }
-        if pp.is_file() {
-            return Ok(if ignore(&full) { vec![] } else { vec![full] });
+        if let Ok(meta) = std::fs::metadata(&full) {
+            if meta.is_dir() {
+                let par_depth = if cmd.threads == 1 { 0 } else { 5 };
+                return Ok(walk_dir_acyclic(&full, &exts, &cmd.ignore_glob, &[], par_depth, true));
+            }
+            if meta.is_file() {
+                return Ok(if ignore(&full) { vec![] } else { vec![full] });
+            }
         }
         // a module name
         let is_mod = |x: &str| {
@@ -1375,7 +1376,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
     // `hlint lint FILE` is the old multi-mode command line, unless there is
     // a `lint` directory
     let given: &[String] = if cmd.files.first().is_some_and(|f| f == "lint") && !Path::new("lint").is_dir() { &cmd.files[1..] } else { &cmd.files };
-    const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+    const WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
     let max_threads = if cmd.threads == 0 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) } else { cmd.threads }.max(1);
     hints.filter = crate::hint::Filter { show_all: cmd.show_all, ignore_suggestions: cmd.ignore_suggestions, only: cmd.only.clone() };
     let filtered: Vec<Severity> = if cmd.show_all {
@@ -1405,9 +1406,11 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
         }
         (r, failed)
     };
-    // Avoid spinning up a rayon thread pool for explicit file lists (the common
-    // case in single-file / Buck2 / pre-commit invocations).
-    let has_dir = max_threads > 1 && given.iter().any(|f| f != "-" && Path::new(f).is_dir());
+    // Avoid spinning up a rayon thread pool for small explicit file lists (the
+    // common case in single-file / Buck2 / pre-commit invocations), while still
+    // parallelizing large `--git` / explicit file lists and directory walks.
+    let has_dir = max_threads > 1 && given.len() <= 64 && given.iter().any(|f| f != "-" && Path::new(f).is_dir());
+    let use_par_resolve = max_threads > 1 && (has_dir || given.len() > 64);
     // Fast fused walk-and-lint path when linting directories without `--refactor`
     // or `--cross`: overlaps directory traversal with file reading and linting
     // while preserving exact deterministic output order.
@@ -1432,7 +1435,7 @@ fn lint(args: &[String], cmd: &Cmd) -> Result<(Cmd, Vec<Idea>, Option<PathBuf>),
     }
     let mut dir_pool: Option<rayon::ThreadPool> = None;
     let mut files = Vec::new();
-    if has_dir {
+    if use_par_resolve {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(max_threads).stack_size(WORKER_STACK_SIZE).build().expect("thread pool");
         let res: Result<Vec<Vec<String>>, String> = pool.install(|| {
             use rayon::prelude::*;

@@ -170,12 +170,22 @@ impl<'a> MatchScratch<'a> {
             super::ModCls::Overlay { extra, .. } => {
                 let mut ra = base_active.to_vec();
                 let mut any_decl = pre.default_has_decl_rules;
-                // Only recompute rules whose hint name is actually touched by the overlay!
+                // O(K + R): compute updated status per unique hint_key once, then apply in one linear pass.
+                let mut ks_stack = [255u8; 512];
+                let mut ks_heap: Vec<u8>;
+                let ks: &mut [u8] = if matcher.hint_keys.len() <= ks_stack.len() {
+                    &mut ks_stack[..matcher.hint_keys.len()]
+                } else {
+                    ks_heap = vec![255u8; matcher.hint_keys.len()];
+                    &mut ks_heap
+                };
+                let mut any_changed = false;
                 for (kidx, (sev, name)) in matcher.hint_keys.iter().enumerate() {
                     if !extra.touches_hint(name) {
                         continue;
                     }
-                    let status = if ctx.cls.has_decl_rule_for(name) {
+                    any_changed = true;
+                    ks[kidx] = if ctx.cls.has_decl_rule_for(name) {
                         any_decl = true;
                         2u8
                     } else if ctx.wanted(*sev, name) {
@@ -183,9 +193,12 @@ impl<'a> MatchScratch<'a> {
                     } else {
                         0u8
                     };
+                }
+                if any_changed {
                     for (ri, meta) in matcher.rule_meta.iter().enumerate() {
-                        if meta.hint_key_idx as usize == kidx {
-                            ra[ri] = if rebindable && meta.rebindable_skip { 0 } else { status };
+                        let st = ks[meta.hint_key_idx as usize];
+                        if st != 255 {
+                            ra[ri] = if rebindable && meta.rebindable_skip { 0 } else { st };
                         }
                     }
                 }
@@ -232,6 +245,9 @@ pub struct Matcher {
     /// For each root constructor, the rules that require no names and are not
     /// in any of the specialized root tables above.
     unanchored_by_root: [Vec<u32>; NUM_TAGS],
+    /// Maximum `app_arity` among all rules with `app_head_id != NONE_HEAD`,
+    /// bounding `plain_spine_from` to O(1) even on 100k-deep `App` chains.
+    max_app_arity: u8,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -280,6 +296,7 @@ impl Serialize for Matcher {
             &self.by_root_getfield,
             &self.by_root_proj,
             self.unanchored_by_root.as_slice(),
+            self.max_app_arity,
         )
             .serialize(serializer)
     }
@@ -299,6 +316,7 @@ impl<'de> Deserialize<'de> for Matcher {
             FxHashMap<Str, Vec<AnchorRule>>,
             FxHashMap<Str, Vec<AnchorRule>>,
             Vec<Vec<u32>>,
+            u8,
         );
         let (
             scopes,
@@ -312,6 +330,7 @@ impl<'de> Deserialize<'de> for Matcher {
             by_root_getfield,
             by_root_proj,
             unanchored_vec,
+            max_app_arity,
         ): Wire = Deserialize::deserialize(deserializer)?;
         let unanchored_by_root: [Vec<u32>; NUM_TAGS] = unanchored_vec
             .try_into()
@@ -346,6 +365,7 @@ impl<'de> Deserialize<'de> for Matcher {
             by_root_getfield,
             by_root_proj,
             unanchored_by_root,
+            max_app_arity,
         })
     }
 }
@@ -373,8 +393,13 @@ fn root_constructor(lhs: &LExpr) -> Option<u8> {
 /// Walk a left-application spine (following `App`, `rem_paren`, and `$`/`&`
 /// at root) to extract `(head_occ, arity)` when the spine ends in a plain `Var`
 /// without any `.` composition on the left spine.
+///
+/// Bounded by `max_arity` so deeply nested `App` chains (like GHC's 100k-arg
+/// `parsing001.hs`) stay O(1) instead of O(N^2). If `arity > max_arity`,
+/// returns `Some((None, 255))` (which rejects every concrete-head rule of arity
+/// `<= max_arity` in O(1)).
 #[inline]
-fn plain_spine_from<'a>(mut cur: &'a LExpr, mut arity: u32) -> Option<(&'a Str, u8)> {
+fn plain_spine_from<'a>(mut cur: &'a LExpr, mut arity: u32, max_arity: u32) -> Option<(Option<&'a Str>, u8)> {
     loop {
         if let Some(inner) = rem_paren(cur) {
             cur = inner;
@@ -383,11 +408,14 @@ fn plain_spine_from<'a>(mut cur: &'a LExpr, mut arity: u32) -> Option<(&'a Str, 
         match &cur.node {
             Expr::App(f, _) => {
                 arity += 1;
+                if arity > max_arity {
+                    return Some((None, 255));
+                }
                 cur = f;
             }
             Expr::Var(n) => {
                 if arity <= 255 {
-                    return Some((&n.node.occ, arity as u8));
+                    return Some((Some(&n.node.occ), arity as u8));
                 }
                 return None;
             }
@@ -397,14 +425,14 @@ fn plain_spine_from<'a>(mut cur: &'a LExpr, mut arity: u32) -> Option<(&'a Str, 
 }
 
 #[inline]
-fn plain_app_spine(e: &LExpr) -> Option<(&Str, u8)> {
+fn plain_app_spine(e: &LExpr, max_arity: u32) -> Option<(Option<&Str>, u8)> {
     match &e.node {
-        Expr::App(f, _) => plain_spine_from(f, 1),
+        Expr::App(f, _) => plain_spine_from(f, 1, max_arity),
         Expr::OpApp(l, op, r) => match &op.node {
             Expr::Var(n) => match n.node.occ.as_str() {
-                "$" => plain_spine_from(l, 1),
-                "&" => plain_spine_from(r, 1),
-                _ => Some((&n.node.occ, 2)),
+                "$" => plain_spine_from(l, 1, max_arity),
+                "&" => plain_spine_from(r, 1, max_arity),
+                _ => Some((Some(&n.node.occ), 2)),
             },
             _ => None,
         },
@@ -567,6 +595,7 @@ impl Matcher {
         let mut by_root_proj: FxHashMap<Str, Vec<AnchorRule>> = FxHashMap::default();
         let mut unanchored: Vec<u32> = Vec::new();
 
+        let mut max_app_arity: u8 = 2;
         for (i, (ns, pl)) in required.iter().zip(placements).enumerate() {
             let ri = i as u32;
             match pl {
@@ -617,8 +646,14 @@ impl Matcher {
                     } else {
                         let anchor = *ns.iter().min_by_key(|&&n| (count[n as usize], n)).unwrap();
                         let extra: Box<[u32]> = ns.iter().copied().filter(|&x| x != anchor).collect();
-                        let (app_head_id, app_arity) = match plain_app_spine(&rules[i].lhs) {
-                            Some((h, ar)) if !is_unify_var(h) => (name_ids.get(h).copied().unwrap_or(NONE_HEAD), ar),
+                        let (app_head_id, app_arity) = match plain_app_spine(&rules[i].lhs, 254) {
+                            Some((Some(h), ar)) if !is_unify_var(h) => {
+                                let hid = name_ids.get(h).copied().unwrap_or(NONE_HEAD);
+                                if hid != NONE_HEAD && ar > max_app_arity {
+                                    max_app_arity = ar;
+                                }
+                                (hid, ar)
+                            }
                             _ => (NONE_HEAD, 0),
                         };
                         by_anchor[anchor as usize].push(AnchorRule {
@@ -647,6 +682,7 @@ impl Matcher {
             by_root_getfield,
             by_root_proj,
             unanchored_by_root,
+            max_app_arity,
         }
     }
 
@@ -778,10 +814,12 @@ impl Matcher {
         }
 
         // For plain `App` or `OpApp` spines `h a1 .. ak`, precompute `(head_id, arity)`
-        // once so concrete-head `App` rules with a different head or arity reject in 1 compare.
+        // once (bounded to `self.max_app_arity` steps = O(1)) so concrete-head `App`
+        // rules with a different head or arity reject in 1 compare.
         let (subj_head_id, subj_arity) = if root == APP_TAG || root == OP_TAG {
-            match plain_app_spine(x) {
-                Some((h, ar)) => (self.name_ids.get(h).copied().unwrap_or(UNKNOWN_HEAD), ar),
+            match plain_app_spine(x, self.max_app_arity as u32) {
+                Some((Some(h), ar)) => (self.name_ids.get(h).copied().unwrap_or(UNKNOWN_HEAD), ar),
+                Some((None, ar)) => (UNKNOWN_HEAD, ar),
                 None => (NONE_HEAD, 0),
             }
         } else {
