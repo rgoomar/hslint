@@ -8,7 +8,7 @@ use crate::exts::{Ext, ExtSet};
 use crate::span::{advance_col, Loc, Span, Str};
 use unicode_general_category::{get_general_category, GeneralCategory};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Tok {
     // keywords
     As,
@@ -178,6 +178,130 @@ pub enum Tok {
     QQuasiQuote(Box<(Str, Str, String, Span)>), // qualifier, quoter, body
 
     Eof,
+}
+
+impl Tok {
+    #[inline(always)]
+    fn has_payload(&self) -> bool {
+        matches!(
+            self,
+            Tok::Do(_)
+                | Tok::Mdo(_)
+                | Tok::InlinePrag(..)
+                | Tok::OpaquePrag(_)
+                | Tok::SpecPrag(_)
+                | Tok::SpecInlinePrag(..)
+                | Tok::SourcePrag(_)
+                | Tok::RulesPrag(_)
+                | Tok::WarningPrag(_)
+                | Tok::DeprecatedPrag(_)
+                | Tok::SccPrag(_)
+                | Tok::UnpackPrag(_)
+                | Tok::NounpackPrag(_)
+                | Tok::AnnPrag(_)
+                | Tok::CompletePrag(_)
+                | Tok::MinimalPrag(_)
+                | Tok::OverlappablePrag(_)
+                | Tok::OverlappingPrag(_)
+                | Tok::OverlapsPrag(_)
+                | Tok::IncoherentPrag(_)
+                | Tok::CtypePrag(_)
+                | Tok::Star(_)
+                | Tok::Proj(_)
+                | Tok::VarId(_)
+                | Tok::ConId(_)
+                | Tok::VarSym(_)
+                | Tok::ConSym(_)
+                | Tok::QVarId(..)
+                | Tok::QConId(..)
+                | Tok::QVarSym(..)
+                | Tok::QConSym(..)
+                | Tok::DupIpVarId(_)
+                | Tok::LabelVarId(..)
+                | Tok::Char(..)
+                | Tok::String(..)
+                | Tok::StringMulti(..)
+                | Tok::Integer(..)
+                | Tok::Rational(_)
+                | Tok::PrimChar(..)
+                | Tok::PrimString(..)
+                | Tok::PrimInt(..)
+                | Tok::PrimWord(..)
+                | Tok::PrimIntN(..)
+                | Tok::PrimWordN(..)
+                | Tok::PrimFloat(_)
+                | Tok::PrimDouble(_)
+                | Tok::OpenExpQuote(_)
+                | Tok::OpenTExpQuote(_)
+                | Tok::QuasiQuote(_)
+                | Tok::QQuasiQuote(_)
+        )
+    }
+
+    #[cold]
+    fn eq_payload(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Tok::Do(a), Tok::Do(b)) | (Tok::Mdo(a), Tok::Mdo(b)) => a == b,
+            (Tok::InlinePrag(a1, a2, a3), Tok::InlinePrag(b1, b2, b3)) => a1 == b1 && a2 == b2 && a3 == b3,
+            (Tok::SpecInlinePrag(a1, a2), Tok::SpecInlinePrag(b1, b2)) => a1 == b1 && a2 == b2,
+            (Tok::OpaquePrag(a), Tok::OpaquePrag(b))
+            | (Tok::SpecPrag(a), Tok::SpecPrag(b))
+            | (Tok::SourcePrag(a), Tok::SourcePrag(b))
+            | (Tok::RulesPrag(a), Tok::RulesPrag(b))
+            | (Tok::WarningPrag(a), Tok::WarningPrag(b))
+            | (Tok::DeprecatedPrag(a), Tok::DeprecatedPrag(b))
+            | (Tok::SccPrag(a), Tok::SccPrag(b))
+            | (Tok::UnpackPrag(a), Tok::UnpackPrag(b))
+            | (Tok::NounpackPrag(a), Tok::NounpackPrag(b))
+            | (Tok::AnnPrag(a), Tok::AnnPrag(b))
+            | (Tok::CompletePrag(a), Tok::CompletePrag(b))
+            | (Tok::MinimalPrag(a), Tok::MinimalPrag(b))
+            | (Tok::OverlappablePrag(a), Tok::OverlappablePrag(b))
+            | (Tok::OverlappingPrag(a), Tok::OverlappingPrag(b))
+            | (Tok::OverlapsPrag(a), Tok::OverlapsPrag(b))
+            | (Tok::IncoherentPrag(a), Tok::IncoherentPrag(b))
+            | (Tok::CtypePrag(a), Tok::CtypePrag(b))
+            | (Tok::VarId(a), Tok::VarId(b))
+            | (Tok::ConId(a), Tok::ConId(b))
+            | (Tok::VarSym(a), Tok::VarSym(b))
+            | (Tok::ConSym(a), Tok::ConSym(b))
+            | (Tok::DupIpVarId(a), Tok::DupIpVarId(b))
+            | (Tok::Rational(a), Tok::Rational(b))
+            | (Tok::PrimFloat(a), Tok::PrimFloat(b))
+            | (Tok::PrimDouble(a), Tok::PrimDouble(b)) => a == b,
+            (Tok::Star(a), Tok::Star(b))
+            | (Tok::Proj(a), Tok::Proj(b))
+            | (Tok::OpenExpQuote(a), Tok::OpenExpQuote(b))
+            | (Tok::OpenTExpQuote(a), Tok::OpenTExpQuote(b)) => a == b,
+            (Tok::QVarId(a1, a2), Tok::QVarId(b1, b2))
+            | (Tok::QConId(a1, a2), Tok::QConId(b1, b2))
+            | (Tok::QVarSym(a1, a2), Tok::QVarSym(b1, b2))
+            | (Tok::QConSym(a1, a2), Tok::QConSym(b1, b2))
+            | (Tok::LabelVarId(a1, a2), Tok::LabelVarId(b1, b2)) => a1 == b1 && a2 == b2,
+            (Tok::Char(a1, a2), Tok::Char(b1, b2)) | (Tok::PrimChar(a1, a2), Tok::PrimChar(b1, b2)) => a1 == b1 && a2 == b2,
+            (Tok::String(a1, a2), Tok::String(b1, b2))
+            | (Tok::StringMulti(a1, a2), Tok::StringMulti(b1, b2))
+            | (Tok::PrimString(a1, a2), Tok::PrimString(b1, b2)) => a1 == b1 && a2 == b2,
+            (Tok::Integer(a1, a2), Tok::Integer(b1, b2))
+            | (Tok::PrimInt(a1, a2), Tok::PrimInt(b1, b2))
+            | (Tok::PrimWord(a1, a2), Tok::PrimWord(b1, b2)) => a1 == b1 && a2 == b2,
+            (Tok::PrimIntN(a1, a2, a3), Tok::PrimIntN(b1, b2, b3))
+            | (Tok::PrimWordN(a1, a2, a3), Tok::PrimWordN(b1, b2, b3)) => a1 == b1 && a2 == b2 && a3 == b3,
+            (Tok::QuasiQuote(a), Tok::QuasiQuote(b)) => a == b,
+            (Tok::QQuasiQuote(a), Tok::QQuasiQuote(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for Tok {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        if std::mem::discriminant(self) != std::mem::discriminant(other) {
+            return false;
+        }
+        if other.has_payload() { self.eq_payload(other) } else { true }
+    }
 }
 
 pub type Integer = i128;
@@ -2289,8 +2413,61 @@ impl<'a> Lexer<'a> {
 
     fn lex_ident(&mut self, start: Loc, sb: usize) -> Result<Token, LexError> {
         let exts = self.exts;
-        let magic = exts.has(Ext::MagicHash);
         let bytes = self.bytes;
+        let b0 = bytes[self.pos];
+        // Fast straight-line path for ASCII lowercase/underscore varids (~70% of all identifiers).
+        if b0 < 0x80 && !b0.is_ascii_uppercase() {
+            let p = self.pos;
+            let (q, all_ascii) = scan_idchars(bytes, self.src, p + 1);
+            let plain = &self.src[p..q];
+            if exts.has(Ext::MagicHash) && q < bytes.len() && bytes[q] == b'#' {
+                let mut end = q;
+                while end < bytes.len() && bytes[end] == b'#' {
+                    end += 1;
+                }
+                let t = Tok::VarId(Str::from(&self.src[p..end]));
+                if all_ascii {
+                    let n = end - p;
+                    self.pos = end;
+                    self.col += n as u32;
+                } else {
+                    self.bump_n(end - p);
+                }
+                return Ok(self.make(t, start, sb));
+            }
+            if all_ascii {
+                let n = q - p;
+                self.pos = q;
+                self.col += n as u32;
+            } else {
+                self.bump_n(q - p);
+            }
+            let t = if plain.len() > 13 {
+                Tok::VarId(Str::from(plain))
+            } else if plain == "case" {
+                let t = if self.last_tok_lam { Tok::Lcase } else { Tok::Case };
+                self.maybe_layout(&t);
+                t
+            } else if plain == "cases" {
+                let t = if self.last_tok_lam && exts.has(Ext::LambdaCase) {
+                    Tok::Lcases
+                } else {
+                    Tok::VarId(Str::from(plain))
+                };
+                self.maybe_layout(&t);
+                t
+            } else {
+                match reserved_word(plain, &exts) {
+                    Some(k) => {
+                        self.maybe_layout(&k);
+                        k
+                    }
+                    None => Tok::VarId(Str::from(plain)),
+                }
+            };
+            return Ok(self.make(t, start, sb));
+        }
+        let magic = exts.has(Ext::MagicHash);
         // Scan qualified segments: (@conid \.)+ followed by varid/conid/sym/do/mdo
         let mut p = self.pos;
         let mut all_ascii = true;

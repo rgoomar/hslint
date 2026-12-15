@@ -1,11 +1,12 @@
 //! `Hint.Bracket`: redundant brackets and `$`.
 
-use super::{rspan, Ctx};
+use super::{rspan, want, Ctx};
 use crate::ast::*;
 use crate::config::Severity;
 use crate::hs::*;
 use crate::idea::{Idea, RType, Refactoring};
-use crate::pretty::ppr::{show_expr, show_pat, show_type};
+use crate::pretty::doc::{beside, brackets, char, fsep, render, Doc};
+use crate::pretty::ppr::{ppr_lexpr, show_expr, show_pat, show_type};
 use crate::span::Span;
 use crate::visit::{walk_expr, walk_pat, walk_type, MutVisitor, Visitor};
 
@@ -265,6 +266,8 @@ struct Bracket<'c, 'a, 'd> {
     /// Cached `decl_has_splice_pat(decl)`, computed lazily only when a
     /// non-atomic redundant bracket is found.
     decl_splice: &'d mut Option<bool>,
+    want_warn: bool,
+    want_sugg: bool,
     root: bool,
     out: &'d mut Vec<Idea>,
 }
@@ -273,7 +276,8 @@ const MSG: &str = "Redundant bracket";
 
 impl<'c, 'a, 'd> Bracket<'c, 'a, 'd> {
     fn idea<T: Br>(&mut self, sev: Severity, o: &T, x: &T) {
-        if !self.ctx.wanted(sev, MSG) {
+        let wanted = if sev == Severity::Warning { self.want_warn } else { self.want_sugg };
+        if !wanted {
             return;
         }
         let r = replace_x(o, x);
@@ -303,7 +307,7 @@ impl<'c, 'a, 'd> Bracket<'c, 'a, 'd> {
                     if !T::need_bracket(i, p, x) && !T::is_partial_atom(Some(p), x) {
                         let has_sp = *self.decl_splice.get_or_insert_with(|| decl_has_splice_pat(self.decl));
                         if !has_sp || !p.has_splice_pat() {
-                            if self.ctx.wanted(Severity::Suggestion, MSG) {
+                            if self.want_sugg {
                                 let r = replace_x(o, x);
                                 let from = p_pretty.get_or_insert_with(|| p.pretty()).clone();
                                 let to = p.replace_child(i, x).pretty();
@@ -326,39 +330,139 @@ impl<'c, 'a, 'd> Bracket<'c, 'a, 'd> {
             self.f(Some((i, o, &mut p_pretty)), c);
         });
     }
+
+    /// Specialized traversal for `LExpr` that avoids O(N^2) AST cloning and
+    /// re-building `Doc`s when a large `ExplicitList` has many redundant brackets.
+    fn f_expr(&mut self, parent: Option<(usize, &LExpr, &mut Option<String>)>, o: &LExpr) {
+        match parent {
+            None => {
+                if let Some(x) = rem_parens(o) {
+                    if (self.root || x.is_atom()) && !<LExpr as Br>::is_partial_atom(None, x) {
+                        let sev = if x.is_atom() { Severity::Warning } else { Severity::Suggestion };
+                        self.idea(sev, o, x);
+                        self.g_expr(x);
+                        return;
+                    }
+                }
+            }
+            Some((i, p, p_pretty)) => {
+                if let Some(x) = rem_parens(o) {
+                    if x.is_atom() && !<LExpr as Br>::is_partial_atom(Some(p), x) {
+                        self.idea(Severity::Warning, o, x);
+                        self.g_expr(x);
+                        return;
+                    }
+                    if !<LExpr as Br>::need_bracket(i, p, x) && !<LExpr as Br>::is_partial_atom(Some(p), x) {
+                        let has_sp = *self.decl_splice.get_or_insert_with(|| decl_has_splice_pat(self.decl));
+                        if !has_sp || !p.has_splice_pat() {
+                            if self.want_sugg {
+                                let r = replace_x(o, x);
+                                let from = p_pretty.get_or_insert_with(|| p.pretty()).clone();
+                                let to = p.replace_child(i, x).pretty();
+                                let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), from, Some(to), vec![], vec![r]);
+                                self.out.push(idea);
+                            }
+                            self.g_expr(x);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.g_expr(o)
+    }
+
+    fn g_expr(&mut self, o: &LExpr) {
+        if let Expr::ExplicitList(es) = &o.node {
+            if es.len() >= 4 {
+                self.g_explicit_list(o, es);
+                return;
+            }
+        }
+        let mut p_pretty: Option<String> = None;
+        let mut i = 0;
+        for_each_expr_child(o, |c| {
+            self.f_expr(Some((i, o, &mut p_pretty)), c);
+            i += 1;
+        });
+    }
+
+    fn g_explicit_list(&mut self, p: &LExpr, es: &[LExpr]) {
+        let mut p_pretty: Option<String> = None;
+        let mut elem_docs: Option<Vec<Doc>> = None;
+        let n = es.len();
+        for (i, o) in es.iter().enumerate() {
+            if let Some(x) = rem_parens(o) {
+                if x.is_atom() && !<LExpr as Br>::is_partial_atom(Some(p), x) {
+                    self.idea(Severity::Warning, o, x);
+                    self.g_expr(x);
+                    continue;
+                }
+                if !<LExpr as Br>::need_bracket(i, p, x) && !<LExpr as Br>::is_partial_atom(Some(p), x) {
+                    let has_sp = *self.decl_splice.get_or_insert_with(|| decl_has_splice_pat(self.decl));
+                    if !has_sp || !p.has_splice_pat() {
+                        if self.want_sugg {
+                            let docs = elem_docs.get_or_insert_with(|| {
+                                let comma = char(',');
+                                es.iter()
+                                    .enumerate()
+                                    .map(|(k, e)| {
+                                        let d = ppr_lexpr(e);
+                                        if k + 1 < n { beside(d, comma.clone()) } else { d }
+                                    })
+                                    .collect()
+                            });
+                            let from = p_pretty.get_or_insert_with(|| render(&brackets(fsep(docs.clone())))).clone();
+                            let repl = {
+                                let d = ppr_lexpr(x);
+                                if i + 1 < n { beside(d, char(',')) } else { d }
+                            };
+                            let old = std::mem::replace(&mut docs[i], repl);
+                            let to = render(&brackets(fsep(docs.clone())));
+                            docs[i] = old;
+                            let r = replace_x(o, x);
+                            let idea = self.ctx.raw_idea(Severity::Suggestion, MSG, o.span(), from, Some(to), vec![], vec![r]);
+                            self.out.push(idea);
+                        }
+                        self.g_expr(x);
+                        continue;
+                    }
+                }
+            }
+            self.g_expr(o);
+        }
+    }
 }
 
 fn suggest(ctx: &Ctx, hint: &str, x: &LExpr, y: &LExpr, r: Refactoring) -> Option<Idea> {
-    if !ctx.wanted(Severity::Suggestion, hint) {
-        return None;
-    }
     Some(ctx.raw_idea(Severity::Suggestion, hint, x.span, show_expr(x), Some(show_expr(y)), vec![], vec![r]))
 }
 
-/// `dollar`
-fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
-    visit_universe_expr(root, |x| {
-        match &x.node {
-            Expr::OpApp(a, d, b) => {
-                // Redundant $: `need_bracket(0, App, a)` is `!is_atom(a) && !is_app(a)`,
-                // `need_bracket(1, App, b)` is `!is_atom(b)`.
-                if is_dol(d)
-                    && (is_atom(a) || is_app(a))
-                    && is_atom(b)
-                    && !<LExpr as Br>::is_partial_atom(Some(x), b)
-                    && ctx.wanted(Severity::Suggestion, "Redundant $")
-                {
-                    let y = app((**a).clone(), (**b).clone());
-                    let r = Refactoring::Replace {
-                        rtype: RType::Expr,
-                        pos: rspan(x.span),
-                        subts: vec![("a".into(), rspan(a.span)), ("b".into(), rspan(b.span))],
-                        orig: "a b".into(),
-                    };
-                    let mut i = ctx.raw_idea(Severity::Suggestion, "Redundant $", x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
-                    i.span = ctx.ispan(d.span);
-                    out.push(i);
-                }
+/// Single-node check for `dollar` (used by both `dollar` and the fused decl pass).
+#[inline]
+pub(super) fn dollar_node(ctx: &Ctx, x: &LExpr, want_dol: bool, want_move: bool, want_br_sugg: bool, want_sec: bool, out: &mut Vec<Idea>) {
+    match &x.node {
+        Expr::OpApp(a, d, b) => {
+            // Redundant $: `need_bracket(0, App, a)` is `!is_atom(a) && !is_app(a)`,
+            // `need_bracket(1, App, b)` is `!is_atom(b)`.
+            if want_dol
+                && is_dol(d)
+                && (is_atom(a) || is_app(a))
+                && is_atom(b)
+                && !<LExpr as Br>::is_partial_atom(Some(x), b)
+            {
+                let y = app((**a).clone(), (**b).clone());
+                let r = Refactoring::Replace {
+                    rtype: RType::Expr,
+                    pos: rspan(x.span),
+                    subts: vec![("a".into(), rspan(a.span)), ("b".into(), rspan(b.span))],
+                    orig: "a b".into(),
+                };
+                let mut i = ctx.raw_idea(Severity::Suggestion, "Redundant $", x.span, show_expr(x), Some(show_expr(&y)), vec![], vec![r]);
+                i.span = ctx.ispan(d.span);
+                out.push(i);
+            }
+            if want_move {
                 for (which, e) in [(1, b), (0, a)] {
                     if let Expr::Par(inner) = &e.node {
                         if let Expr::OpApp(a1, op1, a2) = &inner.node {
@@ -366,7 +470,6 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                                 && (is_var(a1) || is_app(a1) || is_par(a1))
                                 && !is_atom(a2)
                                 && var_to_str(a1) != "select"
-                                && ctx.wanted(Severity::Suggestion, "Move brackets to avoid $")
                             {
                                 let y = app((**a1).clone(), add_paren((**a2).clone()));
                                 let ty = if which == 1 {
@@ -385,9 +488,11 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                         }
                     }
                 }
+            }
+            if want_br_sugg {
                 if let Expr::Par(o1) = &a.node {
                     if let Expr::OpApp(_, dot, _) = &o1.node {
-                        if is_dot(dot) && var_to_str(d) == "<$>" && ctx.wanted(Severity::Suggestion, "Redundant bracket") {
+                        if is_dot(dot) && var_to_str(d) == "<$>" {
                             let y = op_app((**o1).clone(), (**d).clone(), (**b).clone());
                             let r = Refactoring::Replace {
                                 rtype: RType::Expr,
@@ -403,25 +508,28 @@ fn dollar(ctx: &Ctx, root: &LExpr, out: &mut Vec<Idea>) {
                     }
                 }
             }
-            Expr::App(f, c) => {
-                if let Expr::Par(s) = &f.node {
-                    if let Expr::SectionL(a, b) = &s.node {
-                        if ctx.wanted(Severity::Suggestion, "Redundant section") {
-                            let y = op_app((**a).clone(), (**b).clone(), (**c).clone());
-                            let r = Refactoring::Replace {
-                                rtype: RType::Expr,
-                                pos: rspan(x.span),
-                                subts: vec![("x".into(), rspan(a.span)), ("op".into(), rspan(b.span)), ("y".into(), rspan(c.span))],
-                                orig: "x op y".into(),
-                            };
-                            out.extend(suggest(ctx, "Redundant section", x, &y, r));
-                        }
-                    }
+        }
+        Expr::App(f, c) if want_sec => {
+            if let Expr::Par(s) = &f.node {
+                if let Expr::SectionL(a, b) = &s.node {
+                    let y = op_app((**a).clone(), (**b).clone(), (**c).clone());
+                    let r = Refactoring::Replace {
+                        rtype: RType::Expr,
+                        pos: rspan(x.span),
+                        subts: vec![("x".into(), rspan(a.span)), ("op".into(), rspan(b.span)), ("y".into(), rspan(c.span))],
+                        orig: "x op y".into(),
+                    };
+                    out.extend(suggest(ctx, "Redundant section", x, &y, r));
                 }
             }
-            _ => {}
         }
-    });
+        _ => {}
+    }
+}
+
+/// `dollar`
+fn dollar(ctx: &Ctx, root: &LExpr, want_dol: bool, want_move: bool, want_br_sugg: bool, want_sec: bool, out: &mut Vec<Idea>) {
+    visit_universe_expr(root, |x| dollar_node(ctx, x, want_dol, want_move, want_br_sugg, want_sec, out));
 }
 
 /// Strip the brackets at the root of annotation and splice declarations.
@@ -583,27 +691,33 @@ fn show_field(f: &ConDeclField, ty: &LType) -> String {
     render(&hsep(parts))
 }
 
-pub fn bracket_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
-    let mut out = Vec::new();
+/// Run only the bracket/type/pat/field parts of `bracket_hint` (skipping `dollar`,
+/// which is handled by the fused expression pass). Note: for `Decl::Ann` / `Decl::Splice`,
+/// `strip_root_parens` strips root parens so `dollar` runs on the stripped copy too.
+pub(super) fn bracket_hint_no_dollar(ctx: &Ctx, d: &LDecl, out: &mut Vec<Idea>) {
+    let want_warn = ctx.want(want::BRACKET_WARN);
+    let want_sugg = ctx.want(want::BRACKET_SUGG);
+    if !want_warn && !want_sugg {
+        return;
+    }
     let mut decl_splice: Option<bool> = None;
     let stripped = strip_root_parens(d);
     let dd = stripped.as_ref().unwrap_or(d);
-    for e in decl_exprs(dd) {
-        let mut b = Bracket { ctx, decl: dd, decl_splice: &mut decl_splice, root: true, out: &mut out };
-        b.f(None, e);
-        dollar(ctx, e, &mut out);
-    }
+    for_each_decl_expr(dd, |e| {
+        let mut b = Bracket { ctx, decl: dd, decl_splice: &mut decl_splice, want_warn, want_sugg, root: true, out };
+        b.f_expr(None, e);
+    });
     let pre_owned = remove_single_atom_contexts(d);
     let pre = pre_owned.as_ref().unwrap_or(d);
-    for t in decl_types(pre) {
-        let mut b = Bracket { ctx, decl: pre, decl_splice: &mut decl_splice, root: false, out: &mut out };
+    for_each_decl_type(pre, |t| {
+        let mut b = Bracket { ctx, decl: pre, decl_splice: &mut decl_splice, want_warn, want_sugg, root: false, out };
         b.f(None, t);
-    }
-    for p in decl_pats(d) {
-        let mut b = Bracket { ctx, decl: d, decl_splice: &mut decl_splice, root: false, out: &mut out };
+    });
+    for_each_decl_pat(d, |p| {
+        let mut b = Bracket { ctx, decl: d, decl_splice: &mut decl_splice, want_warn, want_sugg, root: false, out };
         b.f(None, p);
-    }
-    if ctx.wanted(Severity::Suggestion, MSG) {
+    });
+    if want_sugg {
         for f in collect_fields(d) {
             if let Type::Par(c) = &f.node.ty.node {
                 let r = Refactoring::Replace {
@@ -615,6 +729,59 @@ pub fn bracket_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
                 let from = show_field(&f.node, &f.node.ty);
                 let to = show_field(&f.node, c);
                 out.push(ctx.raw_idea(Severity::Suggestion, MSG, f.node.ty.span, from, Some(to), vec![], vec![r]));
+            }
+        }
+    }
+}
+
+pub fn bracket_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
+    let want_warn = ctx.want(want::BRACKET_WARN);
+    let want_sugg = ctx.want(want::BRACKET_SUGG);
+    let want_bracket = want_warn || want_sugg;
+    let want_dol = ctx.want(want::REDUNDANT_DOLLAR);
+    let want_move = ctx.want(want::MOVE_BRACKETS_DOLLAR);
+    let want_sec = ctx.want(want::REDUNDANT_SECTION);
+    let want_dollar = want_dol || want_move || want_sec || want_sugg;
+    if !want_bracket && !want_dollar {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut decl_splice: Option<bool> = None;
+    let stripped = strip_root_parens(d);
+    let dd = stripped.as_ref().unwrap_or(d);
+    for_each_decl_expr(dd, |e| {
+        if want_bracket {
+            let mut b = Bracket { ctx, decl: dd, decl_splice: &mut decl_splice, want_warn, want_sugg, root: true, out: &mut out };
+            b.f_expr(None, e);
+        }
+        if want_dollar {
+            dollar(ctx, e, want_dol, want_move, want_sugg, want_sec, &mut out);
+        }
+    });
+    if want_bracket {
+        let pre_owned = remove_single_atom_contexts(d);
+        let pre = pre_owned.as_ref().unwrap_or(d);
+        for_each_decl_type(pre, |t| {
+            let mut b = Bracket { ctx, decl: pre, decl_splice: &mut decl_splice, want_warn, want_sugg, root: false, out: &mut out };
+            b.f(None, t);
+        });
+        for_each_decl_pat(d, |p| {
+            let mut b = Bracket { ctx, decl: d, decl_splice: &mut decl_splice, want_warn, want_sugg, root: false, out: &mut out };
+            b.f(None, p);
+        });
+        if want_sugg {
+            for f in collect_fields(d) {
+                if let Type::Par(c) = &f.node.ty.node {
+                    let r = Refactoring::Replace {
+                        rtype: RType::Type,
+                        pos: rspan(f.node.ty.span),
+                        subts: vec![("x".into(), rspan(c.span))],
+                        orig: "x".into(),
+                    };
+                    let from = show_field(&f.node, &f.node.ty);
+                    let to = show_field(&f.node, c);
+                    out.push(ctx.raw_idea(Severity::Suggestion, MSG, f.node.ty.span, from, Some(to), vec![], vec![r]));
+                }
             }
         }
     }

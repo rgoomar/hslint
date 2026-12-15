@@ -8,7 +8,6 @@ use crate::config::{
 use crate::idea::Idea;
 use crate::pragmas::{flags, language_pragmas, module_pragmas};
 use crate::pretty::ppr::{ppr_import, ppr_rdr, show};
-use crate::scope::poss_modules;
 use crate::span::Span;
 use crate::visit::{walk_expr, walk_pat, Visitor};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,8 +27,91 @@ pub struct RestrictItem {
     message: Vec<u32>,
 }
 
-fn compile_within(xs: &[(String, String)]) -> Vec<(WildcardPat, WildcardPat)> {
-    xs.iter().map(|(a, b)| (WildcardPat::new(a), WildcardPat::new(b))).collect()
+/// Pre-indexed `within:` exemption set for O(1) exact module matching.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct WithinSet {
+    /// True if any entry has `module == Any && decl == Any` (unconditional allow).
+    always: bool,
+    /// Exact module names with `decl == Any` -> O(1) hash lookup.
+    exact_mod_any_decl: FxHashSet<String>,
+    /// Exact module names with non-`Any` decl patterns.
+    exact_mod_with_decl: FxHashMap<String, Vec<WildcardPat>>,
+    /// Wildcard module patterns indexed by their required first dot-segment.
+    prefix_wild: FxHashMap<String, Vec<(WildcardPat, WildcardPat)>>,
+    /// Remaining wildcard module patterns with no fixed first segment.
+    other_wild: Vec<(WildcardPat, WildcardPat)>,
+}
+
+impl WithinSet {
+    fn from_pairs(xs: &[(String, String)]) -> WithinSet {
+        let mut ws = WithinSet::default();
+        for (a, b) in xs {
+            let mp = WildcardPat::new(a);
+            let dp = WildcardPat::new(b);
+            if matches!(mp, WildcardPat::Any | WildcardPat::MatchAll) && dp.is_any() {
+                ws.always = true;
+                continue;
+            }
+            match mp {
+                WildcardPat::Exact(s) => {
+                    if dp.is_any() {
+                        ws.exact_mod_any_decl.insert(s);
+                    } else {
+                        ws.exact_mod_with_decl.entry(s).or_default().push(dp);
+                    }
+                }
+                _ => {
+                    if let Some(seg) = mp.first_segment_prefix() {
+                        ws.prefix_wild.entry(seg.to_string()).or_default().push((mp, dp));
+                    } else {
+                        ws.other_wild.push((mp, dp));
+                    }
+                }
+            }
+        }
+        ws
+    }
+
+    #[inline]
+    fn matches(&self, modu: &str, func: &str) -> bool {
+        if self.always {
+            return true;
+        }
+        if !self.exact_mod_any_decl.is_empty() {
+            if !modu.as_bytes().contains(&b'/') {
+                if self.exact_mod_any_decl.contains(modu) {
+                    return true;
+                }
+            } else {
+                let norm = modu.replace('/', ".");
+                if self.exact_mod_any_decl.contains(&norm) {
+                    return true;
+                }
+            }
+        }
+        if !self.exact_mod_with_decl.is_empty() {
+            let found = if !modu.as_bytes().contains(&b'/') {
+                self.exact_mod_with_decl.get(modu)
+            } else {
+                let norm = modu.replace('/', ".");
+                self.exact_mod_with_decl.get(&norm)
+            };
+            if let Some(dps) = found {
+                if dps.iter().any(|dp| dp.matches(func)) {
+                    return true;
+                }
+            }
+        }
+        if !self.prefix_wild.is_empty() {
+            let first_seg = modu.split(['.', '/']).next().unwrap_or("");
+            if let Some(ps) = self.prefix_wild.get(first_seg) {
+                if ps.iter().any(|(a, b)| a.matches(modu) && b.matches(func)) {
+                    return true;
+                }
+            }
+        }
+        self.other_wild.iter().any(|(a, b)| a.matches(modu) && b.matches(func))
+    }
 }
 
 impl RestrictItem {
@@ -89,6 +171,24 @@ struct RestrictGroup {
     exact: FxHashMap<String, RestrictItem>,
     /// Wildcard entries in reverse BTreeMap key order (matching `wild.reverse()`).
     wild: Vec<(WildcardPat, RestrictItem)>,
+    /// Indices into `wild` keyed by required first dot-segment.
+    prefix_wild: FxHashMap<String, Vec<usize>>,
+    /// Indices into `wild` with no fixed first segment.
+    other_wild: Vec<usize>,
+}
+
+/// Compact 512-bit L1-resident Bloom filter for fast rejection of unrestricted
+/// function names before touching `Restrictions::functions`.
+#[inline]
+fn bloom_hash(s: &str) -> (usize, u64) {
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf29ce484222325 ^ (b.len() as u64);
+    for &c in b {
+        h = (h ^ (c as u64)).wrapping_mul(0x100000001b3);
+    }
+    let word = ((h >> 6) as usize) & 7;
+    let mask = (1u64 << (h & 63)) | (1u64 << ((h >> 16) & 63));
+    (word, mask)
 }
 
 /// The restrictions from the settings, computed once.
@@ -96,9 +196,15 @@ struct RestrictGroup {
 pub struct Restrictions {
     fun_default: bool,
     /// Shared compiled `within` tables referenced by `FunEntry` and `RestrictItem`.
-    within_pool: Vec<Vec<(WildcardPat, WildcardPat)>>,
+    within_pool: Vec<WithinSet>,
     /// Shared restriction messages referenced by `FunEntry` and `RestrictItem`.
     msg_pool: Vec<String>,
+    /// 128-bit ASCII first-byte mask + 64-bit length mask for 2-instruction rejection
+    /// before computing `bloom_hash`.
+    fun_first_byte: [u64; 2],
+    fun_len_mask: u64,
+    /// 512-bit Bloom filter over `functions` keys for O(1) L1-cache rejection.
+    fun_bloom: [u64; 8],
     /// name -> sorted `(module or None, entry)`
     functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>>,
     others: FxHashMap<RestrictType, RestrictGroup>,
@@ -113,14 +219,14 @@ impl Restrictions {
                 _ => None,
             })
             .collect();
-        let mut within_pool: Vec<Vec<(WildcardPat, WildcardPat)>> = Vec::new();
+        let mut within_pool: Vec<WithinSet> = Vec::new();
         let mut msg_pool: Vec<String> = Vec::new();
         let mut push_within = |w: &[(String, String)]| -> Vec<u32> {
             if w.is_empty() {
                 Vec::new()
             } else {
                 let id = within_pool.len() as u32;
-                within_pool.push(compile_within(w));
+                within_pool.push(WithinSet::from_pairs(w));
                 vec![id]
             }
         };
@@ -164,8 +270,26 @@ impl Restrictions {
                 }
             }
         }
-        let functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>> =
-            functions_tmp.into_iter().map(|(k, m)| (k, m.into_iter().collect())).collect();
+        let mut fun_first_byte = [0u64; 2];
+        let mut fun_len_mask = 0u64;
+        let mut fun_bloom = [0u64; 8];
+        let functions: FxHashMap<String, Vec<(Option<String>, FunEntry)>> = functions_tmp
+            .into_iter()
+            .map(|(k, m)| {
+                let kb = k.as_bytes();
+                let b0 = kb.first().copied().unwrap_or(0);
+                if b0 < 128 {
+                    fun_first_byte[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
+                } else {
+                    // Non-ASCII first byte: set bit 0 as catch-all sentinel.
+                    fun_first_byte[0] |= 1;
+                }
+                fun_len_mask |= 1u64 << kb.len().min(63);
+                let (w, mask) = bloom_hash(&k);
+                fun_bloom[w] |= mask;
+                (k, m.into_iter().collect())
+            })
+            .collect();
         let fun_default = rfs.iter().all(|r| r.default);
         let mut others: FxHashMap<RestrictType, RestrictGroup> = FxHashMap::default();
         for t in [RestrictType::Module, RestrictType::Extension, RestrictType::Flag] {
@@ -208,15 +332,24 @@ impl Restrictions {
                 }
             }
             wild.reverse();
-            others.insert(t, RestrictGroup { default: def, exact, wild });
+            let mut prefix_wild: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+            let mut other_wild: Vec<usize> = Vec::new();
+            for (idx, (pat, _)) in wild.iter().enumerate() {
+                if let Some(seg) = pat.first_segment_prefix() {
+                    prefix_wild.entry(seg.to_string()).or_default().push(idx);
+                } else {
+                    other_wild.push(idx);
+                }
+            }
+            others.insert(t, RestrictGroup { default: def, exact, wild, prefix_wild, other_wild });
         }
-        Restrictions { fun_default, within_pool, msg_pool, functions, others }
+        Restrictions { fun_default, within_pool, msg_pool, fun_first_byte, fun_len_mask, fun_bloom, functions, others }
     }
 }
 
 #[inline]
-fn within(modu: &str, func: &str, pool: &[Vec<(WildcardPat, WildcardPat)>], idxs: &[u32]) -> bool {
-    idxs.iter().any(|&i| pool[i as usize].iter().any(|(a, b)| a.matches(modu) && b.matches(func)))
+fn within(modu: &str, func: &str, pool: &[WithinSet], idxs: &[u32]) -> bool {
+    idxs.iter().any(|&i| pool[i as usize].matches(modu, func))
 }
 
 fn note_may_break() -> Note {
@@ -429,12 +562,26 @@ fn check_imports(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>) {
             }
             continue;
         }
-        let mut wild_hits: Vec<&RestrictItem> = Vec::new();
-        for (pat, item) in &grp.wild {
-            if pat.matches(name) {
-                wild_hits.push(item);
+        let mut wild_idxs: Vec<usize> = Vec::new();
+        if !grp.prefix_wild.is_empty() {
+            let first_seg = name.split(['.', '/']).next().unwrap_or("");
+            if let Some(idxs) = grp.prefix_wild.get(first_seg) {
+                for &idx in idxs {
+                    if grp.wild[idx].0.matches(name) {
+                        wild_idxs.push(idx);
+                    }
+                }
             }
         }
+        for &idx in &grp.other_wild {
+            if grp.wild[idx].0.matches(name) {
+                wild_idxs.push(idx);
+            }
+        }
+        if wild_idxs.len() > 1 {
+            wild_idxs.sort_unstable();
+        }
+        let wild_hits: Vec<&RestrictItem> = wild_idxs.into_iter().map(|idx| &grp.wild[idx].1).collect();
         match exact {
             Some(ex) => {
                 if wild_hits.is_empty() {
@@ -588,7 +735,27 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
     for d in decls {
         let mut dname_cache: Option<String> = None;
         visit_decl_names(d, |x| {
-            let Some(mp) = r.functions.get(x.node.occ.as_str()) else {
+            let occ = x.node.occ.as_str();
+            if r.fun_default {
+                let ob = occ.as_bytes();
+                if (r.fun_len_mask & (1u64 << ob.len().min(63))) == 0 {
+                    return;
+                }
+                let b0 = ob.first().copied().unwrap_or(0);
+                let fb_ok = if b0 < 128 {
+                    (r.fun_first_byte[(b0 >> 6) as usize] & (1u64 << (b0 & 63))) != 0
+                } else {
+                    (r.fun_first_byte[0] & 1) != 0
+                };
+                if !fb_ok {
+                    return;
+                }
+                let (w, mask) = bloom_hash(occ);
+                if (r.fun_bloom[w] & mask) != mask {
+                    return;
+                }
+            }
+            let Some(mp) = r.functions.get(occ) else {
                 if !r.fun_default {
                     let dname = dname_cache.get_or_insert_with(|| crate::hs::decl_name(d).unwrap_or_default());
                     let mut i = ctx.raw_idea(Severity::Warning, "Avoid restricted function", x.span, show(&ppr_rdr(&x.node)), None, vec![], vec![]);
@@ -601,21 +768,22 @@ fn check_functions(ctx: &Ctx, r: &Restrictions, modu: &str, out: &mut Vec<Idea>)
             let entry_cow: Option<std::borrow::Cow<'_, FunEntry>> = if mp.len() == 1 && mp[0].0.is_none() {
                 Some(std::borrow::Cow::Borrowed(&mp[0].1))
             } else {
-                let poss = poss_modules(ctx.scope, &x.node);
-                let mut matched: Option<std::borrow::Cow<'_, FunEntry>> = None;
-                for (k, v) in mp {
-                    let ok = match k {
-                        None => true,
-                        Some(m) => poss.iter().any(|pm| pm.as_str() == m.as_str()),
-                    };
-                    if ok {
-                        matched = Some(match matched {
-                            None => std::borrow::Cow::Borrowed(v),
-                            Some(acc) => std::borrow::Cow::Owned(combine_fun(&acc, v)),
-                        });
+                ctx.scope.with_poss_modules(&x.node, |poss| {
+                    let mut matched: Option<std::borrow::Cow<'_, FunEntry>> = None;
+                    for (k, v) in mp {
+                        let ok = match k {
+                            None => true,
+                            Some(m) => poss.iter().any(|&pm| pm == m.as_str()),
+                        };
+                        if ok {
+                            matched = Some(match matched {
+                                None => std::borrow::Cow::Borrowed(v),
+                                Some(acc) => std::borrow::Cow::Owned(combine_fun(&acc, v)),
+                            });
+                        }
                     }
-                }
-                matched
+                    matched
+                })
             };
             let Some(entry) = entry_cow else {
                 if !r.fun_default {

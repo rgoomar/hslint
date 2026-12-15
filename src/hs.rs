@@ -337,6 +337,20 @@ pub fn decl_exprs(d: &LDecl) -> Vec<&LExpr> {
     c.out
 }
 
+/// Zero-allocation version of `decl_exprs`.
+#[inline]
+pub fn for_each_decl_expr<'a>(d: &'a LDecl, mut f: impl FnMut(&'a LExpr)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LExpr)> Visitor<'a> for V<F> {
+        #[inline]
+        fn visit_expr(&mut self, e: &'a LExpr) {
+            (self.0)(e);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_decl(&mut v, d);
+}
+
 /// `universe` of an expression: itself and all sub-expressions, pre-order.
 pub fn universe_expr(e: &LExpr) -> Vec<&LExpr> {
     let mut out = Vec::new();
@@ -409,6 +423,20 @@ pub fn decl_pats(d: &LDecl) -> Vec<&LPat> {
     c.out
 }
 
+/// Zero-allocation version of `decl_pats`.
+#[inline]
+pub fn for_each_decl_pat<'a>(d: &'a LDecl, mut f: impl FnMut(&'a LPat)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LPat)> Visitor<'a> for V<F> {
+        #[inline]
+        fn visit_pat(&mut self, p: &'a LPat) {
+            (self.0)(p);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_decl(&mut v, d);
+}
+
 pub fn universe_pat(p: &LPat) -> Vec<&LPat> {
     struct U<'a>(Vec<&'a LPat>);
     impl<'a> Visitor<'a> for U<'a> {
@@ -453,6 +481,20 @@ pub fn decl_types(d: &LDecl) -> Vec<&LType> {
     let mut c = CollectTypes { out: Vec::new() };
     visit::walk_decl(&mut c, d);
     c.out
+}
+
+/// Zero-allocation version of `decl_types`.
+#[inline]
+pub fn for_each_decl_type<'a>(d: &'a LDecl, mut f: impl FnMut(&'a LType)) {
+    struct V<F>(F);
+    impl<'a, F: FnMut(&'a LType)> Visitor<'a> for V<F> {
+        #[inline]
+        fn visit_type(&mut self, t: &'a LType) {
+            (self.0)(t);
+        }
+    }
+    let mut v = V(&mut f);
+    visit::walk_decl(&mut v, d);
 }
 
 pub fn universe_type(t: &LType) -> Vec<&LType> {

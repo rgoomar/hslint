@@ -480,7 +480,7 @@ fn check_pat(loc: Span, e: LExpr, tyargs: Vec<LType>, args: Vec<LPat>, cx: &Cx) 
             in_pat_error(span, &Located::new(e.span, Expr::Var(c)), &Cx { nplusk: cx.nplusk, fun: None })
         }
         Expr::AppType(f, t) => {
-            let mut ts = vec![t];
+            let mut ts = vec![*t];
             ts.extend(tyargs);
             check_pat(loc, *f, ts, args, cx)
         }
@@ -490,7 +490,7 @@ fn check_pat(loc: Span, e: LExpr, tyargs: Vec<LType>, args: Vec<LPat>, cx: &Cx) 
         Expr::App(f, a) if tyargs.is_empty() || crate::ghc::is_914() => {
             let p = check_lpat(*a, cx)?;
             let mut ps = vec![p];
-            ps.extend(tyargs.into_iter().map(|t| Located::new(Span { sc: t.span.sc - 1, ..t.span }, Pat::Invis(t))));
+            ps.extend(tyargs.into_iter().map(|t| Located::new(Span { sc: t.span.sc - 1, ..t.span }, Pat::Invis(bx(t)))));
             ps.extend(args);
             check_pat(loc, *f, Vec::new(), ps, cx)
         }
@@ -518,9 +518,9 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
             Pat::Or(v)
         }
         Expr::Lit(l) => Pat::Lit(l),
-        Expr::OverLit(l) => Pat::NPat(Located::new(span, l), false),
+        Expr::OverLit(l) => Pat::NPat(bx(Located::new(span, l)), false),
         Expr::NegApp(inner) => match inner.node {
-            Expr::OverLit(l) => Pat::NPat(Located::new(inner.span, l), true),
+            Expr::OverLit(l) => Pat::NPat(bx(Located::new(inner.span, l)), true),
             other => {
                 let inner = Located::new(inner.span, other);
                 let d = crate::pretty::doc::beside(crate::pretty::doc::text("-"), ppr_pat_builder(&inner));
@@ -565,7 +565,7 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
             if cx.nplusk && opn.node.occ == "+" && opn.node.qual.is_none() {
                 if let (Expr::Var(n), Expr::OverLit(lit)) = (&l.node, &r.node) {
                     if matches!(lit.val, OverLitVal::Integral(_)) && !is_data_con(&n.node) {
-                        return Ok(Located::new(span, Pat::NPlusK(n.clone(), Located::new(r.span, lit.clone()))));
+                        return Ok(Located::new(span, Pat::NPlusK(n.clone(), bx(Located::new(r.span, lit.clone())))));
                     }
                 }
             }
@@ -599,7 +599,7 @@ fn check_apat(e: LExpr, cx: &Cx) -> PResult<LPat> {
                 None => sig.node.body,
                 Some(bndrs) => Located::new(sig.span, Type::ForAll(bx(ForAllTelescope::Invis(bndrs)), bx(sig.node.body))),
             };
-            Pat::Sig(bx(p), ty)
+            Pat::Sig(bx(p), bx(ty))
         }
         Expr::UntypedSplice(s) => Pat::Splice(s),
         Expr::EmbTy(t) => Pat::EmbTy(t),

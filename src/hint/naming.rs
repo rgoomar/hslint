@@ -173,7 +173,7 @@ pub fn naming_hint(ctx: &Ctx, seen: &FxHashSet<String>, d: &LDecl) -> Vec<Idea> 
     if matches!(d.node, Decl::Foreign(_)) {
         return vec![];
     }
-    if !ctx.wanted(Severity::Suggestion, "Use camelCase") {
+    if !ctx.want(super::want::USE_CAMEL_CASE) {
         return vec![];
     }
     let mut names = get_names(d);

@@ -1,6 +1,6 @@
 //! `Hint.NewType`: single-field data types that could be newtypes.
 
-use super::Ctx;
+use super::{want, Ctx};
 use crate::ast::*;
 use crate::config::{Note, Severity};
 use crate::hs::universe_type;
@@ -83,7 +83,7 @@ fn newtype_defn(defn: &DataDefn) -> Option<(DataDefn, LType)> {
         return None;
     }
     let mut d2 = defn.clone();
-    d2.cons = DataDefnCons::NewTypeCon(drop_cons_bang(&cons[0]));
+    d2.cons = DataDefnCons::NewTypeCon(Box::new(drop_cons_bang(&cons[0])));
     Some((d2, inside))
 }
 
@@ -92,34 +92,43 @@ fn should_suggest_strategies(defn: &DataDefn) -> bool {
 }
 
 pub fn newtype_hint(ctx: &Ctx, strict_fields: bool, d: &LDecl) -> Vec<Idea> {
-    let mut out = Vec::new();
-    let res = match &d.node {
-        Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn }) => newtype_defn(defn).map(|(d2, inside)| {
-            (Located::new(d.span, Decl::TyCl(TyClDecl::Data { name: name.clone(), tyvars: tyvars.clone(), infix: *infix, defn: d2 })), inside)
-        }),
-        Decl::Inst(InstDecl::DataFamInst(f)) => newtype_defn(&f.defn).map(|(d2, inside)| {
-            let mut f2 = f.clone();
-            f2.defn = d2;
-            (Located::new(d.span, Decl::Inst(InstDecl::DataFamInst(f2))), inside)
-        }),
-        _ => None,
-    };
-    if let Some((new_decl, inside)) = res {
-        let lazy = if strict_fields {
-            matches!(&inside.node, Type::Bang(SrcBang { strict: Some(false), .. }, _))
-        } else {
-            !matches!(&inside.node, Type::Bang(SrcBang { strict: Some(true), .. }, _))
-        };
-        let notes = if lazy { vec![Note::DecreasesLaziness] } else { vec![] };
-        out.push(ctx.raw_idea(Severity::Suggestion, "Use newtype instead of data", d.span, show_decl(d), Some(show_decl(&new_decl)), notes, vec![]));
+    let want_nt = ctx.want(want::USE_NEWTYPE);
+    let want_ds = ctx.want(want::USE_DERIVING_STRAT);
+    if !want_nt && !want_ds {
+        return Vec::new();
     }
-    let strategies = match &d.node {
-        Decl::TyCl(TyClDecl::Data { defn, .. }) => should_suggest_strategies(defn),
-        Decl::Inst(InstDecl::DataFamInst(f)) => should_suggest_strategies(&f.defn),
-        _ => false,
-    };
-    if strategies {
-        out.push(ctx.raw_idea(Severity::Ignore, "Use DerivingStrategies", d.span, show_decl(d), None, vec![], vec![]));
+    let mut out = Vec::new();
+    if want_nt {
+        let res = match &d.node {
+            Decl::TyCl(TyClDecl::Data { name, tyvars, infix, defn }) => newtype_defn(defn).map(|(d2, inside)| {
+                (Located::new(d.span, Decl::TyCl(TyClDecl::Data { name: name.clone(), tyvars: tyvars.clone(), infix: *infix, defn: Box::new(d2) })), inside)
+            }),
+            Decl::Inst(InstDecl::DataFamInst(f)) => newtype_defn(&f.defn).map(|(d2, inside)| {
+                let mut f2 = (**f).clone();
+                f2.defn = d2;
+                (Located::new(d.span, Decl::Inst(InstDecl::DataFamInst(Box::new(f2)))), inside)
+            }),
+            _ => None,
+        };
+        if let Some((new_decl, inside)) = res {
+            let lazy = if strict_fields {
+                matches!(&inside.node, Type::Bang(SrcBang { strict: Some(false), .. }, _))
+            } else {
+                !matches!(&inside.node, Type::Bang(SrcBang { strict: Some(true), .. }, _))
+            };
+            let notes = if lazy { vec![Note::DecreasesLaziness] } else { vec![] };
+            out.push(ctx.raw_idea(Severity::Suggestion, "Use newtype instead of data", d.span, show_decl(d), Some(show_decl(&new_decl)), notes, vec![]));
+        }
+    }
+    if want_ds {
+        let strategies = match &d.node {
+            Decl::TyCl(TyClDecl::Data { defn, .. }) => should_suggest_strategies(defn),
+            Decl::Inst(InstDecl::DataFamInst(f)) => should_suggest_strategies(&f.defn),
+            _ => false,
+        };
+        if strategies {
+            out.push(ctx.raw_idea(Severity::Ignore, "Use DerivingStrategies", d.span, show_decl(d), None, vec![], vec![]));
+        }
     }
     out
 }

@@ -1,9 +1,9 @@
 //! `Hint.Lambda`: eta reduction, redundant and avoidable lambdas, sections.
 
-use super::{rspan, Ctx};
+use super::{rspan, want, Ctx};
 use crate::ast::*;
 use crate::config::{Note, Severity};
-use crate::freevars::{all_vars_mg, pvars_list, vars};
+use crate::freevars::{all_vars_mg, expr_has_free_var, pvars_list, vars};
 use crate::hs::*;
 use crate::idea::{Idea, RSpan, RType, Refactoring};
 use crate::pretty::ppr::{is_sym_rdr, ppr_bind, show, show_expr};
@@ -54,12 +54,12 @@ fn eta_reduce_ref<'a>(mut ps: &'a [LPat], mut body: &'a LExpr) -> (usize, &'a LE
         if let Some((last, init)) = ps.split_last() {
             if let Some(p) = view_pvar(last) {
                 match &body.node {
-                    Expr::App(x, y) if view_var(y) == Some(p) && !vars(x).contains(p) && !has_quasi_quote(x) => {
+                    Expr::App(x, y) if view_var(y) == Some(p) && !expr_has_free_var(x, p) && !has_quasi_quote(x) => {
                         ps = init;
                         body = x;
                         continue;
                     }
-                    Expr::OpApp(x, op, y) if is_dol(op) && view_var(y) == Some(p) && !vars(x).contains(p) && !has_quasi_quote(x) => {
+                    Expr::OpApp(x, op, y) if is_dol(op) && view_var(y) == Some(p) && !expr_has_free_var(x, p) && !has_quasi_quote(x) => {
                         ps = init;
                         body = x;
                         continue;
@@ -177,6 +177,9 @@ fn lambda_bind(ctx: &Ctx, b: &Bind, span: Span, rtype: RType, out: &mut Vec<Idea
         (sub, tpl)
     };
     if matches!(m.grhss.binds, LocalBinds::Empty) && is_lambda(from_paren(orig_body)) && !pats_have_exprs(pats) {
+        if !ctx.want(want::REDUNDANT_LAMBDA) {
+            return;
+        }
         let (new_pats, new_body) = from_lambda(&lambda(pats.clone(), orig_body.clone()));
         let (sub, tpl) = mk_subts_and_tpl(&new_pats, &new_body);
         let gen_ = |ps: Vec<LPat>| {
@@ -184,14 +187,14 @@ fn lambda_bind(ctx: &Ctx, b: &Bind, span: Span, rtype: RType, out: &mut Vec<Idea
             reform(b, &m.ctxt, p2, b2)
         };
         let refacts = if matches!(new_body.node, Expr::Case(..)) { vec![] } else { vec![Refactoring::Replace { rtype, pos: rspan(span), subts: sub, orig: tpl }] };
-        if !ctx.wanted(Severity::Warning, "Redundant lambda") {
-            return;
-        }
         out.push(ctx.raw_idea(Severity::Warning, "Redundant lambda", span, show_bind(b), Some(show_bind(&gen_(pats.clone()))), vec![], refacts));
         return;
     }
+    if !ctx.want(want::ETA_REDUCE) {
+        return;
+    }
     let (new_len, new_body_ref) = eta_reduce_ref(pats, orig_body);
-    if new_len < pats.len() && ctx.wanted(Severity::Warning, "Eta reduce") {
+    if new_len < pats.len() {
         let dropped = pvars_list(&pats[new_len..]);
         // `varss bind`: the free variables of the local bindings
         let used = crate::freevars::all_vars_local_binds(&m.grhss.binds).free;
@@ -212,33 +215,37 @@ fn span_of_reform(a: Span, b: Span) -> Span {
     a.combine(b)
 }
 
-/// `universeBi decl :: [LHsBind]`
-fn decl_binds(d: &LDecl) -> Vec<&LBind> {
-    struct C<'a>(Vec<&'a LBind>);
-    impl<'a> Visitor<'a> for C<'a> {
+/// Zero-allocation version of `universe_parent_bi`.
+fn visit_universe_parent_bi<'a>(d: &'a LDecl, mut f: impl FnMut(Option<&'a LExpr>, &'a LExpr)) {
+    fn go<'a>(p: &'a LExpr, f: &mut impl FnMut(Option<&'a LExpr>, &'a LExpr)) {
+        for_each_expr_child(p, |c| {
+            f(Some(p), c);
+            go(c, f);
+        });
+    }
+    for_each_decl_expr(d, |e| {
+        f(None, e);
+        go(e, &mut f);
+    });
+}
+
+/// Zero-allocation version of `decl_binds`.
+fn for_each_decl_bind<'a>(d: &'a LDecl, mut f: impl FnMut(&'a LBind)) {
+    struct C<F>(F);
+    impl<'a, F: FnMut(&'a LBind)> Visitor<'a> for C<F> {
         fn visit_bind(&mut self, b: &'a LBind) {
-            self.0.push(b);
+            (self.0)(b);
             walk_bind(self, b)
         }
     }
-    let mut c = C(Vec::new());
+    let mut c = C(&mut f);
     crate::visit::walk_decl(&mut c, d);
-    c.0
 }
 
 /// `universeParentBi decl :: [(Maybe LHsExpr, LHsExpr)]`
 pub fn universe_parent_bi(d: &LDecl) -> Vec<(Option<&LExpr>, &LExpr)> {
     let mut out = Vec::new();
-    fn go<'a>(p: &'a LExpr, out: &mut Vec<(Option<&'a LExpr>, &'a LExpr)>) {
-        for_each_expr_child(p, |c| {
-            out.push((Some(p), c));
-            go(c, out);
-        });
-    }
-    for e in decl_exprs(d) {
-        out.push((None, e));
-        go(e, &mut out);
-    }
+    visit_universe_parent_bi(d, |p, e| out.push((p, e)));
     out
 }
 
@@ -422,7 +429,7 @@ fn idea(ctx: &Ctx, sev: Severity, hint: &str, from: &LExpr, to: &LExpr, r: Vec<R
 }
 
 /// `lambdaExp`
-fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
+pub(super) fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
     // ((+) x) ==> (x +)
     if let Expr::Par(inner) = &o.node {
         if let Expr::App(oper, y) = &inner.node {
@@ -467,12 +474,12 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
         return;
     }
     // Avoid lambda
-    {
+    if ctx.want_any(want::AVOID_LAMBDA_SUGG | want::AVOID_LAMBDA_WARN | want::AVOID_LAMBDA_INFIX_SUGG | want::AVOID_LAMBDA_INFIX_WARN) {
         let (res, refact) = nice_lambda_r(p, vec![], o);
         let ok = !is_lambda(&res)
             && (!p.is_some_and(is_op_app) || !is_op_app(&res) || p.is_some_and(is_dollar_app))
             && !has_quasi_quote(&res)
-            && !vars(o).contains("runST");
+            && !expr_has_free_var(o, "runST");
         if ok {
             let name =
                 if count_right_sections(&res) > count_right_sections(o) { "Avoid lambda using `infix`" } else { "Avoid lambda" };
@@ -493,17 +500,19 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
         }
     }
     // Collapse lambdas
-    if let Some((orig_pats, orig_body)) = simple_lambda(o) {
-        if is_lambda(from_paren(orig_body)) && !pats_have_exprs(orig_pats) && !p.is_some_and(is_lambda) {
-            let (pats, body) = from_lambda(o);
-            let (opats, vs) = mk_orig_pats(None, &pats);
-            let mut subts = vec![("body".to_string(), rspan(body.span))];
-            subts.extend(vs.iter().zip(pats.iter()).map(|(v, p)| (v.clone(), rspan(p.span))));
-            let template = show_expr(&lambda(opats, var_body()));
-            let to = lambda(pats, body);
-            let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(o.span), subts, orig: template };
-            out.extend(idea(ctx, Severity::Suggestion, "Collapse lambdas", o, &to, vec![r]));
-            return;
+    if ctx.want(want::COLLAPSE_LAMBDAS) {
+        if let Some((orig_pats, orig_body)) = simple_lambda(o) {
+            if is_lambda(from_paren(orig_body)) && !pats_have_exprs(orig_pats) && !p.is_some_and(is_lambda) {
+                let (pats, body) = from_lambda(o);
+                let (opats, vs) = mk_orig_pats(None, &pats);
+                let mut subts = vec![("body".to_string(), rspan(body.span))];
+                subts.extend(vs.iter().zip(pats.iter()).map(|(v, p)| (v.clone(), rspan(p.span))));
+                let template = show_expr(&lambda(opats, var_body()));
+                let to = lambda(pats, body);
+                let r = Refactoring::Replace { rtype: RType::Expr, pos: rspan(o.span), subts, orig: template };
+                out.extend(idea(ctx, Severity::Suggestion, "Collapse lambdas", o, &to, vec![r]));
+                return;
+            }
         }
     }
     // \x -> (x, y) and \x -> case x of ...
@@ -513,12 +522,12 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
         }
         let Some(x) = view_pvar(&ps[0]) else { return };
         match &body.node {
-            Expr::ExplicitTuple(args, boxity) => {
+            Expr::ExplicitTuple(args, boxity) if ctx.want(want::USE_TUPLE_SECTION) => {
                 let is_x = |a: &Located<TupArg>| matches!(&a.node, TupArg::Present(e) if view_var(e) == Some(x));
                 let n = args.iter().filter(|a| is_x(a)).count();
                 if n == 1 {
                     let others_use_x = args.iter().filter(|a| !is_x(a)).any(|a| match &a.node {
-                        TupArg::Present(e) => vars(e).contains(x),
+                        TupArg::Present(e) => expr_has_free_var(e, x),
                         TupArg::Missing => false,
                     });
                     if !others_use_x {
@@ -585,16 +594,40 @@ fn lambda_exp(ctx: &Ctx, p: Option<&LExpr>, o: &LExpr, out: &mut Vec<Idea>) {
     }
 }
 
+pub(super) fn lambda_hint_binds_only(ctx: &Ctx, d: &LDecl, out: &mut Vec<Idea>) {
+    if ctx.want_any(want::REDUNDANT_LAMBDA | want::ETA_REDUCE) {
+        if let Decl::Val(b) = &d.node {
+            lambda_bind(ctx, b, d.span, RType::Decl, out);
+        }
+        for_each_decl_bind(d, |b| {
+            lambda_bind(ctx, &b.node, b.span, RType::Bind, out);
+        });
+    }
+}
+
 pub fn lambda_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
-    for (p, o) in universe_parent_bi(d) {
-        lambda_exp(ctx, p, o, &mut out);
+    const EXP_MASK: u64 = want::USE_SECTION
+        | want::AVOID_LAMBDA_SUGG
+        | want::AVOID_LAMBDA_WARN
+        | want::AVOID_LAMBDA_INFIX_SUGG
+        | want::AVOID_LAMBDA_INFIX_WARN
+        | want::COLLAPSE_LAMBDAS
+        | want::USE_TUPLE_SECTION
+        | want::USE_LAMBDA
+        | want::USE_LAMBDA_CASE;
+    if ctx.want_any(EXP_MASK) {
+        visit_universe_parent_bi(d, |p, o| {
+            lambda_exp(ctx, p, o, &mut out);
+        });
     }
-    if let Decl::Val(b) = &d.node {
-        lambda_bind(ctx, b, d.span, RType::Decl, &mut out);
-    }
-    for b in decl_binds(d) {
-        lambda_bind(ctx, &b.node, b.span, RType::Bind, &mut out);
+    if ctx.want_any(want::REDUNDANT_LAMBDA | want::ETA_REDUCE) {
+        if let Decl::Val(b) = &d.node {
+            lambda_bind(ctx, b, d.span, RType::Decl, &mut out);
+        }
+        for_each_decl_bind(d, |b| {
+            lambda_bind(ctx, &b.node, b.span, RType::Bind, &mut out);
+        });
     }
     out
 }

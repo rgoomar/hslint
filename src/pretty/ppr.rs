@@ -503,7 +503,7 @@ pub fn ppr_splice(s: &Splice, dollar: bool) -> Doc {
                 ppr_lexpr(e)
             }
         }
-        Splice::QuasiQuote(q, body) => hcat(vec![char('['), ppr_rdr(&q.node), vbar(), t(&body.node), t("|]")]),
+        Splice::QuasiQuote(b) => hcat(vec![char('['), ppr_rdr(&b.0.node), vbar(), t(&b.1.node), t("|]")]),
     }
 }
 
@@ -646,15 +646,15 @@ pub fn ppr_stmt(s: &LStmt) -> Doc {
         Stmt::Let(b) => hsep(vec![t("let"), ppr_local_binds(b)]),
         Stmt::Body(e) => ppr_lexpr(e),
         Stmt::Par(blocks) => sep(punctuate(t(" | "), blocks.iter().map(|b| interpp_sp_comma(b.iter().map(ppr_stmt).collect())).collect())),
-        Stmt::Trans { form, stmts, using, by } => {
-            let mut v: Vec<Doc> = stmts.iter().map(ppr_stmt).collect();
-            let pby = match by {
+        Stmt::Trans(ts) => {
+            let mut v: Vec<Doc> = ts.stmts.iter().map(ppr_stmt).collect();
+            let pby = match &ts.by {
                 None => empty(),
                 Some(b) => sp(t("by"), ppr_lexpr(b)),
             };
-            v.push(match form {
-                TransForm::Then => sep(vec![t("then"), nest(2, ppr_lexpr(using)), nest(2, pby)]),
-                TransForm::Group => sep(vec![t("then group"), nest(2, pby), nest(2, sp(t("using"), ppr_lexpr(using)))]),
+            v.push(match ts.form {
+                TransForm::Then => sep(vec![t("then"), nest(2, ppr_lexpr(&ts.using)), nest(2, pby)]),
+                TransForm::Group => sep(vec![t("then group"), nest(2, pby), nest(2, sp(t("using"), ppr_lexpr(&ts.using)))]),
             });
             sep(punctuate(comma(), v))
         }
@@ -895,7 +895,8 @@ pub fn ppr_sig(s: &Sig) -> Doc {
             let body = sp(pp_inl, ppr_var_sig(std::slice::from_ref(n), interpp_sp_comma(tys.iter().map(ppr_sig_type).collect())));
             sp(sp(pfx, body), t("#-}"))
         }
-        Sig::SpecSigE(b, e, p) => {
+        Sig::SpecSigE(bx_) => {
+            let (b, e, p) = &**bx_;
             let pfx = if p.src.is_empty() { t("{-# SPECIALISE") } else { t(&p.src) };
             // `pprInline` leaves the keyword to the pragma's source text
             let pp_inl = ppr_activation(&p.activation);

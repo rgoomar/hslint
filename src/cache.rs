@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"HSLINT\x00\x01";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 struct Header {

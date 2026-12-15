@@ -1,7 +1,7 @@
 //! `Hint.List`: list literals, `:`, and list comprehensions.
 
 use super::lambda::subst_vars;
-use super::{rspan, Ctx};
+use super::{rspan, want, Ctx};
 use crate::ast::*;
 use crate::config::Severity;
 use crate::freevars::{all_vars_stmt, pvars};
@@ -188,7 +188,7 @@ fn type_string() -> LType {
 
 /// `stringType`: `[Char]` as `String`.
 fn string_type(ctx: &Ctx, d: &LDecl, out: &mut Vec<Idea>) {
-    if !ctx.wanted(Severity::Ignore, "Use String") {
+    if !ctx.want(want::USE_STRING) {
         return;
     }
     let tys: Vec<&LType> = match &d.node {
@@ -343,7 +343,7 @@ fn list_comp_check_guards(ctx: &Ctx, o: &LExpr, flavour: &DoFlavour, stmts: &[LS
     }
 }
 
-fn list_comp(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
+pub(super) fn list_comp(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
     match &o.node {
         Expr::Do(fl @ (DoFlavour::ListComp | DoFlavour::MonadComp), stmts, _) => {
             return list_comp_check_guards(ctx, o, fl, &stmts.node, out);
@@ -366,19 +366,35 @@ fn list_comp(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
     }
 }
 
+/// Run `list_exp`, `string_type`, and `list_pat` (skipping `list_comp` which
+/// is handled by the fused expression pass).
+pub(super) fn list_hint_no_comp(ctx: &Ctx, overloaded_lists: bool, d: &LDecl, out: &mut Vec<Idea>) {
+    let want_cons = ctx.want(want::USE_CONS);
+    let want_list = !overloaded_lists && ctx.want(want::USE_LIST_LITERAL);
+    if want_cons || want_list {
+        for_each_decl_expr(d, |e| list_exp(ctx, !want_list, !want_cons, e, out));
+    }
+    string_type(ctx, d, out);
+    if ctx.want(want::USE_LIST_PAT) {
+        for_each_decl_pat(d, |p| list_pat(ctx, p, out));
+    }
+}
+
 pub fn list_hint(ctx: &Ctx, overloaded_lists: bool, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
-    for e in decl_exprs(d) {
-        list_exp(ctx, overloaded_lists, false, e, &mut out);
+    let want_cons = ctx.want(want::USE_CONS);
+    let want_list = !overloaded_lists && ctx.want(want::USE_LIST_LITERAL);
+    if want_cons || want_list {
+        for_each_decl_expr(d, |e| list_exp(ctx, !want_list, !want_cons, e, &mut out));
     }
     string_type(ctx, d, &mut out);
-    for p in decl_pats(d) {
-        list_pat(ctx, p, &mut out);
+    if ctx.want(want::USE_LIST_PAT) {
+        for_each_decl_pat(d, |p| list_pat(ctx, p, &mut out));
     }
-    for top in decl_exprs(d) {
-        for e in universe_expr(top) {
-            list_comp(ctx, e, &mut out);
-        }
+    if ctx.want_any(want::SHORT_CIRCUIT_COMP | want::REDUNDANT_TRUE_GUARDS | want::MOVE_GUARDS_FORWARD | want::MOVE_MAP_COMP) {
+        for_each_decl_expr(d, |top| {
+            visit_universe_expr(top, |e| list_comp(ctx, e, &mut out));
+        });
     }
     out
 }

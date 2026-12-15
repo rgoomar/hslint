@@ -35,8 +35,6 @@ pub struct ModuleEx {
     pub ext_flags: ExtFlags,
     /// The extensions given on the command line and configuration.
     pub configured: Vec<Ext>,
-    /// The source text after preprocessing.
-    pub source: String,
 }
 
 impl ModuleEx {
@@ -101,20 +99,31 @@ pub fn error_context(line: u32, src: &str) -> String {
 pub fn decode_source(file: &str, bytes: &[u8]) -> Result<String, ParseFailure> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Ok(s.to_string()),
-        Err(_) => {
-            let offset = invalid_utf8_offset(bytes);
-            let before = &bytes[..offset];
-            let line = before.iter().filter(|b| **b == b'\n').count() as u32 + 1;
-            let line_start = before.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
-            let col = lenient_decode(&bytes[line_start..offset]).chars().count() as u32 + 1;
-            let lenient = lenient_decode(bytes);
-            let msg = match bytes.get(offset) {
-                Some(b) => format!("invalid UTF-8: cannot decode byte 0x{:02x}", b),
-                None => "invalid UTF-8".to_string(),
-            };
-            Err(ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient), fatal: false })
-        }
+        Err(_) => Err(invalid_utf8_failure(file, bytes)),
     }
+}
+
+/// Zero-copy version of `decode_source` that consumes owned `Vec<u8>`.
+pub fn decode_source_owned(file: &str, bytes: Vec<u8>) -> Result<String, ParseFailure> {
+    match String::from_utf8(bytes) {
+        Ok(s) => Ok(s),
+        Err(e) => Err(invalid_utf8_failure(file, e.as_bytes())),
+    }
+}
+
+#[cold]
+pub fn invalid_utf8_failure(file: &str, bytes: &[u8]) -> ParseFailure {
+    let offset = invalid_utf8_offset(bytes);
+    let before = &bytes[..offset];
+    let line = before.iter().filter(|b| **b == b'\n').count() as u32 + 1;
+    let line_start = before.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
+    let col = lenient_decode(&bytes[line_start..offset]).chars().count() as u32 + 1;
+    let lenient = lenient_decode(bytes);
+    let msg = match bytes.get(offset) {
+        Some(b) => format!("invalid UTF-8: cannot decode byte 0x{:02x}", b),
+        None => "invalid UTF-8".to_string(),
+    };
+    ParseFailure { file: file.to_string(), loc: Loc::new(line, col), end: Loc::new(line, col), msg, context: error_context(line, &lenient), fatal: false }
 }
 
 /// HLint's `invalidUtf8Offset`: the first byte that does not start a
@@ -275,7 +284,6 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
             crate::annotate::annotate_module(&mut module, &pm.comments);
             let fixes = fixities_from_module(&module);
             apply_fixities_module_with_local(&fixes, &flags.fixity_table, &mut module);
-            let source = unlit_owned.or(pre_owned).unwrap_or_else(|| src.to_string());
             Ok(ModuleEx {
                 module,
                 comments: pm.comments,
@@ -283,7 +291,6 @@ pub fn parse_module_ex(flags: &ParseFlags, file: &str, src: &str) -> Result<Modu
                 exts: ff.exts,
                 ext_flags: ff.flags,
                 configured: flags.base.enabled.clone(),
-                source,
             })
         }
         Err((e, efile)) => {
