@@ -593,15 +593,80 @@ fn list_diff<T: PartialEq + Clone>(a: &[T], b: &[T]) -> Vec<T> {
     a
 }
 
+fn is_checkable_ext(e: Ext) -> bool {
+    use Ext::*;
+    matches!(
+        e,
+        NumDecimals
+            | DeriveLift
+            | DeriveAnyClass
+            | RecursiveDo
+            | ParallelListComp
+            | FunctionalDependencies
+            | ImplicitParams
+            | TypeApplications
+            | EmptyDataDecls
+            | TypeData
+            | EmptyCase
+            | KindSignatures
+            | BangPatterns
+            | TemplateHaskell
+            | TemplateHaskellQuotes
+            | ForeignFunctionInterface
+            | PatternGuards
+            | StandaloneDeriving
+            | TypeOperators
+            | RecordWildCards
+            | NamedFieldPuns
+            | UnboxedTuples
+            | PackageImports
+            | QuasiQuotes
+            | ViewPatterns
+            | InstanceSigs
+            | DefaultSignatures
+            | DeriveDataTypeable
+            | DeriveFunctor
+            | DeriveFoldable
+            | DeriveTraversable
+            | DeriveGeneric
+            | GeneralizedNewtypeDeriving
+            | MultiWayIf
+            | NumericUnderscores
+            | LambdaCase
+            | TupleSections
+            | OverloadedStrings
+            | OverloadedLists
+            | OverloadedLabels
+            | Arrows
+            | TransformListComp
+            | MagicHash
+            | PatternSynonyms
+            | ImportQualifiedPost
+            | StandaloneKindSignatures
+            | OverloadedRecordDot
+    )
+}
+
 pub fn extensions_hint(ctx: &Ctx) -> Vec<Idea> {
+    if !ctx.wanted(Severity::Warning, "Unused LANGUAGE pragma") {
+        return vec![];
+    }
     let pragmas = module_pragmas(ctx.m);
     let langs = language_pragmas(&pragmas);
     if langs.is_empty() {
         return vec![];
     }
+    let extensions: BTreeSet<Ext> = langs.iter().flat_map(|(_, xs)| xs.iter().filter_map(|x| read_extension(x))).collect();
+    // Fast bail-out: if none of the module's LANGUAGE pragmas are checkable for
+    // usage or implied by another pragma in the module, skip the full AST walk!
+    let any_candidate = extensions
+        .iter()
+        .any(|&e| is_checkable_ext(e) || extension_implied_enabled_by(e).iter().any(|a| extensions.contains(a)));
+    if !any_candidate {
+        return vec![];
+    }
     let f = facts(&ctx.m.module);
     let used_th = f.used_th();
-    let extensions: BTreeSet<Ext> = langs.iter().flat_map(|(_, xs)| xs.iter().filter_map(|x| read_extension(x))).collect();
     let useful: BTreeSet<Ext> = if used_th {
         extensions.iter().copied().filter(|e| *e != Ext::TemplateHaskell || f.used_ext(Ext::TemplateHaskell)).collect()
     } else {

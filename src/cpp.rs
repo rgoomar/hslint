@@ -248,10 +248,41 @@ fn classify_rhs(ansi: bool, args: &[String], ws: &[String]) -> Vec<(ArgOrText, S
 // Tokenising (cpphs's Tokenise module)
 
 #[derive(Clone, Debug)]
-enum WordStyle {
-    Ident(String),
-    Other(String),
+enum WordStyle<'a> {
+    Ident(std::borrow::Cow<'a, str>),
+    Other(std::borrow::Cow<'a, str>),
     Cmd(Option<HashDefine>),
+}
+
+impl WordStyle<'_> {
+    fn into_owned(self) -> WordStyle<'static> {
+        match self {
+            WordStyle::Ident(s) => WordStyle::Ident(std::borrow::Cow::Owned(s.into_owned())),
+            WordStyle::Other(s) => WordStyle::Other(std::borrow::Cow::Owned(s.into_owned())),
+            WordStyle::Cmd(c) => WordStyle::Cmd(c),
+        }
+    }
+}
+
+#[inline]
+fn ident0_byte(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'`'
+}
+#[inline]
+fn ident1_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'\'' || b == b'_' || b == b'`'
+}
+#[inline]
+fn symbol_byte(b: u8) -> bool {
+    matches!(b, b':' | b'!' | b'#' | b'$' | b'%' | b'&' | b'*' | b'+' | b'.' | b'/' | b'<' | b'=' | b'>' | b'?' | b'@' | b'\\' | b'^' | b'|' | b'-' | b'~')
+}
+#[inline]
+fn single_byte(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b',' | b'[' | b']' | b';' | b'{' | b'}')
+}
+#[inline]
+fn space_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t'
 }
 
 fn ident0(c: char) -> bool {
@@ -259,15 +290,6 @@ fn ident0(c: char) -> bool {
 }
 fn ident1(c: char) -> bool {
     c.is_alphanumeric() || c == '\'' || c == '_' || c == '`'
-}
-fn symbol(c: char) -> bool {
-    ":!#$%&*+./<=>?@\\^|-~".contains(c)
-}
-fn single(c: char) -> bool {
-    "(),[];{}".contains(c)
-}
-fn space(c: char) -> bool {
-    c == ' ' || c == '\t'
 }
 fn white(c: char) -> char {
     match c {
@@ -278,61 +300,52 @@ fn white(c: char) -> char {
 }
 
 /// Tokenise text as Haskell (with `lang`), recognising `\n#` directives.
-/// The text is the lines joined with newlines.
-fn tokenise(strip_eol: bool, strip_comments: bool, ansi: bool, text: &str) -> Vec<WordStyle> {
-    let cs: Vec<char> = text.chars().collect();
-    let n = cs.len();
-    let mut out: Vec<WordStyle> = Vec::new();
-    let mut i = 0;
-    let mut acc = String::new();
-    fn emit(out: &mut Vec<WordStyle>, acc: &mut String) {
-        if !acc.is_empty() {
-            out.push(WordStyle::Other(std::mem::take(acc)));
-        }
-    }
-    let at = |i: usize, s: &str| -> bool {
-        let mut k = i;
-        for c in s.chars() {
-            if k >= n || cs[k] != c {
-                return false;
+/// Scans UTF-8 bytes directly and borrows slices from `text` without
+/// allocating a `Vec<char>` or per-token `String`s.
+fn tokenise<'a>(strip_eol: bool, strip_comments: bool, ansi: bool, text: &'a str) -> Vec<WordStyle<'a>> {
+    use std::borrow::Cow;
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<WordStyle<'a>> = Vec::with_capacity(n / 6 + 8);
+    let mut i = 0usize;
+    let mut acc_start: Option<usize> = None;
+    let flush = |out: &mut Vec<WordStyle<'a>>, acc_start: &mut Option<usize>, end: usize| {
+        if let Some(s) = acc_start.take() {
+            if s < end {
+                out.push(WordStyle::Other(Cow::Borrowed(&text[s..end])));
             }
-            k += 1;
         }
-        true
     };
     while i < n {
-        let c = cs[i];
-        if c == '\n' && i + 1 < n && cs[i + 1] == '#' {
-            emit(&mut out, &mut acc);
-            // cpp mode: lex the directive line
+        let b = bytes[i];
+        if b == b'\n' && i + 1 < n && bytes[i + 1] == b'#' {
+            flush(&mut out, &mut acc_start, i);
             i += 2;
-            let (cmd, ni) = lex_cpp_line(&cs, i, ansi);
+            let (cmd, ni) = lex_cpp_line(text, i, ansi);
             out.push(WordStyle::Cmd(cmd));
             i = ni;
             continue;
         }
-        if at(i, "--") {
-            emit(&mut out, &mut acc);
+        if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
-            while i < n && cs[i] != '\n' {
-                i += 1;
-            }
-            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            i = match memchr::memchr(b'\n', &bytes[i + 2..]) {
+                Some(off) => i + 2 + off,
+                None => n,
+            };
+            out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
             continue;
         }
-        if at(i, "{-") {
-            emit(&mut out, &mut acc);
+        if b == b'{' && i + 1 < n && bytes[i + 1] == b'-' {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
             i += 2;
             let mut depth = 0i32;
-            loop {
-                if i >= n {
-                    break;
-                }
-                if at(i, "{-") {
+            while i < n {
+                if bytes[i] == b'{' && i + 1 < n && bytes[i + 1] == b'-' {
                     depth += 1;
                     i += 2;
-                } else if at(i, "-}") {
+                } else if bytes[i] == b'-' && i + 1 < n && bytes[i + 1] == b'}' {
                     i += 2;
                     if depth == 0 {
                         break;
@@ -342,132 +355,207 @@ fn tokenise(strip_eol: bool, strip_comments: bool, ansi: bool, text: &str) -> Ve
                     i += 1;
                 }
             }
-            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
             continue;
         }
-        if strip_comments && at(i, "/*") {
-            emit(&mut out, &mut acc);
+        if strip_comments && b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            flush(&mut out, &mut acc_start, i);
             let mut s = String::from("  ");
             i += 2;
-            while i < n && !at(i, "*/") {
-                s.push(white(cs[i]));
-                i += 1;
+            while i < n && !(bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/') {
+                if bytes[i] < 0x80 {
+                    s.push(white(bytes[i] as char));
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    s.push(' ');
+                    i += ch.len_utf8();
+                }
             }
             if i < n {
                 s.push_str("  ");
                 i += 2;
             }
-            out.push(WordStyle::Other(s));
+            out.push(WordStyle::Other(Cow::Owned(s)));
             continue;
         }
-        if strip_eol && at(i, "//") {
-            emit(&mut out, &mut acc);
-            let mut s = String::from("  ");
-            i += 2;
-            while i < n && cs[i] != '\n' {
-                s.push(' ');
-                i += 1;
-            }
-            out.push(WordStyle::Other(s));
+        if strip_eol && b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            flush(&mut out, &mut acc_start, i);
+            let end = match memchr::memchr(b'\n', &bytes[i + 2..]) {
+                Some(off) => i + 2 + off,
+                None => n,
+            };
+            let char_count = if text[i + 2..end].is_ascii() {
+                end - (i + 2)
+            } else {
+                text[i + 2..end].chars().count()
+            };
+            let s = " ".repeat(2 + char_count);
+            i = end;
+            out.push(WordStyle::Other(Cow::Owned(s)));
             continue;
         }
-        if c == '"' {
-            emit(&mut out, &mut acc);
+        if b == b'"' {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
             i += 1;
             while i < n {
-                if cs[i] == '\\' && i + 1 < n && (cs[i + 1] == '\\' || cs[i + 1] == '"') {
-                    i += 2;
-                    continue;
-                }
-                if cs[i] == '"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push(WordStyle::Other(cs[s..i].iter().collect()));
-            continue;
-        }
-        if c == '\'' {
-            if at(i, "''") {
-                emit(&mut out, &mut acc);
-                acc.push_str("''");
-                i += 2;
-                continue;
-            }
-            if i + 1 < n && cs[i + 1] == '\\' {
-                emit(&mut out, &mut acc);
-                let s = i;
-                i += 1;
-                while i < n {
-                    if cs[i] == '\\' && i + 1 < n && (cs[i + 1] == '\\' || cs[i + 1] == '\'') {
+                if let Some(off) = memchr::memchr2(b'\\', b'"', &bytes[i..]) {
+                    i += off;
+                    if bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'\\' || bytes[i + 1] == b'"') {
                         i += 2;
                         continue;
                     }
-                    if cs[i] == '\'' {
+                    if bytes[i] == b'"' {
                         i += 1;
                         break;
                     }
                     i += 1;
+                } else {
+                    i = n;
+                    break;
                 }
-                out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            }
+            out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
+            continue;
+        }
+        if b == b'\'' {
+            if i + 1 < n && bytes[i + 1] == b'\'' {
+                flush(&mut out, &mut acc_start, i);
+                acc_start = Some(i);
+                i += 2;
                 continue;
             }
-            if i + 2 < n && cs[i + 2] == '\'' {
-                emit(&mut out, &mut acc);
-                out.push(WordStyle::Other(cs[i..i + 3].iter().collect()));
-                i += 3;
+            if i + 1 < n && bytes[i + 1] == b'\\' {
+                flush(&mut out, &mut acc_start, i);
+                let s = i;
+                i += 1;
+                while i < n {
+                    if let Some(off) = memchr::memchr2(b'\\', b'\'', &bytes[i..]) {
+                        i += off;
+                        if bytes[i] == b'\\' && i + 1 < n && (bytes[i + 1] == b'\\' || bytes[i + 1] == b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    } else {
+                        i = n;
+                        break;
+                    }
+                }
+                out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
                 continue;
             }
-            emit(&mut out, &mut acc);
-            acc.push('\'');
+            if i + 1 < n {
+                let c1_len = if bytes[i + 1] < 0x80 { 1 } else { text[i + 1..].chars().next().unwrap().len_utf8() };
+                if i + 1 + c1_len < n && bytes[i + 1 + c1_len] == b'\'' {
+                    flush(&mut out, &mut acc_start, i);
+                    let end = i + 2 + c1_len;
+                    out.push(WordStyle::Other(Cow::Borrowed(&text[i..end])));
+                    i = end;
+                    continue;
+                }
+            }
+            flush(&mut out, &mut acc_start, i);
+            acc_start = Some(i);
             i += 1;
             continue;
         }
-        if single(c) {
-            emit(&mut out, &mut acc);
-            out.push(WordStyle::Other(c.to_string()));
+        if single_byte(b) {
+            flush(&mut out, &mut acc_start, i);
+            out.push(WordStyle::Other(Cow::Borrowed(&text[i..i + 1])));
             i += 1;
             continue;
         }
-        if space(c) {
-            emit(&mut out, &mut acc);
+        if space_byte(b) {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
-            while i < n && space(cs[i]) {
+            i += 1;
+            while i < n && space_byte(bytes[i]) {
                 i += 1;
             }
-            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
             continue;
         }
-        if symbol(c) {
-            emit(&mut out, &mut acc);
+        if symbol_byte(b) {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
-            while i < n && symbol(cs[i]) {
+            i += 1;
+            while i < n && symbol_byte(bytes[i]) {
                 i += 1;
             }
-            out.push(WordStyle::Other(cs[s..i].iter().collect()));
+            out.push(WordStyle::Other(Cow::Borrowed(&text[s..i])));
             continue;
         }
-        if ident0(c) {
-            emit(&mut out, &mut acc);
+        if ident0_byte(b) {
+            flush(&mut out, &mut acc_start, i);
             let s = i;
-            while i < n && ident1(cs[i]) {
-                i += 1;
+            i += 1;
+            while i < n {
+                let nb = bytes[i];
+                if ident1_byte(nb) {
+                    i += 1;
+                } else if nb < 0x80 {
+                    break;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ident1(ch) {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
-            out.push(WordStyle::Ident(cs[s..i].iter().collect()));
+            out.push(WordStyle::Ident(Cow::Borrowed(&text[s..i])));
             continue;
         }
-        acc.push(c);
+        if b >= 0x80 {
+            let ch = text[i..].chars().next().unwrap();
+            if ident0(ch) {
+                flush(&mut out, &mut acc_start, i);
+                let s = i;
+                i += ch.len_utf8();
+                while i < n {
+                    let nb = bytes[i];
+                    if ident1_byte(nb) {
+                        i += 1;
+                    } else if nb < 0x80 {
+                        break;
+                    } else {
+                        let c2 = text[i..].chars().next().unwrap();
+                        if ident1(c2) {
+                            i += c2.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push(WordStyle::Ident(Cow::Borrowed(&text[s..i])));
+                continue;
+            }
+            if acc_start.is_none() {
+                acc_start = Some(i);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if acc_start.is_none() {
+            acc_start = Some(i);
+        }
         i += 1;
     }
-    emit(&mut out, &mut acc);
+    flush(&mut out, &mut acc_start, n);
     out
 }
 
 /// Lex a directive line (after "\n#") into words, as cpphs's `lexcpp`.
-fn lex_cpp_line(cs: &[char], mut i: usize, ansi: bool) -> (Option<HashDefine>, usize) {
-    let n = cs.len();
+fn lex_cpp_line(text: &str, mut i: usize, ansi: bool) -> (Option<HashDefine>, usize) {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
     let mut words: Vec<String> = Vec::new();
     let mut w = String::new();
     fn push(words: &mut Vec<String>, w: &mut String) {
@@ -476,16 +564,22 @@ fn lex_cpp_line(cs: &[char], mut i: usize, ansi: bool) -> (Option<HashDefine>, u
         }
     }
     while i < n {
-        let c = cs[i];
-        if c == '\n' {
+        let b = bytes[i];
+        if b == b'\n' {
             break;
         }
-        if c == '/' && i + 1 < n && cs[i + 1] == '*' {
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
             push(&mut words, &mut w);
             i += 2;
-            while i < n && !(cs[i] == '*' && i + 1 < n && cs[i + 1] == '/') {
-                w.push(white(cs[i]));
-                i += 1;
+            while i < n && !(bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/') {
+                if bytes[i] < 0x80 {
+                    w.push(white(bytes[i] as char));
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    w.push(' ');
+                    i += ch.len_utf8();
+                }
             }
             if i < n {
                 i += 2;
@@ -493,67 +587,115 @@ fn lex_cpp_line(cs: &[char], mut i: usize, ansi: bool) -> (Option<HashDefine>, u
             push(&mut words, &mut w);
             continue;
         }
-        if c == '/' && i + 1 < n && cs[i + 1] == '/' {
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
             push(&mut words, &mut w);
             w.push_str("  ");
             i += 2;
-            while i < n && cs[i] != '\n' {
-                if cs[i] == '\\' && i + 1 < n && cs[i + 1] == '\n' {
+            while i < n && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'\n' {
                     w.push('\n');
                     i += 2;
                     continue;
                 }
-                w.push(' ');
-                i += 1;
+                if bytes[i] < 0x80 {
+                    w.push(' ');
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    w.push(' ');
+                    i += ch.len_utf8();
+                }
             }
             continue;
         }
-        if c == '\\' && i + 1 < n && cs[i + 1] == '\n' {
+        if b == b'\\' && i + 1 < n && bytes[i + 1] == b'\n' {
             push(&mut words, &mut w);
             words.push("\n".to_string());
             i += 2;
             continue;
         }
-        if c == '"' || c == '\'' {
+        if b == b'"' || b == b'\'' {
             push(&mut words, &mut w);
-            words.push(c.to_string());
+            words.push(text[i..i + 1].to_string());
             i += 1;
             continue;
         }
-        if w.is_empty() && ident0(c) {
+        if w.is_empty() && ident0_byte(b) {
             let s = i;
-            while i < n && ident1(cs[i]) {
-                i += 1;
+            i += 1;
+            while i < n {
+                let nb = bytes[i];
+                if ident1_byte(nb) {
+                    i += 1;
+                } else if nb < 0x80 {
+                    break;
+                } else {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ident1(ch) {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
-            words.push(cs[s..i].iter().collect());
+            words.push(text[s..i].to_string());
             continue;
         }
-        if single(c) {
+        if single_byte(b) {
             push(&mut words, &mut w);
-            words.push(c.to_string());
+            words.push(text[i..i + 1].to_string());
             i += 1;
             continue;
         }
-        if space(c) {
+        if space_byte(b) {
             push(&mut words, &mut w);
             let s = i;
-            while i < n && space(cs[i]) {
+            i += 1;
+            while i < n && space_byte(bytes[i]) {
                 i += 1;
             }
-            words.push(cs[s..i].iter().collect());
+            words.push(text[s..i].to_string());
             continue;
         }
-        if symbol(c) {
+        if symbol_byte(b) {
             push(&mut words, &mut w);
             let s = i;
-            while i < n && symbol(cs[i]) {
+            i += 1;
+            while i < n && symbol_byte(bytes[i]) {
                 i += 1;
             }
-            words.push(cs[s..i].iter().collect());
+            words.push(text[s..i].to_string());
             continue;
         }
-        w.push(c);
-        i += 1;
+        if b < 0x80 {
+            w.push(b as char);
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            if w.is_empty() && ident0(ch) {
+                let s = i;
+                i += ch.len_utf8();
+                while i < n {
+                    let nb = bytes[i];
+                    if ident1_byte(nb) {
+                        i += 1;
+                    } else if nb < 0x80 {
+                        break;
+                    } else {
+                        let c2 = text[i..].chars().next().unwrap();
+                        if ident1(c2) {
+                            i += c2.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                words.push(text[s..i].to_string());
+                continue;
+            }
+            w.push(ch);
+            i += ch.len_utf8();
+        }
     }
     push(&mut words, &mut w);
     (parse_hash_define(ansi, &words), i)
@@ -1260,10 +1402,10 @@ fn gather_defined(p: &Posn, st: &SymTab, inp: &str, warnings: &mut Vec<String>) 
 
 
 /// cpphs's `parseMacroCall`, over any sequence of words.
-fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Option<(Vec<Vec<WordStyle>>, usize)> {
+fn parse_macro_call_at<'w, 'a: 'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle<'a>>) -> Option<(Vec<Vec<WordStyle<'a>>>, usize)> {
     let skip = |mut i: usize| -> usize {
         while let Some(WordStyle::Other(x)) = ws(i) {
-            if x.chars().all(|c| c.is_whitespace()) {
+            if all_space(x) {
                 i += 1;
             } else {
                 break;
@@ -1273,18 +1415,18 @@ fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Optio
     };
     let mut i = skip(0);
     match ws(i) {
-        Some(WordStyle::Other(x)) if x == "(" => {}
+        Some(WordStyle::Other(x)) if &**x == "(" => {}
         _ => return None,
     }
     i += 1;
     i = skip(i);
-    let mut args: Vec<Vec<WordStyle>> = Vec::new();
-    let mut w: Vec<WordStyle> = Vec::new();
+    let mut args: Vec<Vec<WordStyle<'a>>> = Vec::new();
+    let mut w: Vec<WordStyle<'a>> = Vec::new();
     let mut depth = 0;
     // `addone`: drop the trailing whitespace of an argument
-    let trim = |mut w: Vec<WordStyle>| -> Vec<WordStyle> {
+    let trim = |mut w: Vec<WordStyle<'a>>| -> Vec<WordStyle<'a>> {
         while let Some(WordStyle::Other(x)) = w.last() {
-            if x.chars().all(|c| c.is_whitespace()) {
+            if all_space(x) {
                 w.pop();
             } else {
                 break;
@@ -1295,21 +1437,21 @@ fn parse_macro_call_at<'w>(ws: &dyn Fn(usize) -> Option<&'w WordStyle>) -> Optio
     loop {
         let cur = ws(i)?;
         match cur {
-            WordStyle::Other(x) if x == ")" && depth == 0 => {
+            WordStyle::Other(x) if &**x == ")" && depth == 0 => {
                 args.push(trim(w));
                 return Some((args, i + 1));
             }
-            WordStyle::Other(x) if x == "," && depth == 0 => {
+            WordStyle::Other(x) if &**x == "," && depth == 0 => {
                 args.push(trim(std::mem::take(&mut w)));
                 i += 1;
                 i = skip(i);
                 continue;
             }
-            WordStyle::Other(x) if x == "(" => {
+            WordStyle::Other(x) if &**x == "(" => {
                 depth += 1;
                 w.push(cur.clone());
             }
-            WordStyle::Other(x) if x == ")" => {
+            WordStyle::Other(x) if &**x == ")" => {
                 depth -= 1;
                 w.push(cur.clone());
             }
@@ -1366,13 +1508,24 @@ fn now_utc(date: bool) -> String {
 const MAX_EXPANSION_DEPTH: u32 = 200;
 
 impl Pass2 {
-    fn process(&mut self, ws: Vec<WordStyle>, base: u32, out: &mut String) {
-        let mut queue: std::collections::VecDeque<(WordStyle, u32)> = ws.into_iter().map(|w| (w, base)).collect();
-        while let Some((w, d)) = queue.pop_front() {
+    fn process<'a>(&mut self, mut ws: Vec<WordStyle<'a>>, base: u32, out: &mut String) {
+        let mut pos = 0usize;
+        let mut front: Vec<(WordStyle<'a>, u32)> = Vec::new();
+        loop {
+            let (w, d) = if let Some(x) = front.pop() {
+                x
+            } else if pos < ws.len() {
+                let w = std::mem::replace(&mut ws[pos], WordStyle::Other(std::borrow::Cow::Borrowed("")));
+                pos += 1;
+                (w, base)
+            } else {
+                break;
+            };
             // input tokens move the line `__LINE__` gives
             if d == 0 {
                 self.newlines += match &w {
-                    WordStyle::Other(x) | WordStyle::Ident(x) => x.matches('\n').count(),
+                    WordStyle::Other(x) => memchr::memchr_iter(b'\n', x.as_bytes()).count(),
+                    WordStyle::Ident(_) => 0,
                     WordStyle::Cmd(Some(hd)) => 1 + hd.linebreaks(),
                     WordStyle::Cmd(None) => 1,
                 };
@@ -1408,31 +1561,34 @@ impl Pass2 {
                     }
                 }
                 WordStyle::Ident(x) => {
-                    match x.as_str() {
-                        "__FILE__" => {
-                            let f = self.posn().map_or(self.file.clone(), |p| p.file.clone());
-                            out.push_str(&hs_show_string(&f));
-                            continue;
+                    let xs: &str = &x;
+                    if xs.as_bytes().first() == Some(&b'_') && xs.len() >= 8 {
+                        match xs {
+                            "__FILE__" => {
+                                let f = self.posn().map_or(self.file.clone(), |p| p.file.clone());
+                                out.push_str(&hs_show_string(&f));
+                                continue;
+                            }
+                            "__LINE__" => {
+                                out.push_str(&self.posn().map_or(1, |p| p.line).to_string());
+                                continue;
+                            }
+                            "__DATE__" | "__TIME__" => {
+                                out.push_str(&now_utc(xs == "__DATE__"));
+                                continue;
+                            }
+                            _ => {}
                         }
-                        "__LINE__" => {
-                            out.push_str(&self.posn().map_or(1, |p| p.line).to_string());
-                            continue;
-                        }
-                        "__DATE__" | "__TIME__" => {
-                            out.push_str(&now_utc(x == "__DATE__"));
-                            continue;
-                        }
-                        _ => {}
                     }
-                    let hd = match self.st.get(&x) {
+                    let hd = match self.st.get(xs) {
                         None => {
-                            out.push_str(&x);
+                            out.push_str(xs);
                             continue;
                         }
                         Some(hd) => hd.clone(),
                     };
                     if d > MAX_EXPANSION_DEPTH {
-                        out.push_str(&x);
+                        out.push_str(xs);
                         continue;
                     }
                     match hd {
@@ -1440,11 +1596,18 @@ impl Pass2 {
                             let r: String = replacement.chars().filter(|c| *c != '\n').collect();
                             let toks = tokenise(true, true, false, &r);
                             for t in toks.into_iter().rev() {
-                                queue.push_front((t, d + 1));
+                                front.push((t.into_owned(), d + 1));
                             }
                         }
                         HashDefine::MacroExpansion { arguments, expansion, .. } => {
-                            let call = parse_macro_call_at(&|i| queue.get(i).map(|x| &x.0));
+                            let flen = front.len();
+                            let call = parse_macro_call_at(&|i| {
+                                if i < flen {
+                                    Some(&front[flen - 1 - i].0)
+                                } else {
+                                    ws.get(pos + (i - flen))
+                                }
+                            });
                             match call {
                                 Some((args, used)) if args.len() == arguments.len() => {
                                     let mut args2 = Vec::new();
@@ -1454,19 +1617,21 @@ impl Pass2 {
                                         args2.push(s);
                                     }
                                     for _ in 0..used {
-                                        queue.pop_front();
+                                        if front.pop().is_none() {
+                                            pos += 1;
+                                        }
                                     }
                                     let e = expand_macro(&arguments, &expansion, &args2, false);
                                     let toks = tokenise(true, true, false, &e);
                                     for t in toks.into_iter().rev() {
-                                        queue.push_front((t, d + 1));
+                                        front.push((t.into_owned(), d + 1));
                                     }
                                 }
-                                _ => out.push_str(&x),
+                                _ => out.push_str(xs),
                             }
                         }
                         HashDefine::AntiDefined { name } => out.push_str(&name),
-                        _ => out.push_str(&x),
+                        _ => out.push_str(xs),
                     }
                 }
             }

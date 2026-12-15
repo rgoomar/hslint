@@ -258,21 +258,21 @@ impl<'a> Parser<'a> {
             }
             let (op, prom) = self.tyop()?;
             let rhs = self.infixtype()?;
-            return Ok(Located::new(self.span_from(start), Type::Op(prom, bx(lhs), op, bx(rhs))));
+            return Ok(Located::new(self.span_from(start), Type::Op(prom, bx(lhs), bx(op), bx(rhs))));
         }
         Ok(lhs)
     }
 
     pub fn unpackedness(&mut self) -> PResult<Option<(Span, Str, bool)>> {
         let start = self.start();
-        match self.t().clone() {
-            Tok::UnpackPrag(src) => {
-                self.advance()?;
+        match self.t() {
+            Tok::UnpackPrag(_) => {
+                let Tok::UnpackPrag(src) = self.advance()?.tok else { unreachable!() };
                 self.expect(Tok::ClosePrag)?;
                 Ok(Some((self.span_from(start), src, true)))
             }
-            Tok::NounpackPrag(src) => {
-                self.advance()?;
+            Tok::NounpackPrag(_) => {
+                let Tok::NounpackPrag(src) = self.advance()?.tok else { unreachable!() };
                 self.expect(Tok::ClosePrag)?;
                 Ok(Some((self.span_from(start), src, false)))
             }
@@ -344,20 +344,22 @@ impl<'a> Parser<'a> {
     /// `atype`
     pub fn atype(&mut self) -> PResult<LType> {
         let start = self.start();
-        match self.t().clone() {
+        match self.t() {
             Tok::ConId(_) | Tok::QConId(..) => {
                 let n = self.qtycon()?;
                 Ok(Located::new(n.span, Type::TyVar(Promoted::NotPromoted, n)))
             }
-            Tok::QVarId(q, s) => {
+            Tok::QVarId(..) => {
                 let t = self.advance()?;
-                Ok(Located::new(t.span, Type::TyVar(Promoted::NotPromoted, Located::new(t.span, RdrName::qual(&q, &s, NameSpace::TvName)))))
+                let Tok::QVarId(q, s) = t.tok else { unreachable!() };
+                Ok(Located::new(t.span, Type::TyVar(Promoted::NotPromoted, Located::new(t.span, RdrName { qual: Some(q), occ: s, ns: NameSpace::TvName, exact: false }))))
             }
             Tok::Underscore => {
                 let t = self.advance()?;
                 Ok(Located::new(t.span, Type::Wildcard))
             }
             Tok::Star(u) => {
+                let u = *u;
                 let t = self.advance()?;
                 Ok(Located::new(t.span, Type::Star(u)))
             }
@@ -467,7 +469,7 @@ impl<'a> Parser<'a> {
             }
             Tok::SimpleQuote => {
                 self.advance()?;
-                match self.t().clone() {
+                match self.t() {
                     Tok::OParen => {
                         // '() or '(a, b) or '(:)
                         let s = self.snapshot();
@@ -534,29 +536,46 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
-            Tok::Integer(src, v) => {
+            Tok::Integer(..) => {
                 let t = self.advance()?;
+                let Tok::Integer(src, v) = t.tok else { unreachable!() };
                 Ok(Located::new(t.span, Type::Lit(TyLit::Num(src, v))))
             }
-            Tok::Char(src, c) => {
+            Tok::Char(..) => {
                 let t = self.advance()?;
+                let Tok::Char(src, c) = t.tok else { unreachable!() };
                 Ok(Located::new(t.span, Type::Lit(TyLit::Char(src, c))))
             }
-            Tok::String(src, s) | Tok::StringMulti(src, s) => {
+            Tok::String(..) | Tok::StringMulti(..) => {
                 let t = self.advance()?;
+                let (Tok::String(src, s) | Tok::StringMulti(src, s)) = t.tok else { unreachable!() };
                 Ok(Located::new(t.span, Type::Lit(TyLit::Str(src, s))))
             }
-            Tok::QuasiQuote(b) => {
+            Tok::QuasiQuote(_) => {
+                let t = self.advance()?;
+                let qlen = match &t.tok {
+                    Tok::QuasiQuote(b) => b.0.chars().count(),
+                    _ => unreachable!(),
+                };
+                let qspan = quoter_span(&t, qlen);
+                let tspan = t.span;
+                let Tok::QuasiQuote(b) = t.tok else { unreachable!() };
                 let (q, body, bspan) = *b;
-                let t = self.advance()?;
-                let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
-                Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
+                let qn = Located::new(qspan, RdrName::var(&q));
+                Ok(Located::new(tspan, Type::Splice(Splice::QuasiQuote(bx((qn, Located::new(bspan, body)))))))
             }
-            Tok::QQuasiQuote(b) => {
-                let (m, q, body, bspan) = *b;
+            Tok::QQuasiQuote(_) => {
                 let t = self.advance()?;
-                let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
-                Ok(Located::new(t.span, Type::Splice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
+                let qlen = match &t.tok {
+                    Tok::QQuasiQuote(b) => b.0.chars().count() + 1 + b.1.chars().count(),
+                    _ => unreachable!(),
+                };
+                let qspan = quoter_span(&t, qlen);
+                let tspan = t.span;
+                let Tok::QQuasiQuote(b) = t.tok else { unreachable!() };
+                let (m, q, body, bspan) = *b;
+                let qn = Located::new(qspan, RdrName::qual(&m, &q, NameSpace::Var));
+                Ok(Located::new(tspan, Type::Splice(Splice::QuasiQuote(bx((qn, Located::new(bspan, body)))))))
             }
             Tok::Dollar => {
                 self.advance()?;
@@ -564,7 +583,7 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(self.span_from(start), Type::Splice(Splice::Expr(bx(e)))))
             }
             t => {
-                if let Some(s) = Self::tyvarid_text(&t) {
+                if let Some(s) = Self::tyvarid_text(t) {
                     let s = Str::from(s);
                     let tk = self.advance()?;
                     return Ok(Located::new(tk.span, Type::TyVar(Promoted::NotPromoted, Located::new(tk.span, RdrName::unqual(&s, NameSpace::TvName)))));
@@ -576,7 +595,7 @@ impl<'a> Parser<'a> {
 
     fn paren_type(&mut self, start: Span, _prom: Promoted) -> PResult<LType> {
         self.expect(Tok::OParen)?;
-        match self.t().clone() {
+        match self.t() {
             Tok::CParen => {
                 self.advance()?;
                 return Ok(Located::new(self.span_from(start), Type::Tuple(TupleSort::BoxedOrConstraint, vec![])));

@@ -1,168 +1,296 @@
 //! Unification of rule left-hand sides with code, a port of HLint's
 //! `GHC.Util.Unify`.
 //!
-//! HLint unifies generically over GHC's `Data` instances. Here every node
-//! is flattened to a sequence of tokens (constructor tags and leaf values),
-//! with holes for sub-expressions, patterns and types. Two nodes unify by
-//! default when their tokens are equal and their holes unify.
+//! Unifies AST nodes directly via structural traversal (`Unify` trait) with
+//! immediate short-circuiting on mismatch and zero intermediate token buffers.
 
 use crate::ast::*;
 use crate::hs::*;
 use crate::span::Str;
-use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 pub type Subst = Vec<(Str, LExpr)>;
+pub type NameMatch<'n> = &'n dyn Fn(&RdrName, &RdrName) -> bool;
 
-pub enum Tok<'a> {
-    Int(i128),
-    Str(&'a str),
-    /// A name: only its constructor (unqualified, qualified or exact) is
-    /// compared, since GHC's `OccName` has an abstract `Data` instance.
-    Name(&'a RdrName),
-    Expr(&'a LExpr),
-    Pat(&'a LPat),
-    Type(&'a LType),
-    Decls(&'a Vec<LDecl>),
-    Cmd(&'a LCmdTop),
+pub use crate::config::is_unify_var;
+
+/// A view of the code being matched. Unification rewrites the code (`$` to
+/// application, operators to prefix form); the rewritten nodes are built
+/// here without copying the code, and only a successful match is turned
+/// back into syntax.
+///
+/// Kept to 16 bytes so passing and cloning `E` (overwhelmingly `E::R`) is cheap.
+#[derive(Clone)]
+pub enum E<'a> {
+    R(&'a LExpr),
+    App(Rc<(E<'a>, E<'a>)>),
+    Op(Rc<(E<'a>, E<'a>, E<'a>)>),
+    Par(Rc<E<'a>>),
+    Var(Box<RdrName>),
+    /// A type bound to a type variable, as HLint's `HsAppType __unused__`.
+    TyApp(Box<(crate::span::Span, &'a LType)>),
 }
 
-pub struct Out<'a> {
-    pub toks: Vec<Tok<'a>>,
-}
-
-impl<'a> Out<'a> {
-    fn tag<T>(&mut self, x: &T) {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        std::mem::discriminant(x).hash(&mut h);
-        self.toks.push(Tok::Int(h.finish() as i128));
-    }
-    fn int(&mut self, i: i128) {
-        self.toks.push(Tok::Int(i));
-    }
-}
-
-pub trait Flat {
-    fn flat<'a>(&'a self, o: &mut Out<'a>);
-}
-
-impl<T: Flat> Flat for Box<T> {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        (**self).flat(o)
-    }
-}
-
-impl<T: Flat> Flat for Vec<T> {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.int(self.len() as i128);
-        for x in self {
-            x.flat(o);
-        }
-    }
-}
-
-impl<T: Flat> Flat for Option<T> {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
+impl<'a> E<'a> {
+    #[inline]
+    fn var(&self) -> Option<&RdrName> {
         match self {
-            None => o.int(0),
-            Some(x) => {
-                o.int(1);
-                x.flat(o)
-            }
+            E::R(Located { node: Expr::Var(n), .. }) => Some(&n.node),
+            E::Var(n) => Some(n),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn is_type_app(&self) -> bool {
+        matches!(self, E::R(Located { node: Expr::AppType(..), .. }) | E::TyApp(..))
+    }
+    #[inline]
+    fn is_app(&self) -> bool {
+        matches!(self, E::R(Located { node: Expr::App(..), .. }) | E::App(_))
+    }
+    #[inline]
+    fn op_var_ref(&self) -> Option<&RdrName> {
+        match self {
+            E::R(Located { node: Expr::OpApp(_, o, _), .. }) => op_var(o),
+            E::Op(b) => b.1.var(),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn app(&self) -> Option<(E<'a>, E<'a>)> {
+        match self {
+            E::R(Located { node: Expr::App(a, b), .. }) => Some((E::R(a), E::R(b))),
+            E::App(p) => Some((p.0.clone(), p.1.clone())),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn opapp(&self) -> Option<(E<'a>, E<'a>, E<'a>)> {
+        match self {
+            E::R(Located { node: Expr::OpApp(a, o, b), .. }) => Some((E::R(a), E::R(o), E::R(b))),
+            E::Op(p) => Some((p.0.clone(), p.1.clone(), p.2.clone())),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn is_section(&self) -> bool {
+        matches!(self, E::R(Located { node: Expr::SectionL(..) | Expr::SectionR(..), .. }))
+    }
+    /// `remParen`
+    #[inline]
+    fn rem_paren(&self) -> Option<E<'a>> {
+        match self {
+            E::R(e) => rem_paren(e).map(E::R),
+            E::Par(x) if !x.is_section() => Some((**x).clone()),
+            _ => None,
+        }
+    }
+    #[inline]
+    fn from_paren(&self) -> E<'a> {
+        let mut cur = self.clone();
+        while let Some(x) = cur.rem_paren() {
+            cur = x;
+        }
+        cur
+    }
+    #[inline]
+    fn is_tag(&self, t: &str) -> bool {
+        self.var().is_some_and(|n| n.occ == t)
+    }
+    #[inline]
+    fn is_atom(&self) -> bool {
+        match self {
+            E::R(e) => is_atom(e),
+            E::Par(_) | E::Var(_) => true,
+            _ => false,
+        }
+    }
+    /// Turn back into syntax.
+    pub fn build(&self) -> LExpr {
+        match self {
+            E::R(e) => (*e).clone(),
+            E::App(p) => app(p.0.build(), p.1.build()),
+            E::Op(p) => op_app(p.0.build(), p.1.build(), p.2.build()),
+            E::Par(a) => add_paren(a.build()),
+            E::Var(n) => noloc(Expr::Var(noloc((**n).clone()))),
+            E::TyApp(b) => Located::new(b.0, Expr::AppType(bx(str_to_var("__unused__")), bx(b.1.clone()))),
+        }
+    }
+    #[inline]
+    fn span(&self) -> crate::span::Span {
+        match self {
+            E::R(e) => e.span,
+            E::TyApp(b) => b.0,
+            _ => crate::span::NO_SPAN,
         }
     }
 }
 
-impl<A: Flat, B: Flat> Flat for (A, B) {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.0.flat(o);
-        self.1.flat(o);
+#[inline]
+fn evar<'a>(s: &str) -> E<'a> {
+    E::Var(Box::new(RdrName::var(s)))
+}
+
+#[inline]
+fn eapp<'a>(a: E<'a>, b: E<'a>) -> E<'a> {
+    E::App(Rc::new((a, b)))
+}
+
+#[inline]
+fn eop<'a>(a: E<'a>, o: E<'a>, b: E<'a>) -> E<'a> {
+    E::Op(Rc::new((a, o, b)))
+}
+
+pub type ESubst<'a> = Vec<(Str, E<'a>)>;
+
+#[inline]
+fn kind_of(n: &RdrName) -> u8 {
+    if n.exact {
+        2
+    } else if n.qual.is_some() {
+        1
+    } else {
+        0
     }
 }
 
-impl<A: Flat, B: Flat, C: Flat> Flat for (A, B, C) {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.0.flat(o);
-        self.1.flat(o);
-        self.2.flat(o);
+// ---------------------------------------------------------------------
+// Direct structural unification (replaces Flat + Vec<Tok> + SipHash)
+
+trait Unify {
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool;
+}
+
+impl<T: Unify> Unify for Box<T> {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        (**self).unify(&**other, nm, out)
     }
 }
 
-impl Flat for Str {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Str(self.as_str()));
+impl<T: Unify> Unify for Vec<T> {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        for (a, b) in self.iter().zip(other.iter()) {
+            if !a.unify(b, nm, out) {
+                return false;
+            }
+        }
+        true
     }
 }
 
-impl Flat for String {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Str(self.as_str()));
+impl<T: Unify> Unify for Option<T> {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
     }
 }
 
-macro_rules! flat_int {
+impl<A: Unify, B: Unify> Unify for (A, B) {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.0.unify(&other.0, nm, out) && self.1.unify(&other.1, nm, out)
+    }
+}
+
+impl<A: Unify, B: Unify, C: Unify> Unify for (A, B, C) {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.0.unify(&other.0, nm, out) && self.1.unify(&other.1, nm, out) && self.2.unify(&other.2, nm, out)
+    }
+}
+
+macro_rules! unify_eq {
     ($($t:ty),*) => {
-        $(impl Flat for $t {
-            fn flat<'a>(&'a self, o: &mut Out<'a>) {
-                o.int(*self as i128);
+        $(impl Unify for $t {
+            #[inline]
+            fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+                self == other
             }
         })*
     };
 }
-flat_int!(bool, u32, i64, i128, usize, char);
+unify_eq!(
+    bool,
+    u32,
+    i64,
+    i128,
+    usize,
+    char,
+    Str,
+    String,
+    LamVariant,
+    Boxity,
+    Origin,
+    TransForm,
+    Promoted,
+    TupleSort,
+    BndrFlag,
+    InlineSpec,
+    FixityDir
+);
 
-macro_rules! flat_tag {
+impl Unify for () {
+    #[inline]
+    fn unify<'a>(&self, _: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        true
+    }
+}
+
+impl Unify for Anno {
+    #[inline]
+    fn unify<'a>(&self, _: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        true
+    }
+}
+
+impl Unify for RdrName {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        kind_of(self) == kind_of(other)
+    }
+}
+
+impl Unify for LExpr {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        unify_exp_(nm, false, self, &E::R(other), out)
+    }
+}
+
+impl Unify for LPat {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        unify_pat(nm, self, other, out)
+    }
+}
+
+impl Unify for LType {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        unify_type(nm, self, other, out)
+    }
+}
+
+macro_rules! unify_located {
     ($($t:ty),*) => {
-        $(impl Flat for $t {
-            fn flat<'a>(&'a self, o: &mut Out<'a>) {
-                o.tag(self);
+        $(impl Unify for Located<$t> {
+            #[inline]
+            fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+                self.node.unify(&other.node, nm, out)
             }
         })*
     };
 }
-flat_tag!(LamVariant, Boxity, Origin, TransForm, Promoted, TupleSort, BndrFlag, InlineSpec, FixityDir);
-
-impl Flat for () {
-    fn flat<'a>(&'a self, _: &mut Out<'a>) {}
-}
-
-impl Flat for Anno {
-    fn flat<'a>(&'a self, _: &mut Out<'a>) {}
-}
-
-impl Flat for RdrName {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Name(self));
-    }
-}
-
-impl Flat for LExpr {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Expr(self));
-    }
-}
-
-impl Flat for LPat {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Pat(self));
-    }
-}
-
-impl Flat for LType {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.toks.push(Tok::Type(self));
-    }
-}
-
-macro_rules! flat_located {
-    ($($t:ty),*) => {
-        $(impl Flat for Located<$t> {
-            fn flat<'a>(&'a self, o: &mut Out<'a>) {
-                self.node.flat(o)
-            }
-        })*
-    };
-}
-flat_located!(
+unify_located!(
     RdrName,
     Str,
     String,
@@ -191,897 +319,554 @@ flat_located!(
     usize,
     (Str, String),
     BooleanFormula,
-    Option<Str>
+    Option<Str>,
+    Vec<Located<BooleanFormula>>,
+    Box<Located<BooleanFormula>>
 );
 
-impl Flat for Lit {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Lit::Char(s, c) | Lit::CharPrim(s, c) => {
-                s.flat(o);
-                c.flat(o)
+impl Unify for FracLit {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        self.src == other.src && self.neg == other.neg
+    }
+}
+
+impl Unify for Lit {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Lit::Char(s1, c1), Lit::Char(s2, c2)) | (Lit::CharPrim(s1, c1), Lit::CharPrim(s2, c2)) => s1 == s2 && c1 == c2,
+            (Lit::String(s1, v1), Lit::String(s2, v2)) | (Lit::StringPrim(s1, v1), Lit::StringPrim(s2, v2)) => s1 == s2 && v1 == v2,
+            (Lit::Int(s1, v1), Lit::Int(s2, v2))
+            | (Lit::IntPrim(s1, v1), Lit::IntPrim(s2, v2))
+            | (Lit::WordPrim(s1, v1), Lit::WordPrim(s2, v2))
+            | (Lit::Int8Prim(s1, v1), Lit::Int8Prim(s2, v2))
+            | (Lit::Int16Prim(s1, v1), Lit::Int16Prim(s2, v2))
+            | (Lit::Int32Prim(s1, v1), Lit::Int32Prim(s2, v2))
+            | (Lit::Int64Prim(s1, v1), Lit::Int64Prim(s2, v2))
+            | (Lit::Word8Prim(s1, v1), Lit::Word8Prim(s2, v2))
+            | (Lit::Word16Prim(s1, v1), Lit::Word16Prim(s2, v2))
+            | (Lit::Word32Prim(s1, v1), Lit::Word32Prim(s2, v2))
+            | (Lit::Word64Prim(s1, v1), Lit::Word64Prim(s2, v2))
+            | (Lit::Integer(s1, v1), Lit::Integer(s2, v2)) => s1 == s2 && v1 == v2,
+            (Lit::Rat(f1), Lit::Rat(f2)) | (Lit::FloatPrim(f1), Lit::FloatPrim(f2)) | (Lit::DoublePrim(f1), Lit::DoublePrim(f2)) => {
+                f1.src == f2.src && f1.neg == f2.neg
             }
-            Lit::String(s, v) | Lit::StringPrim(s, v) => {
-                s.flat(o);
-                v.flat(o)
-            }
-            Lit::Int(s, v)
-            | Lit::IntPrim(s, v)
-            | Lit::WordPrim(s, v)
-            | Lit::Int8Prim(s, v)
-            | Lit::Int16Prim(s, v)
-            | Lit::Int32Prim(s, v)
-            | Lit::Int64Prim(s, v)
-            | Lit::Word8Prim(s, v)
-            | Lit::Word16Prim(s, v)
-            | Lit::Word32Prim(s, v)
-            | Lit::Word64Prim(s, v)
-            | Lit::Integer(s, v) => {
-                s.flat(o);
-                v.flat(o)
-            }
-            Lit::Rat(f) | Lit::FloatPrim(f) | Lit::DoublePrim(f) => f.flat(o),
+            _ => false,
         }
     }
 }
 
-impl Flat for FracLit {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.src.flat(o);
-        self.neg.flat(o);
-    }
-}
-
-impl Flat for OverLit {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(&self.val);
-        match &self.val {
-            OverLitVal::Integral(i) => {
-                i.src.flat(o);
-                i.neg.flat(o);
-                i.val.flat(o)
-            }
-            OverLitVal::Fractional(f) => f.flat(o),
-            OverLitVal::IsString(s, v) => {
-                s.flat(o);
-                v.flat(o)
-            }
+impl Unify for OverLit {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        match (&self.val, &other.val) {
+            (OverLitVal::Integral(i1), OverLitVal::Integral(i2)) => i1.src == i2.src && i1.neg == i2.neg && i1.val == i2.val,
+            (OverLitVal::Fractional(f1), OverLitVal::Fractional(f2)) => f1.src == f2.src && f1.neg == f2.neg,
+            (OverLitVal::IsString(s1, v1), OverLitVal::IsString(s2, v2)) => s1 == s2 && v1 == v2,
+            _ => false,
         }
     }
 }
 
-impl Flat for Expr {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Expr::Var(n) => n.flat(o),
-            Expr::UnboundVar(n) => n.flat(o),
-            Expr::OverLabel(a, b) => {
-                a.flat(o);
-                b.flat(o)
+impl Unify for DoFlavour {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (DoFlavour::DoExpr(a), DoFlavour::DoExpr(b)) | (DoFlavour::MDoExpr(a), DoFlavour::MDoExpr(b)) => a.is_some() == b.is_some(),
+            (DoFlavour::ListComp, DoFlavour::ListComp)
+            | (DoFlavour::MonadComp, DoFlavour::MonadComp)
+            | (DoFlavour::GhciStmt, DoFlavour::GhciStmt) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for TupArg {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (TupArg::Present(a), TupArg::Present(b)) => a.unify(b, nm, out),
+            (TupArg::Missing, TupArg::Missing) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for ArithSeqInfo {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (ArithSeqInfo::From(a1), ArithSeqInfo::From(a2)) => a1.unify(a2, nm, out),
+            (ArithSeqInfo::FromThen(a1, b1), ArithSeqInfo::FromThen(a2, b2))
+            | (ArithSeqInfo::FromTo(a1, b1), ArithSeqInfo::FromTo(a2, b2)) => a1.unify(a2, nm, out) && b1.unify(b2, nm, out),
+            (ArithSeqInfo::FromThenTo(a1, b1, c1), ArithSeqInfo::FromThenTo(a2, b2, c2)) => {
+                a1.unify(a2, nm, out) && b1.unify(b2, nm, out) && c1.unify(c2, nm, out)
             }
-            Expr::IPVar(a) => a.flat(o),
-            Expr::OverLit(l) => l.flat(o),
-            Expr::Lit(l) => l.flat(o),
-            Expr::Lam(v, mg) => {
-                v.flat(o);
-                mg.flat(o)
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Quote {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Quote::ExpBr(e1, h1), Quote::ExpBr(e2, h2)) => h1 == h2 && e1.unify(e2, nm, out),
+            (Quote::PatBr(p1), Quote::PatBr(p2)) => p1.unify(p2, nm, out),
+            (Quote::DecBrL(d1), Quote::DecBrL(d2)) => d1 == d2,
+            (Quote::TypBr(t1), Quote::TypBr(t2)) => t1.unify(t2, nm, out),
+            (Quote::VarBr(b1, n1), Quote::VarBr(b2, n2)) => b1 == b2 && n1.unify(n2, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Splice {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Splice::Expr(e1), Splice::Expr(e2)) => e1.unify(e2, nm, out),
+            (Splice::QuasiQuote(b1), Splice::QuasiQuote(b2)) => b1.0.unify(&b2.0, nm, out) && b1.1.node == b2.1.node,
+            _ => false,
+        }
+    }
+}
+
+impl<A: Unify> Unify for RecFields<A>
+where
+    Located<RecField<A>>: Unify,
+{
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.dotdot.unify(&other.dotdot, nm, out) && self.fields.unify(&other.fields, nm, out)
+    }
+}
+
+impl<A: Unify> Unify for RecField<A> {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.pun == other.pun && self.lhs.unify(&other.lhs, nm, out) && self.rhs.unify(&other.rhs, nm, out)
+    }
+}
+
+impl Unify for RecUpdFields {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (RecUpdFields::Regular(a), RecUpdFields::Regular(b)) => a.unify(b, nm, out),
+            (RecUpdFields::Overloaded(a), RecUpdFields::Overloaded(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for RecProjField {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.pun == other.pun && self.lhs.unify(&other.lhs, nm, out) && self.rhs.unify(&other.rhs, nm, out)
+    }
+}
+
+impl Unify for ListAnn {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        if crate::ghc::is_914() {
+            return true;
+        }
+        self.braces == other.braces && self.comments == other.comments
+    }
+}
+
+impl Unify for MatchGroup {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.origin == other.origin && self.ann.unify(&other.ann, nm, out) && self.alts.unify(&other.alts, nm, out)
+    }
+}
+
+impl Unify for MatchContext {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (
+                MatchContext::FunRhs { fun: f1, infix: i1, strict: s1 },
+                MatchContext::FunRhs { fun: f2, infix: i2, strict: s2 },
+            ) => i1 == i2 && s1 == s2 && f1.unify(f2, nm, out),
+            (MatchContext::LamAlt(v1), MatchContext::LamAlt(v2)) => v1 == v2,
+            (MatchContext::CaseAlt, MatchContext::CaseAlt)
+            | (MatchContext::IfAlt, MatchContext::IfAlt)
+            | (MatchContext::PatBindRhs, MatchContext::PatBindRhs)
+            | (MatchContext::StmtCtxt, MatchContext::StmtCtxt) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Match {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.ctxt.unify(&other.ctxt, nm, out) && self.pats.unify(&other.pats, nm, out) && self.grhss.unify(&other.grhss, nm, out)
+    }
+}
+
+impl Unify for GRHSs {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.ann.comments == other.ann.comments && self.grhss.unify(&other.grhss, nm, out) && self.binds.unify(&other.binds, nm, out)
+    }
+}
+
+impl Unify for GRHS {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.guards.unify(&other.guards, nm, out) && self.body.unify(&other.body, nm, out)
+    }
+}
+
+impl Unify for Stmt {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Stmt::Last(a), Stmt::Last(b)) | (Stmt::Body(a), Stmt::Body(b)) => a.unify(b, nm, out),
+            (Stmt::Bind(p1, e1), Stmt::Bind(p2, e2)) => p1.unify(p2, nm, out) && e1.unify(e2, nm, out),
+            (Stmt::Let(a), Stmt::Let(b)) => a.unify(b, nm, out),
+            (Stmt::Par(a), Stmt::Par(b)) => a.unify(b, nm, out),
+            (Stmt::Trans(t1), Stmt::Trans(t2)) => {
+                t1.form == t2.form && t1.stmts.unify(&t2.stmts, nm, out) && t1.using.unify(&t2.using, nm, out) && t1.by.unify(&t2.by, nm, out)
             }
-            Expr::App(a, b) => {
-                a.flat(o);
-                b.flat(o)
+            (Stmt::Rec(a), Stmt::Rec(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for LocalBinds {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (LocalBinds::Empty, LocalBinds::Empty) => true,
+            (LocalBinds::Val(_, b1, s1), LocalBinds::Val(_, b2, s2)) => b1.unify(b2, nm, out) && s1.unify(s2, nm, out),
+            (LocalBinds::IP(_, b1), LocalBinds::IP(_, b2)) => b1.unify(b2, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for IPBind {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.name.node == other.name.node && self.expr.unify(&other.expr, nm, out)
+    }
+}
+
+impl Unify for Bind {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Bind::Fun { id: i1, matches: m1 }, Bind::Fun { id: i2, matches: m2 }) => {
+                i1.unify(i2, nm, out) && m1.unify(m2, nm, out)
             }
-            Expr::AppType(a, t) => {
-                a.flat(o);
-                t.flat(o)
-            }
-            Expr::OpApp(a, b, c) => {
-                a.flat(o);
-                b.flat(o);
-                c.flat(o)
-            }
-            Expr::NegApp(a) | Expr::Par(a) | Expr::TypedBracket(a) | Expr::TypedSplice(a) | Expr::Static(a) => a.flat(o),
-            Expr::FunArr(m, a, b) => {
-                if let Some(m) = m {
-                    m.flat(o);
+            (Bind::Pat { lhs: l1, mult: m1, rhs: r1 }, Bind::Pat { lhs: l2, mult: m2, rhs: r2 }) => {
+                if std::mem::discriminant(m1) != std::mem::discriminant(m2) {
+                    return false;
                 }
-                a.flat(o);
-                b.flat(o)
-            }
-            Expr::SectionL(a, b) | Expr::SectionR(a, b) => {
-                a.flat(o);
-                b.flat(o)
-            }
-            Expr::ExplicitTuple(xs, b) => {
-                xs.flat(o);
-                b.flat(o)
-            }
-            Expr::ExplicitSum(a, b, e) => {
-                a.flat(o);
-                b.flat(o);
-                e.flat(o)
-            }
-            Expr::Case(e, mg) => {
-                e.flat(o);
-                mg.flat(o)
-            }
-            Expr::If(a, b, c) => {
-                a.flat(o);
-                b.flat(o);
-                c.flat(o)
-            }
-            Expr::MultiIf(gs) => gs.flat(o),
-            Expr::Let(b, e) => {
-                b.flat(o);
-                e.flat(o)
-            }
-            Expr::Do(f, ss, ann) => {
-                f.flat(o);
-                ann.flat(o);
-                ss.flat(o)
-            }
-            Expr::ExplicitList(xs) => xs.flat(o),
-            Expr::RecordCon(n, f) => {
-                n.flat(o);
-                f.flat(o)
-            }
-            Expr::RecordUpd(e, f) => {
-                e.flat(o);
-                f.flat(o)
-            }
-            Expr::GetField(e, f) => {
-                e.flat(o);
-                f.flat(o)
-            }
-            Expr::Projection(fs) => fs.flat(o),
-            Expr::ExprWithTySig(e, t) => {
-                e.flat(o);
-                t.flat(o)
-            }
-            Expr::ArithSeq(a) => a.flat(o),
-            Expr::UntypedBracket(q) => q.flat(o),
-            Expr::UntypedSplice(s) => s.flat(o),
-            Expr::Proc(p, c) => {
-                p.flat(o);
-                o.toks.push(Tok::Cmd(c))
-            }
-            Expr::PragE(p, e) => {
-                match p {
-                    PragE::Scc(a, b) => {
-                        a.flat(o);
-                        b.flat(o)
+                if !l1.unify(l2, nm, out) {
+                    return false;
+                }
+                if let (MultAnn::Ty(t1), MultAnn::Ty(t2)) = (m1, m2) {
+                    if !t1.unify(t2, nm, out) {
+                        return false;
                     }
                 }
-                e.flat(o)
+                r1.unify(r2, nm, out)
             }
-            Expr::EmbTy(t) | Expr::PTypeAbs(t) => t.flat(o),
-            Expr::ForAll(t, e) => {
-                t.flat(o);
-                e.flat(o)
-            }
-            Expr::Qual(c, e) => {
-                c.flat(o);
-                e.flat(o)
-            }
-            Expr::PAs(n, e) => {
-                n.flat(o);
-                e.flat(o)
-            }
-            Expr::PLazy(e) | Expr::PBang(e) => e.flat(o),
-            Expr::PView(a, b) => {
-                a.flat(o);
-                b.flat(o)
-            }
-            Expr::POr(xs) => xs.flat(o),
-            Expr::PArrApp(a, b, h, l) => {
-                a.flat(o);
-                b.flat(o);
-                h.flat(o);
-                l.flat(o)
-            }
-            Expr::PArrForm(a, xs) => {
-                a.flat(o);
-                xs.flat(o)
-            }
-            Expr::PBoxedSum(a, b, x) => {
-                o.int(*a as i128);
-                o.int(*b as i128);
-                x.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for DoFlavour {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            // Module names have an abstract Data instance.
-            DoFlavour::DoExpr(m) | DoFlavour::MDoExpr(m) => o.int(m.is_some() as i128),
-            _ => {}
-        }
-    }
-}
-
-impl Flat for TupArg {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        if let TupArg::Present(e) = self {
-            e.flat(o)
-        }
-    }
-}
-
-impl Flat for ArithSeqInfo {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            ArithSeqInfo::From(a) => a.flat(o),
-            ArithSeqInfo::FromThen(a, b) | ArithSeqInfo::FromTo(a, b) => {
-                a.flat(o);
-                b.flat(o)
-            }
-            ArithSeqInfo::FromThenTo(a, b, c) => {
-                a.flat(o);
-                b.flat(o);
-                c.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for Quote {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Quote::ExpBr(e, has_e) => {
-                has_e.flat(o);
-                e.flat(o)
-            }
-            Quote::PatBr(p) => p.flat(o),
-            Quote::DecBrL(ds) => o.toks.push(Tok::Decls(ds)),
-            Quote::TypBr(t) => t.flat(o),
-            Quote::VarBr(b, n) => {
-                b.flat(o);
-                n.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for Splice {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Splice::Expr(e) => e.flat(o),
-            Splice::QuasiQuote(n, s) => {
-                n.flat(o);
-                s.flat(o)
-            }
-        }
-    }
-}
-
-impl<A: Flat> Flat for RecFields<A>
-where
-    Located<RecField<A>>: Flat,
-{
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.fields.flat(o);
-        self.dotdot.flat(o);
-    }
-}
-
-impl<A: Flat> Flat for RecField<A> {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.lhs.flat(o);
-        self.rhs.flat(o);
-        self.pun.flat(o);
-    }
-}
-
-impl Flat for RecUpdFields {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            RecUpdFields::Regular(fs) => fs.flat(o),
-            RecUpdFields::Overloaded(fs) => fs.flat(o),
-        }
-    }
-}
-
-impl Flat for RecProjField {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.lhs.flat(o);
-        self.rhs.flat(o);
-        self.pun.flat(o);
-    }
-}
-
-impl Flat for MatchGroup {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.origin.flat(o);
-        self.ann.flat(o);
-        self.alts.flat(o);
-    }
-}
-
-/// The annotation of alternatives and statements (GHC's `SrcSpanAnnLW`).
-/// HLint's port to GHC 9.14 ignores it, so explicit braces and comments no
-/// longer stop a rule from matching.
-impl Flat for ListAnn {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        if crate::ghc::is_914() {
-            return;
-        }
-        o.int(self.braces as i128);
-        o.int(self.comments as i128);
-    }
-}
-
-impl Flat for MatchContext {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            MatchContext::FunRhs { fun, infix, strict } => {
-                fun.flat(o);
-                infix.flat(o);
-                strict.flat(o)
-            }
-            MatchContext::LamAlt(v) => v.flat(o),
-            _ => {}
-        }
-    }
-}
-
-impl Flat for Match {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.ctxt.flat(o);
-        self.pats.flat(o);
-        self.grhss.flat(o);
-    }
-}
-
-impl Flat for GRHSs {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.int(self.ann.comments as i128);
-        self.grhss.flat(o);
-        self.binds.flat(o);
-    }
-}
-
-impl Flat for GRHS {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.guards.flat(o);
-        self.body.flat(o);
-    }
-}
-
-impl Flat for Stmt {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Stmt::Last(e) | Stmt::Body(e) => e.flat(o),
-            Stmt::Bind(p, e) => {
-                p.flat(o);
-                e.flat(o)
-            }
-            Stmt::Let(b) => b.flat(o),
-            Stmt::Par(xs) => xs.flat(o),
-            Stmt::Trans { form, stmts, using, by } => {
-                form.flat(o);
-                stmts.flat(o);
-                using.flat(o);
-                by.flat(o)
-            }
-            Stmt::Rec(ss) => ss.flat(o),
-        }
-    }
-}
-
-impl Flat for LocalBinds {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            LocalBinds::Empty => {}
-            LocalBinds::Val(_, bs, ss) => {
-                bs.flat(o);
-                ss.flat(o)
-            }
-            LocalBinds::IP(_, bs) => bs.flat(o),
-        }
-    }
-}
-
-impl Flat for IPBind {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.name.flat(o);
-        self.expr.flat(o);
-    }
-}
-
-impl Flat for Bind {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Bind::Fun { id, matches } => {
-                id.flat(o);
-                matches.flat(o)
-            }
-            Bind::Pat { lhs, mult, rhs } => {
-                lhs.flat(o);
-                o.tag(mult);
-                if let MultAnn::Ty(t) = mult {
-                    t.flat(o)
-                }
-                rhs.flat(o)
-            }
-            Bind::PatSyn(p) => {
-                p.id.flat(o);
-                p.def.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for Sig {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Sig::TypeSig(ns, t) | Sig::PatSynSig(ns, t) => {
-                ns.flat(o);
-                t.flat(o)
-            }
-            Sig::ClassOpSig(b, ns, t) => {
-                b.flat(o);
-                ns.flat(o);
-                t.flat(o)
-            }
-            Sig::FixSig(f) => {
-                f.names.flat(o);
-                f.prec.flat(o);
-                f.dir.flat(o)
-            }
-            Sig::InlineSig(n, p) => {
-                n.flat(o);
-                p.flat(o)
-            }
-            Sig::SpecSig(n, ts, p) => {
-                n.flat(o);
-                ts.flat(o);
-                p.flat(o)
-            }
-            Sig::SpecSigE(b, e, p) => {
-                b.ty_bndrs.flat(o);
-                b.tm_bndrs.flat(o);
-                e.flat(o);
-                p.flat(o)
-            }
-            Sig::SpecInstSig(s, t) => {
-                s.flat(o);
-                t.flat(o)
-            }
-            Sig::MinimalSig(s, f) => {
-                s.flat(o);
-                f.flat(o)
-            }
-            Sig::SCCFunSig(s, n, l) => {
-                s.flat(o);
-                n.flat(o);
-                l.flat(o)
-            }
-            Sig::CompleteMatchSig(s, ns, t) => {
-                s.flat(o);
-                ns.flat(o);
-                t.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for InlinePragma {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.src.flat(o);
-        self.kind.flat(o);
-        self.conlike.flat(o);
-        self.activation.flat(o);
-    }
-}
-
-impl Flat for Activation {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Activation::Active(s, n) | Activation::ActiveBefore(s, n) => {
-                s.flat(o);
-                n.flat(o)
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Flat for BooleanFormula {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            BooleanFormula::Var(n) => n.flat(o),
-            BooleanFormula::And(xs) | BooleanFormula::Or(xs) => xs.flat(o),
-            BooleanFormula::Parens(x) => x.flat(o),
-        }
-    }
-}
-
-flat_located!(Vec<Located<BooleanFormula>>);
-
-impl Flat for Located<Box<Located<BooleanFormula>>> {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.node.flat(o)
-    }
-}
-
-impl Flat for SigType {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.bndrs.flat(o);
-        self.body.flat(o);
-    }
-}
-
-impl Flat for RuleBndr {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            RuleBndr::Plain(n) => n.flat(o),
-            RuleBndr::Sig(n, t) => {
-                n.flat(o);
-                t.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for TyVarBndr {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.flag.flat(o);
-        self.name.flat(o);
-        self.kind.flat(o);
-    }
-}
-
-impl Flat for ForAllTelescope {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            ForAllTelescope::Vis(bs) | ForAllTelescope::Invis(bs) => bs.flat(o),
-        }
-    }
-}
-
-impl Flat for Pat {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Pat::Wild => {}
-            Pat::Var(n) => n.flat(o),
-            Pat::Lazy(p) | Pat::Par(p) | Pat::Bang(p) => p.flat(o),
-            Pat::As(n, p) => {
-                n.flat(o);
-                p.flat(o)
-            }
-            Pat::List(ps) | Pat::Or(ps) => ps.flat(o),
-            Pat::Tuple(ps, b) => {
-                ps.flat(o);
-                b.flat(o)
-            }
-            Pat::Sum(p, a, b) => {
-                p.flat(o);
-                a.flat(o);
-                b.flat(o)
-            }
-            Pat::Con(n, d) => {
-                n.flat(o);
-                d.flat(o)
-            }
-            Pat::View(e, p) => {
-                e.flat(o);
-                p.flat(o)
-            }
-            Pat::Splice(s) => s.flat(o),
-            Pat::Lit(l) => l.flat(o),
-            Pat::NPat(l, neg) => {
-                l.flat(o);
-                neg.flat(o)
-            }
-            Pat::NPlusK(n, l) => {
-                n.flat(o);
-                l.flat(o)
-            }
-            Pat::Sig(p, t) => {
-                p.flat(o);
-                t.flat(o)
-            }
-            Pat::EmbTy(t) | Pat::Invis(t) => t.flat(o),
-        }
-    }
-}
-
-impl Flat for ConPatDetails {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            ConPatDetails::Prefix(ts, ps) => {
-                ts.flat(o);
-                ps.flat(o)
-            }
-            ConPatDetails::Infix(a, b) => {
-                a.flat(o);
-                b.flat(o)
-            }
-            ConPatDetails::Rec(r) => r.flat(o),
-        }
-    }
-}
-
-impl Flat for Arrow {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        if let Arrow::Explicit(t) = self {
-            t.flat(o)
-        }
-    }
-}
-
-impl Flat for TyLit {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            TyLit::Num(s, v) => {
-                s.flat(o);
-                v.flat(o)
-            }
-            TyLit::Str(s, v) => {
-                s.flat(o);
-                v.flat(o)
-            }
-            TyLit::Char(s, c) => {
-                s.flat(o);
-                c.flat(o)
-            }
-        }
-    }
-}
-
-impl Flat for SrcBang {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.unpack.flat(o);
-        self.strict.flat(o);
-    }
-}
-
-impl Flat for ConDeclField {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        self.names.flat(o);
-        self.mult.flat(o);
-        self.ty.flat(o);
-    }
-}
-
-impl Flat for Type {
-    fn flat<'a>(&'a self, o: &mut Out<'a>) {
-        o.tag(self);
-        match self {
-            Type::ForAll(t, b) => {
-                t.flat(o);
-                b.flat(o)
-            }
-            Type::Qual(c, b) => {
-                c.flat(o);
-                b.flat(o)
-            }
-            Type::TyVar(p, n) => {
-                p.flat(o);
-                n.flat(o)
-            }
-            Type::App(a, b) | Type::AppKind(a, b) | Type::KindSig(a, b) => {
-                a.flat(o);
-                b.flat(o)
-            }
-            Type::Fun(ar, a, b) => {
-                ar.flat(o);
-                a.flat(o);
-                b.flat(o)
-            }
-            Type::List(t) | Type::Par(t) => t.flat(o),
-            Type::Tuple(s, ts) => {
-                s.flat(o);
-                ts.flat(o)
-            }
-            Type::Sum(ts) => ts.flat(o),
-            Type::Op(p, a, n, b) => {
-                p.flat(o);
-                a.flat(o);
-                n.flat(o);
-                b.flat(o)
-            }
-            Type::IParam(n, t) => {
-                n.flat(o);
-                t.flat(o)
-            }
-            Type::Star(b) => b.flat(o),
-            Type::Splice(s) => s.flat(o),
-            Type::Bang(b, t) => {
-                b.flat(o);
-                t.flat(o)
-            }
-            Type::Record(fs) => fs.flat(o),
-            Type::ExplicitList(p, ts) | Type::ExplicitTuple(p, ts) => {
-                p.flat(o);
-                ts.flat(o)
-            }
-            Type::Lit(l) => l.flat(o),
-            Type::Wildcard => {}
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Unification
-
-pub type NameMatch<'n> = &'n dyn Fn(&RdrName, &RdrName) -> bool;
-
-pub use crate::config::is_unify_var;
-
-use std::rc::Rc;
-
-/// A view of the code being matched. Unification rewrites the code (`$` to
-/// application, operators to prefix form); the rewritten nodes are built
-/// here without copying the code, and only a successful match is turned
-/// back into syntax.
-#[derive(Clone)]
-pub enum E<'a> {
-    R(&'a LExpr),
-    App(Rc<E<'a>>, Rc<E<'a>>),
-    Op(Rc<E<'a>>, Rc<E<'a>>, Rc<E<'a>>),
-    Par(Rc<E<'a>>),
-    Var(RdrName),
-    /// A type bound to a type variable, as HLint's `HsAppType __unused__`.
-    TyApp(crate::span::Span, &'a LType),
-}
-
-impl<'a> E<'a> {
-    fn var(&self) -> Option<&RdrName> {
-        match self {
-            E::R(Located { node: Expr::Var(n), .. }) => Some(&n.node),
-            E::Var(n) => Some(n),
-            _ => None,
-        }
-    }
-    fn is_type_app(&self) -> bool {
-        matches!(self, E::R(Located { node: Expr::AppType(..), .. }) | E::TyApp(..))
-    }
-    fn app(&self) -> Option<(E<'a>, E<'a>)> {
-        match self {
-            E::R(Located { node: Expr::App(a, b), .. }) => Some((E::R(a), E::R(b))),
-            E::App(a, b) => Some(((**a).clone(), (**b).clone())),
-            _ => None,
-        }
-    }
-    fn opapp(&self) -> Option<(E<'a>, E<'a>, E<'a>)> {
-        match self {
-            E::R(Located { node: Expr::OpApp(a, o, b), .. }) => Some((E::R(a), E::R(o), E::R(b))),
-            E::Op(a, o, b) => Some(((**a).clone(), (**o).clone(), (**b).clone())),
-            _ => None,
-        }
-    }
-    fn is_section(&self) -> bool {
-        matches!(self, E::R(Located { node: Expr::SectionL(..) | Expr::SectionR(..), .. }))
-    }
-    /// `remParen`
-    fn rem_paren(&self) -> Option<E<'a>> {
-        match self {
-            E::R(e) => rem_paren(e).map(E::R),
-            E::Par(x) if !x.is_section() => Some((**x).clone()),
-            _ => None,
-        }
-    }
-    fn from_paren(&self) -> E<'a> {
-        let mut cur = self.clone();
-        while let Some(x) = cur.rem_paren() {
-            cur = x;
-        }
-        cur
-    }
-    fn is_tag(&self, t: &str) -> bool {
-        self.var().map(|n| n.occ == t).unwrap_or(false)
-    }
-    fn is_atom(&self) -> bool {
-        match self {
-            E::R(e) => is_atom(e),
-            E::Par(_) | E::Var(_) => true,
+            (Bind::PatSyn(p1), Bind::PatSyn(p2)) => p1.id.unify(&p2.id, nm, out) && p1.def.unify(&p2.def, nm, out),
             _ => false,
         }
     }
-    /// Turn back into syntax.
-    pub fn build(&self) -> LExpr {
-        match self {
-            E::R(e) => (*e).clone(),
-            E::App(a, b) => app(a.build(), b.build()),
-            E::Op(a, o, b) => op_app(a.build(), o.build(), b.build()),
-            E::Par(a) => add_paren(a.build()),
-            E::Var(n) => noloc(Expr::Var(noloc(n.clone()))),
-            E::TyApp(span, t) => Located::new(*span, Expr::AppType(bx(str_to_var("__unused__")), (*t).clone())),
-        }
-    }
-    fn span(&self) -> crate::span::Span {
-        match self {
-            E::R(e) => e.span,
-            E::TyApp(s, _) => *s,
-            _ => crate::span::NO_SPAN,
-        }
-    }
 }
 
-fn evar<'a>(s: &str) -> E<'a> {
-    E::Var(RdrName::var(s))
-}
-
-fn eapp<'a>(a: E<'a>, b: E<'a>) -> E<'a> {
-    E::App(Rc::new(a), Rc::new(b))
-}
-
-pub type ESubst<'a> = Vec<(Str, E<'a>)>;
-
-fn kind_of(n: &RdrName) -> u8 {
-    if n.exact {
-        2
-    } else if n.qual.is_some() {
-        1
-    } else {
-        0
-    }
-}
-
-/// `unifyDef'`: same constructor, and every field unifies.
-fn unify_def<'a, T: Flat>(nm: NameMatch, x: &T, y: &'a T, out: &mut ESubst<'a>) -> bool {
-    if std::mem::discriminant(x) != std::mem::discriminant(y) {
-        return false;
-    }
-    let mut ox = Out { toks: Vec::new() };
-    let mut oy = Out { toks: Vec::new() };
-    x.flat(&mut ox);
-    y.flat(&mut oy);
-    if ox.toks.len() != oy.toks.len() {
-        return false;
-    }
-    for (a, b) in ox.toks.iter().zip(oy.toks.iter()) {
-        let ok = match (a, b) {
-            (Tok::Int(a), Tok::Int(b)) => a == b,
-            (Tok::Str(a), Tok::Str(b)) => a == b,
-            (Tok::Name(a), Tok::Name(b)) => kind_of(a) == kind_of(b),
-            (Tok::Expr(_), Tok::Expr(_)) | (Tok::Pat(_), Tok::Pat(_)) | (Tok::Type(_), Tok::Type(_)) => true,
-            (Tok::Decls(a), Tok::Decls(b)) => a == b,
-            (Tok::Cmd(a), Tok::Cmd(b)) => a == b,
+impl Unify for Sig {
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Sig::TypeSig(n1, t1), Sig::TypeSig(n2, t2)) | (Sig::PatSynSig(n1, t1), Sig::PatSynSig(n2, t2)) => {
+                n1.unify(n2, nm, out) && t1.unify(t2, nm, out)
+            }
+            (Sig::ClassOpSig(b1, n1, t1), Sig::ClassOpSig(b2, n2, t2)) => {
+                b1 == b2 && n1.unify(n2, nm, out) && t1.unify(t2, nm, out)
+            }
+            (Sig::FixSig(f1), Sig::FixSig(f2)) => {
+                f1.prec == f2.prec && f1.dir == f2.dir && f1.names.unify(&f2.names, nm, out)
+            }
+            (Sig::InlineSig(n1, p1), Sig::InlineSig(n2, p2)) => n1.unify(n2, nm, out) && p1.unify(p2, nm, out),
+            (Sig::SpecSig(n1, t1, p1), Sig::SpecSig(n2, t2, p2)) => {
+                n1.unify(n2, nm, out) && t1.unify(t2, nm, out) && p1.unify(p2, nm, out)
+            }
+            (Sig::SpecSigE(x1), Sig::SpecSigE(x2)) => {
+                x1.0.ty_bndrs.unify(&x2.0.ty_bndrs, nm, out)
+                    && x1.0.tm_bndrs.unify(&x2.0.tm_bndrs, nm, out)
+                    && x1.1.unify(&x2.1, nm, out)
+                    && x1.2.unify(&x2.2, nm, out)
+            }
+            (Sig::SpecInstSig(s1, t1), Sig::SpecInstSig(s2, t2)) => s1 == s2 && t1.unify(t2, nm, out),
+            (Sig::MinimalSig(s1, f1), Sig::MinimalSig(s2, f2)) => s1 == s2 && f1.unify(f2, nm, out),
+            (Sig::SCCFunSig(s1, n1, l1), Sig::SCCFunSig(s2, n2, l2)) => {
+                s1 == s2 && n1.unify(n2, nm, out) && l1.unify(l2, nm, out)
+            }
+            (Sig::CompleteMatchSig(s1, n1, t1), Sig::CompleteMatchSig(s2, n2, t2)) => {
+                s1 == s2 && n1.unify(n2, nm, out) && t1.unify(t2, nm, out)
+            }
             _ => false,
-        };
-        if !ok {
-            return false;
         }
     }
-    for (a, b) in ox.toks.iter().zip(oy.toks.into_iter()) {
-        let ok = match (a, b) {
-            (Tok::Expr(a), Tok::Expr(b)) => unify_exp_(nm, false, a, &E::R(b), out),
-            (Tok::Pat(a), Tok::Pat(b)) => unify_pat(nm, a, b, out),
-            (Tok::Type(a), Tok::Type(b)) => unify_type(nm, a, b, out),
-            _ => true,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
+impl Unify for InlinePragma {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.src == other.src && self.kind == other.kind && self.conlike == other.conlike && self.activation.unify(&other.activation, nm, out)
+    }
+}
+
+impl Unify for Activation {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Activation::Always, Activation::Always) | (Activation::Never, Activation::Never) => true,
+            (Activation::Active(s1, n1), Activation::Active(s2, n2))
+            | (Activation::ActiveBefore(s1, n1), Activation::ActiveBefore(s2, n2)) => s1 == s2 && n1 == n2,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for BooleanFormula {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (BooleanFormula::Var(a), BooleanFormula::Var(b)) => a.unify(b, nm, out),
+            (BooleanFormula::And(a), BooleanFormula::And(b)) | (BooleanFormula::Or(a), BooleanFormula::Or(b)) => a.unify(b, nm, out),
+            (BooleanFormula::Parens(a), BooleanFormula::Parens(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for SigType {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.bndrs.unify(&other.bndrs, nm, out) && self.body.unify(&other.body, nm, out)
+    }
+}
+
+impl Unify for RuleBndr {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (RuleBndr::Plain(a), RuleBndr::Plain(b)) => a.unify(b, nm, out),
+            (RuleBndr::Sig(n1, t1), RuleBndr::Sig(n2, t2)) => n1.unify(n2, nm, out) && t1.unify(t2, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for TyVarBndr {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.flag == other.flag && self.name.unify(&other.name, nm, out) && self.kind.unify(&other.kind, nm, out)
+    }
+}
+
+impl Unify for ForAllTelescope {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (ForAllTelescope::Vis(a), ForAllTelescope::Vis(b)) | (ForAllTelescope::Invis(a), ForAllTelescope::Invis(b)) => {
+                a.unify(b, nm, out)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Unify for ConPatDetails {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (ConPatDetails::Prefix(t1, p1), ConPatDetails::Prefix(t2, p2)) => t1.unify(t2, nm, out) && p1.unify(p2, nm, out),
+            (ConPatDetails::Infix(a1, b1), ConPatDetails::Infix(a2, b2)) => a1.unify(a2, nm, out) && b1.unify(b2, nm, out),
+            (ConPatDetails::Rec(r1), ConPatDetails::Rec(r2)) => r1.unify(r2, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Pat {
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Pat::Wild, Pat::Wild) => true,
+            (Pat::Var(a), Pat::Var(b)) => a.unify(b, nm, out),
+            (Pat::Lazy(a), Pat::Lazy(b)) | (Pat::Par(a), Pat::Par(b)) | (Pat::Bang(a), Pat::Bang(b)) => a.unify(b, nm, out),
+            (Pat::As(n1, p1), Pat::As(n2, p2)) => n1.unify(n2, nm, out) && p1.unify(p2, nm, out),
+            (Pat::List(a), Pat::List(b)) | (Pat::Or(a), Pat::Or(b)) => a.unify(b, nm, out),
+            (Pat::Tuple(p1, b1), Pat::Tuple(p2, b2)) => b1 == b2 && p1.unify(p2, nm, out),
+            (Pat::Sum(p1, a1, b1), Pat::Sum(p2, a2, b2)) => a1 == a2 && b1 == b2 && p1.unify(p2, nm, out),
+            (Pat::Con(n1, d1), Pat::Con(n2, d2)) => n1.unify(n2, nm, out) && d1.unify(d2, nm, out),
+            (Pat::View(e1, p1), Pat::View(e2, p2)) => e1.unify(e2, nm, out) && p1.unify(p2, nm, out),
+            (Pat::Splice(a), Pat::Splice(b)) => a.unify(b, nm, out),
+            (Pat::Lit(a), Pat::Lit(b)) => a.unify(b, nm, out),
+            (Pat::NPat(l1, n1), Pat::NPat(l2, n2)) => n1 == n2 && l1.unify(l2, nm, out),
+            (Pat::NPlusK(n1, l1), Pat::NPlusK(n2, l2)) => n1.unify(n2, nm, out) && l1.unify(l2, nm, out),
+            (Pat::Sig(p1, t1), Pat::Sig(p2, t2)) => p1.unify(p2, nm, out) && t1.unify(t2, nm, out),
+            (Pat::EmbTy(a), Pat::EmbTy(b)) | (Pat::Invis(a), Pat::Invis(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Arrow {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Arrow::Unrestricted, Arrow::Unrestricted) | (Arrow::Linear, Arrow::Linear) => true,
+            (Arrow::Explicit(a), Arrow::Explicit(b)) => a.unify(b, nm, out),
+            _ => false,
+        }
+    }
+}
+
+impl Unify for TyLit {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (TyLit::Num(s1, v1), TyLit::Num(s2, v2)) => s1 == s2 && v1 == v2,
+            (TyLit::Str(s1, v1), TyLit::Str(s2, v2)) => s1 == s2 && v1 == v2,
+            (TyLit::Char(s1, c1), TyLit::Char(s2, c2)) => s1 == s2 && c1 == c2,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for SrcBang {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, _: NameMatch, _: &mut ESubst<'a>) -> bool {
+        self.unpack == other.unpack && self.strict == other.strict
+    }
+}
+
+impl Unify for ConDeclField {
+    #[inline]
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        self.names.unify(&other.names, nm, out) && self.mult.unify(&other.mult, nm, out) && self.ty.unify(&other.ty, nm, out)
+    }
+}
+
+impl Unify for Type {
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Type::ForAll(t1, b1), Type::ForAll(t2, b2)) => t1.unify(t2, nm, out) && b1.unify(b2, nm, out),
+            (Type::Qual(c1, b1), Type::Qual(c2, b2)) => c1.unify(c2, nm, out) && b1.unify(b2, nm, out),
+            (Type::TyVar(p1, n1), Type::TyVar(p2, n2)) => p1 == p2 && n1.unify(n2, nm, out),
+            (Type::App(a1, b1), Type::App(a2, b2))
+            | (Type::AppKind(a1, b1), Type::AppKind(a2, b2))
+            | (Type::KindSig(a1, b1), Type::KindSig(a2, b2)) => a1.unify(a2, nm, out) && b1.unify(b2, nm, out),
+            (Type::Fun(ar1, a1, b1), Type::Fun(ar2, a2, b2)) => {
+                ar1.unify(ar2, nm, out) && a1.unify(a2, nm, out) && b1.unify(b2, nm, out)
+            }
+            (Type::List(a), Type::List(b)) | (Type::Par(a), Type::Par(b)) => a.unify(b, nm, out),
+            (Type::Tuple(s1, t1), Type::Tuple(s2, t2)) => s1 == s2 && t1.unify(t2, nm, out),
+            (Type::Sum(a), Type::Sum(b)) => a.unify(b, nm, out),
+            (Type::Op(p1, a1, n1, b1), Type::Op(p2, a2, n2, b2)) => {
+                p1 == p2 && n1.unify(n2, nm, out) && a1.unify(a2, nm, out) && b1.unify(b2, nm, out)
+            }
+            (Type::IParam(n1, t1), Type::IParam(n2, t2)) => n1.node == n2.node && t1.unify(t2, nm, out),
+            (Type::Star(a), Type::Star(b)) => a == b,
+            (Type::Splice(a), Type::Splice(b)) => a.unify(b, nm, out),
+            (Type::Bang(b1, t1), Type::Bang(b2, t2)) => b1.unify(b2, nm, out) && t1.unify(t2, nm, out),
+            (Type::Record(a), Type::Record(b)) => a.unify(b, nm, out),
+            (Type::ExplicitList(p1, t1), Type::ExplicitList(p2, t2))
+            | (Type::ExplicitTuple(p1, t1), Type::ExplicitTuple(p2, t2)) => p1 == p2 && t1.unify(t2, nm, out),
+            (Type::Lit(a), Type::Lit(b)) => a.unify(b, nm, out),
+            (Type::Wildcard, Type::Wildcard) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Unify for Expr {
+    fn unify<'a>(&self, other: &'a Self, nm: NameMatch, out: &mut ESubst<'a>) -> bool {
+        match (self, other) {
+            (Expr::Var(a), Expr::Var(b)) => a.unify(b, nm, out),
+            (Expr::UnboundVar(a), Expr::UnboundVar(b)) => a.unify(b, nm, out),
+            (Expr::OverLabel(a1, b1), Expr::OverLabel(a2, b2)) => a1 == a2 && b1 == b2,
+            (Expr::IPVar(a), Expr::IPVar(b)) => a == b,
+            (Expr::OverLit(a), Expr::OverLit(b)) => a.unify(b, nm, out),
+            (Expr::Lit(a), Expr::Lit(b)) => a.unify(b, nm, out),
+            (Expr::Lam(v1, m1), Expr::Lam(v2, m2)) => v1 == v2 && m1.unify(m2, nm, out),
+            (Expr::App(a1, b1), Expr::App(a2, b2)) => a1.unify(a2, nm, out) && b1.unify(b2, nm, out),
+            (Expr::AppType(a1, t1), Expr::AppType(a2, t2)) => a1.unify(a2, nm, out) && t1.unify(t2, nm, out),
+            (Expr::OpApp(a1, b1, c1), Expr::OpApp(a2, b2, c2)) => {
+                a1.unify(a2, nm, out) && b1.unify(b2, nm, out) && c1.unify(c2, nm, out)
+            }
+            (Expr::NegApp(a), Expr::NegApp(b))
+            | (Expr::Par(a), Expr::Par(b))
+            | (Expr::TypedBracket(a), Expr::TypedBracket(b))
+            | (Expr::TypedSplice(a), Expr::TypedSplice(b))
+            | (Expr::Static(a), Expr::Static(b))
+            | (Expr::PLazy(a), Expr::PLazy(b))
+            | (Expr::PBang(a), Expr::PBang(b)) => a.unify(b, nm, out),
+            (Expr::FunArr(m1, a1, b1), Expr::FunArr(m2, a2, b2)) => {
+                m1.unify(m2, nm, out) && a1.unify(a2, nm, out) && b1.unify(b2, nm, out)
+            }
+            (Expr::SectionL(a1, b1), Expr::SectionL(a2, b2))
+            | (Expr::SectionR(a1, b1), Expr::SectionR(a2, b2))
+            | (Expr::PView(a1, b1), Expr::PView(a2, b2)) => a1.unify(a2, nm, out) && b1.unify(b2, nm, out),
+            (Expr::ExplicitTuple(x1, b1), Expr::ExplicitTuple(x2, b2)) => b1 == b2 && x1.unify(x2, nm, out),
+            (Expr::ExplicitSum(a1, b1, e1), Expr::ExplicitSum(a2, b2, e2)) => a1 == a2 && b1 == b2 && e1.unify(e2, nm, out),
+            (Expr::Case(e1, m1), Expr::Case(e2, m2)) => e1.unify(e2, nm, out) && m1.unify(m2, nm, out),
+            (Expr::If(a1, b1, c1), Expr::If(a2, b2, c2)) => {
+                a1.unify(a2, nm, out) && b1.unify(b2, nm, out) && c1.unify(c2, nm, out)
+            }
+            (Expr::MultiIf(a), Expr::MultiIf(b)) => a.unify(b, nm, out),
+            (Expr::Let(b1, e1), Expr::Let(b2, e2)) => b1.unify(b2, nm, out) && e1.unify(e2, nm, out),
+            (Expr::Do(f1, s1, a1), Expr::Do(f2, s2, a2)) => {
+                f1.unify(f2, nm, out) && a1.unify(a2, nm, out) && s1.unify(s2, nm, out)
+            }
+            (Expr::ExplicitList(a), Expr::ExplicitList(b)) => a.unify(b, nm, out),
+            (Expr::RecordCon(n1, f1), Expr::RecordCon(n2, f2)) => n1.unify(n2, nm, out) && f1.unify(f2, nm, out),
+            (Expr::RecordUpd(e1, f1), Expr::RecordUpd(e2, f2)) => e1.unify(e2, nm, out) && f1.unify(f2, nm, out),
+            (Expr::GetField(e1, f1), Expr::GetField(e2, f2)) => f1.node == f2.node && e1.unify(e2, nm, out),
+            (Expr::Projection(a), Expr::Projection(b)) => a.unify(b, nm, out),
+            (Expr::ExprWithTySig(e1, t1), Expr::ExprWithTySig(e2, t2)) => e1.unify(e2, nm, out) && t1.unify(t2, nm, out),
+            (Expr::ArithSeq(a), Expr::ArithSeq(b)) => a.unify(b, nm, out),
+            (Expr::UntypedBracket(a), Expr::UntypedBracket(b)) => a.unify(b, nm, out),
+            (Expr::UntypedSplice(a), Expr::UntypedSplice(b)) => a.unify(b, nm, out),
+            (Expr::Proc(p1, c1), Expr::Proc(p2, c2)) => c1 == c2 && p1.unify(p2, nm, out),
+            (Expr::PragE(PragE::Scc(a1, b1), e1), Expr::PragE(PragE::Scc(a2, b2), e2)) => {
+                a1 == a2 && b1 == b2 && e1.unify(e2, nm, out)
+            }
+            (Expr::EmbTy(a), Expr::EmbTy(b)) | (Expr::PTypeAbs(a), Expr::PTypeAbs(b)) => a.unify(b, nm, out),
+            (Expr::ForAll(t1, e1), Expr::ForAll(t2, e2)) => t1.unify(t2, nm, out) && e1.unify(e2, nm, out),
+            (Expr::Qual(c1, e1), Expr::Qual(c2, e2)) => c1.unify(c2, nm, out) && e1.unify(e2, nm, out),
+            (Expr::PAs(n1, e1), Expr::PAs(n2, e2)) => n1.unify(n2, nm, out) && e1.unify(e2, nm, out),
+            (Expr::POr(a), Expr::POr(b)) => a.unify(b, nm, out),
+            (Expr::PArrApp(a1, b1, h1, l1), Expr::PArrApp(a2, b2, h2, l2)) => {
+                h1 == h2 && l1 == l2 && a1.unify(a2, nm, out) && b1.unify(b2, nm, out)
+            }
+            (Expr::PArrForm(a1, x1), Expr::PArrForm(a2, x2)) => a1.unify(a2, nm, out) && x1.unify(x2, nm, out),
+            (Expr::PBoxedSum(a1, b1, x1), Expr::PBoxedSum(a2, b2, x2)) => a1 == a2 && b1 == b2 && x1.unify(x2, nm, out),
+            _ => false,
+        }
+    }
+}
+
+#[inline]
+fn unify_def<'a, T: Unify>(nm: NameMatch, x: &T, y: &'a T, out: &mut ESubst<'a>) -> bool {
+    x.unify(y, nm, out)
+}
+
+#[inline]
 fn op_var(e: &LExpr) -> Option<&RdrName> {
     match &e.node {
         Expr::Var(n) => Some(&n.node),
@@ -1089,6 +874,7 @@ fn op_var(e: &LExpr) -> Option<&RdrName> {
     }
 }
 
+#[inline]
 fn add_par<'a>(x: E<'a>) -> E<'a> {
     if x.is_atom() { x } else { E::Par(Rc::new(x)) }
 }
@@ -1102,7 +888,7 @@ fn unify_composed<'a>(nm: NameMatch, x1: &LExpr, y11: E<'a>, dot: E<'a>, y12: E<
     out.truncate(mark);
     if let Some((y121, dot2, y122)) = y12.opapp() {
         if dot2.is_tag(".") {
-            let new11 = E::Op(Rc::new(y11), Rc::new(dot), Rc::new(y121));
+            let new11 = eop(y11, dot, y121);
             return unify_composed(nm, x1, new11, dot2, y122, out);
         }
     }
@@ -1112,28 +898,72 @@ fn unify_composed<'a>(nm: NameMatch, x1: &LExpr, y11: E<'a>, dot: E<'a>, y12: E<
 /// `unifyExp`: on success the bindings are appended to `out`, and the
 /// unmatched head of a composition is returned.
 pub fn unify_exp<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut ESubst<'a>) -> Option<Option<E<'a>>> {
-    // Match wildcard operators.
-    if let (Expr::OpApp(lhs1, op1, rhs1), Some((lhs2, op2, rhs2))) = (&x.node, y.opapp()) {
-        if let (Some(v), Some(o2)) = (op_var(op1), op2.var()) {
-            if is_unify_var(&v.occ) {
-                out.push((v.occ.clone(), evar(&o2.occ)));
+    // Fast path when `y` is an OpApp (check operator by reference before unpacking `E`).
+    if let Some(op2n) = y.op_var_ref() {
+        if let Expr::OpApp(lhs1, op1, rhs1) = &x.node {
+            if let Some(op1n) = op_var(op1) {
+                if is_unify_var(&op1n.occ) {
+                    let (lhs2, _, rhs2) = y.opapp().unwrap();
+                    out.push((op1n.occ.clone(), evar(&op2n.occ)));
+                    if unify_exp_(nm, false, lhs1, &lhs2, out) && unify_exp_(nm, false, rhs1, &rhs2, out) {
+                        return Some(None);
+                    }
+                    return None;
+                }
+                if !nm(op1n, op2n) {
+                    return None;
+                }
+                let (lhs2, _, rhs2) = y.opapp().unwrap();
                 if unify_exp_(nm, false, lhs1, &lhs2, out) && unify_exp_(nm, false, rhs1, &rhs2, out) {
                     return Some(None);
                 }
                 return None;
             }
         }
+        if op2n.occ == "$" {
+            let (lhs2, _, rhs2) = y.opapp().unwrap();
+            return unify_exp(nm, root, x, &eapp(lhs2, rhs2), out);
+        }
+        if op2n.occ == "&" {
+            let (lhs2, _, rhs2) = y.opapp().unwrap();
+            return unify_exp(nm, root, x, &eapp(rhs2, lhs2), out);
+        }
+        // Fast rejection before allocating `eapp(eapp(op2, add_par(lhs2)), add_par(rhs2))`:
+        // `desugared` is an `App(App(op2, _), _)`, so only `App` or a unify-var can match it.
+        match &x.node {
+            Expr::Var(v) if is_unify_var(&v.node.occ) => {}
+            Expr::App(x1, _) => {
+                let x1u = rem_paren(x1).unwrap_or(x1);
+                match &x1u.node {
+                    Expr::Var(v) if !is_unify_var(&v.node.occ) => return None,
+                    Expr::App(x11, _) => {
+                        let x11u = rem_paren(x11).unwrap_or(x11);
+                        if let Expr::Var(v) = &x11u.node {
+                            if !is_unify_var(&v.node.occ) && !nm(&v.node, op2n) {
+                                return None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => return None,
+        }
+        let (lhs2, op2, rhs2) = y.opapp().unwrap();
+        let desugared = eapp(eapp(op2, add_par(lhs2)), add_par(rhs2));
+        return unify_exp(nm, root, x, &desugared, out);
     }
     // Options: match directly, and expand through '.'
-    if let (Expr::App(x1, x2), Some((y1, y2))) = (&x.node, y.app()) {
-        let mark = out.len();
-        if unify_exp_(nm, false, x1, &y1, out) && unify_exp_(nm, false, x2, &y2, out) {
-            return Some(None);
-        }
-        out.truncate(mark);
-        let y1p = y1.from_paren();
-        if let Some((y11, dot, y12)) = y1p.opapp() {
-            if dot.is_tag(".") {
+    if let Expr::App(x1, x2) = &x.node {
+        if let Some((y1, y2)) = y.app() {
+            let mark = out.len();
+            if unify_exp_(nm, false, x1, &y1, out) && unify_exp_(nm, false, x2, &y2, out) {
+                return Some(None);
+            }
+            out.truncate(mark);
+            let y1p = y1.from_paren();
+            if y1p.op_var_ref().is_some_and(|n| n.occ == ".") {
+                let (y11, dot, y12) = y1p.opapp().unwrap();
                 if !root {
                     let synth = eapp(y11, eapp(y12, y2));
                     return if unify_exp_(nm, root, x, &synth, out) { Some(None) } else { None };
@@ -1147,57 +977,13 @@ pub fn unify_exp<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut 
                     return Some(extra);
                 }
             }
-        }
-        return None;
-    }
-    // Options: match directly, then expand through '$', then desugar infix.
-    if let Some((lhs2, op2, rhs2)) = y.opapp() {
-        if let Some(op2n) = op2.var() {
-            if let Expr::OpApp(lhs1, op1, rhs1) = &x.node {
-                if let Some(op1n) = op_var(op1) {
-                    if !nm(op1n, op2n) {
-                        return None;
-                    }
-                    if unify_exp_(nm, false, lhs1, &lhs2, out) && unify_exp_(nm, false, rhs1, &rhs2, out) {
-                        return Some(None);
-                    }
-                    return None;
-                }
-            }
-            if op2.is_tag("$") {
-                return unify_exp(nm, root, x, &eapp(lhs2, rhs2), out);
-            }
-            if op2.is_tag("&") {
-                return unify_exp(nm, root, x, &eapp(rhs2, lhs2), out);
-            }
-            // Fast rejection before allocating `eapp(eapp(op2, add_par(lhs2)), add_par(rhs2))`:
-            // `desugared` is an `App(App(op2, _), _)`, so only `App` or a unify-var can match it.
-            match &x.node {
-                Expr::Var(v) if is_unify_var(&v.node.occ) => {}
-                Expr::App(x1, _) => {
-                    let x1u = rem_paren(x1).unwrap_or(x1);
-                    match &x1u.node {
-                        Expr::Var(v) if !is_unify_var(&v.node.occ) => return None,
-                        Expr::App(x11, _) => {
-                            let x11u = rem_paren(x11).unwrap_or(x11);
-                            if let Expr::Var(v) = &x11u.node {
-                                if !is_unify_var(&v.node.occ) && !nm(&v.node, op2n) {
-                                    return None;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                _ => return None,
-            }
-            let desugared = eapp(eapp(op2, add_par(lhs2)), add_par(rhs2));
-            return unify_exp(nm, root, x, &desugared, out);
+            return None;
         }
     }
     if unify_exp_(nm, root, x, y, out) { Some(None) } else { None }
 }
 
+#[inline]
 fn no_extra<'a>(r: Option<Option<E<'a>>>) -> bool {
     matches!(r, Some(None))
 }
@@ -1223,9 +1009,9 @@ pub fn unify_exp_<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut
             return unify_exp_(nm, root, x2.unwrap_or(x), &y3, out);
         }
     }
-    let y_op = y.opapp();
-    if let (Expr::OpApp(_, op1, _), Some((_, op2, _))) = (&x.node, &y_op) {
-        if op_var(op1).is_some() && op2.var().is_some() {
+    let y_has_op_var = y.op_var_ref().is_some();
+    if let Expr::OpApp(_, op1, _) = &x.node {
+        if y_has_op_var && op_var(op1).is_some() {
             let mark = out.len();
             let ok = no_extra(unify_exp(nm, root, x, y, out));
             if !ok {
@@ -1252,7 +1038,7 @@ pub fn unify_exp_<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut
             }
         }
     }
-    if matches!(x.node, Expr::App(..)) && y.app().is_some() {
+    if matches!(x.node, Expr::App(..)) && y.is_app() {
         let mark = out.len();
         let ok = no_extra(unify_exp(nm, root, x, y, out));
         if !ok {
@@ -1260,21 +1046,21 @@ pub fn unify_exp_<'a>(nm: NameMatch, root: bool, x: &LExpr, y: &E<'a>, out: &mut
         }
         return ok;
     }
-    if let Some((_, op2, _)) = &y_op {
-        if op2.var().is_some() {
-            let mark = out.len();
-            let ok = no_extra(unify_exp(nm, root, x, y, out));
-            if !ok {
-                out.truncate(mark);
-            }
-            return ok;
+    if y_has_op_var {
+        let mark = out.len();
+        let ok = no_extra(unify_exp(nm, root, x, y, out));
+        if !ok {
+            out.truncate(mark);
         }
+        return ok;
     }
     if let E::R(ye) = y {
-        if let (Expr::UntypedBracket(Quote::VarBr(b0, v1)), Expr::UntypedBracket(Quote::VarBr(b1, v2))) = (&x.node, &ye.node) {
-            if b0 == b1 && is_unify_var(&v1.node.occ) {
-                out.push((v1.node.occ.clone(), evar(&v2.node.occ)));
-                return true;
+        if let (Expr::UntypedBracket(q1), Expr::UntypedBracket(q2)) = (&x.node, &ye.node) {
+            if let (Quote::VarBr(b0, v1), Quote::VarBr(b1, v2)) = (&**q1, &**q2) {
+                if b0 == b1 && is_unify_var(&v1.node.occ) {
+                    out.push((v1.node.occ.clone(), evar(&v2.node.occ)));
+                    return true;
+                }
             }
         }
     }
@@ -1323,7 +1109,7 @@ pub fn unify_pat<'a>(nm: NameMatch, x: &LPat, y: &'a LPat, out: &mut ESubst<'a>)
 pub fn unify_type<'a>(nm: NameMatch, x: &LType, y: &'a LType, out: &mut ESubst<'a>) -> bool {
     match &x.node {
         Type::TyVar(_, n) => {
-            out.push((n.node.occ.clone(), E::TyApp(x.span, y)));
+            out.push((n.node.occ.clone(), E::TyApp(Box::new((x.span, y)))));
             true
         }
         _ => unify_def(nm, &x.node, &y.node, out),
@@ -1341,15 +1127,45 @@ fn e_eq(a: &E, b: &E) -> bool {
 /// `validSubst`: group by name; every binding of a name must be equal.
 /// Returns the bindings as syntax.
 pub fn valid_subst(s: &ESubst) -> Option<Subst> {
-    let mut idx: Vec<usize> = (0..s.len()).collect();
+    let n = s.len();
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if n == 1 {
+        return Some(vec![(s[0].0.clone(), s[0].1.build())]);
+    }
+    if n == 2 {
+        return match s[0].0.cmp(&s[1].0) {
+            std::cmp::Ordering::Equal => {
+                if e_eq(&s[0].1, &s[1].1) {
+                    Some(vec![(s[0].0.clone(), s[0].1.build())])
+                } else {
+                    None
+                }
+            }
+            std::cmp::Ordering::Less => Some(vec![(s[0].0.clone(), s[0].1.build()), (s[1].0.clone(), s[1].1.build())]),
+            std::cmp::Ordering::Greater => Some(vec![(s[1].0.clone(), s[1].1.build()), (s[0].0.clone(), s[0].1.build())]),
+        };
+    }
+    let mut stack_idx = [0usize; 16];
+    let mut heap_idx: Vec<usize>;
+    let idx: &mut [usize] = if n <= 16 {
+        for (k, slot) in stack_idx[..n].iter_mut().enumerate() {
+            *slot = k;
+        }
+        &mut stack_idx[..n]
+    } else {
+        heap_idx = (0..n).collect();
+        &mut heap_idx
+    };
     idx.sort_by(|&a, &b| s[a].0.cmp(&s[b].0));
-    let mut out: Subst = Vec::new();
+    let mut out: Subst = Vec::with_capacity(n);
     let mut i = 0;
-    while i < idx.len() {
+    while i < n {
         let key = &s[idx[i]].0;
         let first = &s[idx[i]].1;
         let mut j = i + 1;
-        while j < idx.len() && s[idx[j]].0 == *key {
+        while j < n && s[idx[j]].0 == *key {
             if !e_eq(first, &s[idx[j]].1) {
                 return None;
             }
@@ -1385,7 +1201,7 @@ pub fn substitute(bind: &Subst, rhs: &LExpr) -> (LExpr, (LExpr, Vec<String>)) {
             crate::visit::walk_type_mut(self, t);
             if let Type::TyVar(_, n) = &t.node {
                 if let Some(Located { node: Expr::AppType(_, y), .. }) = lookup(self.0, &n.node.occ) {
-                    *t = y.clone();
+                    *t = (**y).clone();
                 }
             }
         }

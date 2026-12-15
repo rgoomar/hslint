@@ -5,9 +5,11 @@ use crate::ast::*;
 use crate::exts::{config_extensions, ExtSet};
 use crate::fixity::{default_fixities, Assoc, FixityInfo, FixityTable};
 use crate::scope::Scope;
+use crate::span::Str;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser as YParser};
 use yaml_rust2::scanner::{Marker, TScalarStyle};
 
@@ -307,57 +309,42 @@ fn yaml_string(s: &str) -> String {
 }
 
 fn is_number(t: &str) -> bool {
-    let s = t.strip_prefix(['-', '+']).unwrap_or(t);
-    if s.is_empty() {
+    let b = t.as_bytes();
+    let mut i = 0;
+    if b.first().is_some_and(|&c| c == b'-' || c == b'+') {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
         return false;
     }
-    let mut chars = s.chars().peekable();
-    let mut digits = 0;
-    while let Some(c) = chars.peek() {
-        if c.is_ascii_digit() {
-            digits += 1;
-            chars.next();
-        } else {
-            break;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let d2 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
         }
-    }
-    if digits == 0 {
-        return false;
-    }
-    if chars.peek() == Some(&'.') {
-        chars.next();
-        let mut d2 = 0;
-        while let Some(c) = chars.peek() {
-            if c.is_ascii_digit() {
-                d2 += 1;
-                chars.next();
-            } else {
-                break;
-            }
-        }
-        if d2 == 0 {
+        if i == d2 {
             return false;
         }
     }
-    if matches!(chars.peek(), Some('e') | Some('E')) {
-        chars.next();
-        if matches!(chars.peek(), Some('-') | Some('+')) {
-            chars.next();
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+            i += 1;
         }
-        let mut d3 = 0;
-        while let Some(c) = chars.peek() {
-            if c.is_ascii_digit() {
-                d3 += 1;
-                chars.next();
-            } else {
-                break;
-            }
+        let d3 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
         }
-        if d3 == 0 {
+        if i == d3 {
             return false;
         }
     }
-    chars.next().is_none()
+    i == b.len()
 }
 
 /// `textToValue` from the yaml package.
@@ -371,23 +358,11 @@ fn text_to_value(style: TScalarStyle, tag: Option<&yaml_rust2::parser::Tag>, t: 
             return Value::String(t);
         }
     }
-    let like = |r: &str| -> bool {
-        let mut title = String::new();
-        let mut cs = r.chars();
-        if let Some(c) = cs.next() {
-            title.extend(c.to_uppercase());
-            title.push_str(cs.as_str());
-        }
-        t == r || t == r.to_uppercase() || t == title
-    };
-    if ["null", "Null", "NULL", "~", ""].contains(&t.as_str()) {
-        return Value::Null;
-    }
-    if ["y", "yes", "on", "true"].iter().any(|r| like(r)) {
-        return Value::Bool(true);
-    }
-    if ["n", "no", "off", "false"].iter().any(|r| like(r)) {
-        return Value::Bool(false);
+    match t.as_str() {
+        "" | "~" | "null" | "Null" | "NULL" => return Value::Null,
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" | "true" | "True" | "TRUE" => return Value::Bool(true),
+        "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" | "false" | "False" | "FALSE" => return Value::Bool(false),
+        _ => {}
     }
     if is_number(&t) {
         return Value::Number(t);
@@ -402,7 +377,7 @@ enum Frame {
 
 struct Builder {
     stack: Vec<Frame>,
-    anchors: HashMap<usize, Value>,
+    anchors: FxHashMap<usize, Value>,
     root: Option<Value>,
     base_dir: std::path::PathBuf,
     error: Option<String>,
@@ -514,7 +489,7 @@ impl MarkedEventReceiver for Builder {
 }
 
 pub fn parse_yaml_value(src: &str, base_dir: &std::path::Path) -> Result<Value, String> {
-    let mut b = Builder { stack: Vec::new(), anchors: HashMap::new(), root: None, base_dir: base_dir.to_path_buf(), error: None };
+    let mut b = Builder { stack: Vec::new(), anchors: FxHashMap::default(), root: None, base_dir: base_dir.to_path_buf(), error: None };
     let mut p = YParser::new_from_str(src);
     p.load(&mut b, false).map_err(|e| e.to_string())?;
     if let Some(e) = b.error {
@@ -530,23 +505,51 @@ pub struct ConfigError(pub String);
 
 type CResult<T> = Result<T, ConfigError>;
 
+/// Stack-linked path chain, zero-allocation on the happy path; only walked
+/// when formatting a YAML decoding error.
+enum PathStep<'a> {
+    Root(&'a Value),
+    Key(&'a PathStep<'a>, &'a str, &'a Value),
+    Idx(&'a PathStep<'a>, usize, &'a Value),
+}
+
+#[derive(Clone, Copy)]
 struct Val<'a> {
     v: &'a Value,
-    /// The keys followed from the root, each with the value it led to.
-    path: Vec<(String, &'a Value)>,
+    path: &'a PathStep<'a>,
 }
 
 impl<'a> Val<'a> {
-    fn sub(&self, key: &str, v: &'a Value) -> Val<'a> {
-        let mut path = self.path.clone();
-        path.push((key.to_string(), v));
-        Val { v, path }
+    fn collect_path(&self) -> Vec<(String, &'a Value)> {
+        let mut out = Vec::new();
+        let mut cur = self.path;
+        loop {
+            match cur {
+                PathStep::Root(v) => {
+                    out.push(("root".to_string(), *v));
+                    break;
+                }
+                PathStep::Key(prev, k, v) => {
+                    out.push(((*k).to_string(), *v));
+                    cur = prev;
+                }
+                PathStep::Idx(prev, i, v) => {
+                    out.push((i.to_string(), *v));
+                    cur = prev;
+                }
+            }
+        }
+        out.reverse();
+        out
     }
+
     /// `parseFail`: the message, where it happened, and a smallish but
     /// relevant context, as aeson reports a failed parse.
+    #[cold]
     fn fail<T>(&self, msg: &str) -> CResult<T> {
-        let steps: Vec<&str> = self.path.iter().map(|(k, _)| k.as_str()).collect();
-        let context = self.path.iter().map(|(_, v)| encode_yaml(v)).find(|x| x.len() <= 250).unwrap_or_else(|| encode_yaml(self.v));
+        let path = self.collect_path();
+        let steps: Vec<&str> = path.iter().map(|(k, _)| k.as_str()).collect();
+        let context = path.iter().map(|(_, v)| encode_yaml(v)).find(|x| x.len() <= 250).unwrap_or_else(|| encode_yaml(self.v));
         let context = if context.len() > 250 {
             let mut k = 250;
             while !context.is_char_boundary(k) {
@@ -564,38 +567,52 @@ impl<'a> Val<'a> {
             context
         )))
     }
-    fn array(&self) -> Vec<Val<'a>> {
+
+    /// Recursively flatten nested YAML arrays and visit each leaf with its
+    /// stack-linked path (zero heap allocation on the happy path).
+    fn for_each_array<F>(&self, f: &mut F) -> CResult<()>
+    where
+        F: FnMut(Val<'_>) -> CResult<()>,
+    {
         match self.v {
             Value::Array(xs) => {
-                let mut out = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
-                    out.extend(self.sub(&i.to_string(), x).array());
+                    let step = PathStep::Idx(self.path, i, x);
+                    Val { v: x, path: &step }.for_each_array(f)?;
                 }
-                out
+                Ok(())
             }
-            _ => vec![Val { v: self.v, path: self.path.clone() }],
+            _ => f(*self),
         }
     }
-    fn object(&self) -> CResult<&'a Vec<(String, Value)>> {
+
+    fn object(&self) -> CResult<&'a [(String, Value)]> {
         match self.v {
             Value::Object(kvs) => Ok(kvs),
             _ => self.fail("Expected an Object"),
         }
     }
-    fn object1(&self) -> CResult<(String, Val<'a>)> {
+
+    fn object1_entry(&self) -> CResult<(&'a str, &'a Value)> {
         let kvs = self.object()?;
         if kvs.len() != 1 {
             return self.fail(&format!("Expected exactly one key but got {}", kvs.len()));
         }
         let (k, v) = &kvs[0];
-        Ok((k.clone(), self.sub(k, v)))
+        Ok((k.as_str(), v))
     }
-    fn string(&self) -> CResult<String> {
+
+    fn str_ref(&self) -> CResult<&'a str> {
         match self.v {
-            Value::String(s) => Ok(s.clone()),
+            Value::String(s) => Ok(s.as_str()),
             _ => self.fail("Expected a String"),
         }
     }
+
+    fn string(&self) -> CResult<String> {
+        self.str_ref().map(|s| s.to_string())
+    }
+
     fn int(&self) -> CResult<i64> {
         match self.v {
             Value::Number(n) => match n.parse::<i64>() {
@@ -605,46 +622,142 @@ impl<'a> Val<'a> {
             _ => self.fail("Expected an Int"),
         }
     }
+
     fn bool(&self) -> CResult<bool> {
         match self.v {
             Value::Bool(b) => Ok(*b),
             _ => self.fail("Expected a Bool"),
         }
     }
+
     fn array_string(&self) -> CResult<Vec<String>> {
-        self.array().iter().map(|v| v.string()).collect()
+        let mut out = Vec::new();
+        self.for_each_array(&mut |v| {
+            out.push(v.string()?);
+            Ok(())
+        })?;
+        Ok(out)
     }
-    fn field_opt(&self, key: &str) -> CResult<Option<Val<'a>>> {
+
+    fn field_raw(&self, key: &str) -> CResult<Option<(&'a str, &'a Value)>> {
         let kvs = self.object()?;
-        Ok(kvs.iter().find(|(k, _)| k == key).map(|(k, v)| self.sub(k, v)))
+        Ok(kvs.iter().find(|(k, _)| k == key).map(|(k, v)| (k.as_str(), v)))
     }
-    fn field(&self, key: &str) -> CResult<Val<'a>> {
-        match self.field_opt(key)? {
-            Some(v) => Ok(v),
+
+    fn has_field(&self, key: &str) -> CResult<bool> {
+        Ok(self.field_raw(key)?.is_some())
+    }
+
+    fn with_field_opt<T>(&self, key: &str, f: impl FnOnce(Val<'_>) -> CResult<T>) -> CResult<Option<T>> {
+        match self.field_raw(key)? {
+            Some((k, v)) => {
+                let step = PathStep::Key(self.path, k, v);
+                Ok(Some(f(Val { v, path: &step })?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn with_field<T>(&self, key: &str, f: impl FnOnce(Val<'_>) -> CResult<T>) -> CResult<T> {
+        match self.field_raw(key)? {
+            Some((k, v)) => {
+                let step = PathStep::Key(self.path, k, v);
+                f(Val { v, path: &step })
+            }
             None => self.fail(&format!("Expected a field named {}", key)),
         }
     }
+
     fn allow_fields(&self, allow: &[&str]) -> CResult<()> {
         let kvs = self.object()?;
-        let bad: Vec<&str> = kvs.iter().map(|(k, _)| k.as_str()).filter(|k| !allow.contains(k)).collect();
-        if !bad.is_empty() {
-            return self.fail(&format!("Not allowed keys: {}, Allowed keys: {}", bad.join(" "), allow.join(" ")));
+        if kvs.iter().all(|(k, _)| allow.contains(&k.as_str())) {
+            return Ok(());
         }
-        Ok(())
+        let bad: Vec<&str> = kvs.iter().map(|(k, _)| k.as_str()).filter(|k| !allow.contains(k)).collect();
+        self.fail(&format!("Not allowed keys: {}, Allowed keys: {}", bad.join(" "), allow.join(" ")))
     }
 }
 
 fn config_ext_set() -> ExtSet {
-    ExtSet::from_list(&config_extensions())
+    static EXTS: OnceLock<ExtSet> = OnceLock::new();
+    *EXTS.get_or_init(|| ExtSet::from_list(&config_extensions()))
 }
 
 thread_local! {
     static CONFIG_FIXITIES: FixityTable = FixityTable::new(&default_fixities());
 }
 
+/// Fast-path single ASCII identifier expression (`lhs: fmap`, `side: noTypeCheck`)
+/// without creating a full `Lexer`/`Parser` and running fixities.
+fn fast_var_expr(s: &str) -> Option<LExpr> {
+    let (qual, occ) = fast_within_name(s)?;
+    let ns = if occ.as_bytes()[0].is_ascii_uppercase() { NameSpace::Data } else { NameSpace::Var };
+    let rdr = if qual.is_empty() {
+        RdrName::unqual(occ, ns)
+    } else {
+        RdrName::qual(qual, occ, ns)
+    };
+    Some(crate::hs::noloc(Expr::Var(crate::hs::noloc(rdr))))
+}
+
+/// Fast-path simple imports like `import Foo.Bar`, `import qualified Foo.Bar`,
+/// and `import Foo.Bar as Baz` (covers ~90% of `data/hlint.yaml` imports).
+fn fast_import_decl(s: &str) -> Option<ImportDecl> {
+    let rest = s.trim().strip_prefix("import")?.trim_start();
+    if rest.is_empty() || rest.as_bytes().iter().any(|&b| matches!(b, b'(' | b')' | b'"' | b'{' | b'-' | b';')) {
+        return None;
+    }
+    let mut parts = rest.split_ascii_whitespace();
+    let mut cur = parts.next()?;
+    let qualified = if cur == "qualified" {
+        cur = parts.next()?;
+        ImportQualified::Pre
+    } else {
+        ImportQualified::Not
+    };
+    if matches!(cur, "safe" | "hiding" | "qualified" | "splice" | "quote") {
+        return None;
+    }
+    let is_mod_name = |m: &str| {
+        !m.is_empty()
+            && m.split('.').all(|seg| {
+                let sb = seg.as_bytes();
+                !sb.is_empty() && sb[0].is_ascii_uppercase() && sb[1..].iter().all(|&c| is_ident_cont_ascii(c))
+            })
+    };
+    if !is_mod_name(cur) {
+        return None;
+    }
+    let module = cur;
+    let as_ = match parts.next() {
+        None => None,
+        Some("as") => {
+            let alias = parts.next()?;
+            if !is_mod_name(alias) || parts.next().is_some() {
+                return None;
+            }
+            Some(crate::hs::noloc(Str::from(alias)))
+        }
+        _ => return None,
+    };
+    Some(ImportDecl {
+        module: crate::hs::noloc(Str::from(module)),
+        pkg_qual: None,
+        source: false,
+        safe: false,
+        qualified,
+        as_,
+        list: None,
+        level: None,
+    })
+}
+
 fn parse_ghc_expr(v: &Val) -> CResult<LExpr> {
-    let s = v.string()?;
-    match crate::parser::parse_expression(&s, config_ext_set()) {
+    let s = v.str_ref()?;
+    if let Some(e) = fast_var_expr(s) {
+        return Ok(e);
+    }
+    match crate::parser::parse_expression(s, config_ext_set()) {
         Ok(mut e) => {
             CONFIG_FIXITIES.with(|t| crate::fixity::apply_fixities_expr(t, &mut e));
             Ok(e)
@@ -654,16 +767,19 @@ fn parse_ghc_expr(v: &Val) -> CResult<LExpr> {
 }
 
 fn parse_ghc_import(v: &Val) -> CResult<ImportDecl> {
-    let s = v.string()?;
-    match crate::parser::parse_import(&s, config_ext_set()) {
+    let s = v.str_ref()?;
+    if let Some(i) = fast_import_decl(s) {
+        return Ok(i);
+    }
+    match crate::parser::parse_import(s, config_ext_set()) {
         Ok(i) => Ok(i.node),
         Err(e) => v.fail(&format!("Failed to parse <interactive>:{}:{}: error: {}, when parsing:\n {}", e.span.sl, e.span.sc, e.msg, s)),
     }
 }
 
 fn parse_ghc_decl(v: &Val) -> CResult<LDecl> {
-    let s = v.string()?;
-    match crate::parser::parse_decl(&s, config_ext_set()) {
+    let s = v.str_ref()?;
+    match crate::parser::parse_decl(s, config_ext_set()) {
         Ok(d) => Ok(d),
         Err(e) => v.fail(&format!("Failed to parse <interactive>:{}:{}: error: {}, when parsing:\n {}", e.span.sl, e.span.sc, e.msg, s)),
     }
@@ -727,40 +843,48 @@ pub fn parse_config_yaml(is_builtin: bool, v: &Value) -> CResult<Vec<ConfigItem>
     if *v == Value::Null {
         return Ok(Vec::new());
     }
-    let root = Val { v, path: vec![("root".to_string(), v)] };
+    let root_step = PathStep::Root(v);
+    let root = Val { v, path: &root_step };
     let mut out = Vec::new();
-    for o in root.array() {
-        let (s, v) = o.object1()?;
-        let item = match s.as_str() {
+    root.for_each_array(&mut |o| {
+        let (s, inner) = o.object1_entry()?;
+        let step = PathStep::Key(o.path, s, inner);
+        let v = Val { v: inner, path: &step };
+        let item = match s {
             "package" => ConfigItem::Package(parse_package(&v)?),
             "group" => ConfigItem::Group(parse_group(is_builtin, &v)?),
             "arguments" => ConfigItem::Settings(v.array_string()?.into_iter().map(Setting::Argument).collect()),
             "fixity" => ConfigItem::Settings(parse_fixity(&v)?),
             "smell" => ConfigItem::Settings(parse_smell(&v)?),
-            _ if get_severity(&s).is_some() => {
+            _ if get_severity(s).is_some() => {
                 ConfigItem::Group(Group { name: String::new(), enabled: true, imports: vec![], rules: parse_rule(is_builtin, &o)? })
             }
-            _ if get_restrict_type(&s).is_some() => {
-                let rt = get_restrict_type(&s).unwrap();
+            _ if get_restrict_type(s).is_some() => {
+                let rt = get_restrict_type(s).unwrap();
                 let mut rs = Vec::new();
-                for x in v.array() {
+                v.for_each_array(&mut |x| {
                     rs.push(Setting::Restrict(parse_restrict(rt, &x)?));
-                }
+                    Ok(())
+                })?;
                 ConfigItem::Settings(rs)
             }
             _ => return v.fail("Expecting an object with a 'package' or 'group' key, a hint or a restriction"),
         };
         out.push(item);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
 fn parse_package(v: &Val) -> CResult<Package> {
-    let name = v.field("name")?.string()?;
+    let name = v.with_field("name", |f| f.string())?;
     let mut modules = Vec::new();
-    for m in v.field("modules")?.array() {
-        modules.push(parse_ghc_import(&m)?);
-    }
+    v.with_field("modules", |ms| {
+        ms.for_each_array(&mut |m| {
+            modules.push(parse_ghc_import(&m)?);
+            Ok(())
+        })
+    })?;
     v.allow_fields(&["name", "modules"])?;
     Ok(Package { name, modules })
 }
@@ -781,50 +905,52 @@ fn fixity_from_sig(f: &FixitySig) -> Vec<FixityInfo> {
 
 fn parse_fixity(v: &Val) -> CResult<Vec<Setting>> {
     let mut out = Vec::new();
-    for x in v.array() {
+    v.for_each_array(&mut |x| {
         let d = parse_ghc_decl(&x)?;
         match &d.node {
-            Decl::Sig(Sig::FixSig(f)) => out.extend(fixity_from_sig(f).into_iter().map(Setting::Infix)),
-            _ => return v.fail("Expected fixity declaration"),
+            Decl::Sig(Sig::FixSig(f)) => {
+                out.extend(fixity_from_sig(f).into_iter().map(Setting::Infix));
+                Ok(())
+            }
+            _ => v.fail("Expected fixity declaration"),
         }
-    }
+    })?;
     Ok(out)
 }
 
 fn parse_smell(v: &Val) -> CResult<Vec<Setting>> {
-    let name = v.field("type")?.string()?;
+    let name = v.with_field("type", |f| f.string())?;
     let t = match get_smell_type(&name) {
         Some(t) => t,
         None => return v.fail("Expected SmellType"),
     };
-    let limit = v.field("limit")?.int()?;
+    let limit = v.with_field("limit", |f| f.int())?;
     Ok(vec![Setting::Smell(t, limit)])
 }
 
 fn parse_group(is_builtin: bool, v: &Val) -> CResult<Group> {
-    let name = v.field("name")?.string()?;
-    let enabled = match v.field_opt("enabled")? {
-        Some(e) => e.bool()?,
-        None => true,
-    };
+    let name = v.with_field("name", |f| f.string())?;
+    let enabled = v.with_field_opt("enabled", |e| e.bool())?.unwrap_or(true);
     let mut imports = Vec::new();
-    if let Some(is) = v.field_opt("imports")? {
-        for i in is.array() {
-            let s = i.string()?;
-            let (w, rest) = word1(&s);
+    v.with_field_opt("imports", |is| {
+        is.for_each_array(&mut |i| {
+            let s = i.str_ref()?;
+            let (w, rest) = word1(s);
             if w == "package" {
                 imports.push(GroupImport::Package(rest.to_string()));
             } else {
                 imports.push(GroupImport::Import(parse_ghc_import(&i)?));
             }
-        }
-    }
+            Ok(())
+        })
+    })?;
     let mut rules = Vec::new();
-    if let Some(rs) = v.field_opt("rules")? {
-        for r in rs.array() {
+    v.with_field_opt("rules", |rs| {
+        rs.for_each_array(&mut |r| {
             rules.extend(parse_rule(is_builtin, &r)?);
-        }
-    }
+            Ok(())
+        })
+    })?;
     v.allow_fields(&["name", "enabled", "imports", "rules"])?;
     Ok(Group { name, enabled, imports, rules })
 }
@@ -858,25 +984,28 @@ fn as_note(s: &str) -> Note {
 }
 
 fn parse_rule(is_builtin: bool, v: &Val) -> CResult<Vec<GroupRule>> {
-    let (sev_s, v) = v.object1()?;
-    let severity = match get_severity(&sev_s) {
+    let (sev_s, inner) = v.object1_entry()?;
+    let step = PathStep::Key(v.path, sev_s, inner);
+    let v = Val { v: inner, path: &step };
+    let severity = match get_severity(sev_s) {
         Some(s) => s,
         None => return v.fail(&format!("Key should be a severity (e.g. warn/error/suggest) but got {}", sev_s)),
     };
-    let is_rule = v.field_opt("lhs")?.is_some();
+    let is_rule = v.has_field("lhs")?;
     if is_rule {
-        let notes = match v.field_opt("note")? {
-            Some(n) => n.array_string()?.iter().map(|s| as_note(s)).collect(),
-            None => vec![],
-        };
-        let lhs = parse_ghc_expr(&v.field("lhs")?)?;
-        let rhs = parse_ghc_expr(&v.field("rhs")?)?;
-        let side = match v.field_opt("side")? {
-            Some(s) => Some(parse_ghc_expr(&s)?),
-            None => None,
-        };
-        let name = match v.field_opt("name")? {
-            Some(n) => n.string()?,
+        let notes = v.with_field_opt("note", |n| {
+            let mut out = Vec::new();
+            n.for_each_array(&mut |s| {
+                out.push(as_note(s.str_ref()?));
+                Ok(())
+            })?;
+            Ok(out)
+        })?.unwrap_or_default();
+        let lhs = v.with_field("lhs", |f| parse_ghc_expr(&f))?;
+        let rhs = v.with_field("rhs", |f| parse_ghc_expr(&f))?;
+        let side = v.with_field_opt("side", |s| parse_ghc_expr(&s))?;
+        let name = match v.with_field_opt("name", |n| n.string())? {
+            Some(n) => n,
             None => guess_name(&lhs, &rhs),
         };
         v.allow_fields(&["lhs", "rhs", "note", "name", "side"])?;
@@ -886,21 +1015,19 @@ fn parse_rule(is_builtin: bool, v: &Val) -> CResult<Vec<GroupRule>> {
         }
         Ok(out)
     } else {
-        let names = match v.field_opt("name")? {
-            Some(n) => n.array_string()?,
-            None => vec![],
-        };
-        let within = match v.field_opt("within")? {
-            Some(w) => {
-                let mut out = Vec::new();
-                for x in w.array() {
-                    out.extend(parse_within(&x)?);
-                }
-                out
-            }
+        let names = v.with_field_opt("name", |n| n.array_string())?.unwrap_or_default();
+        let within = match v.with_field_opt("within", |w| {
+            let mut out = Vec::new();
+            w.for_each_array(&mut |x| {
+                parse_within_into(&x, &mut out)?;
+                Ok(())
+            })?;
+            Ok(out)
+        })? {
+            Some(w) => w,
             None => vec![(String::new(), String::new())],
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(within.len() * names.len().max(1));
         for (a, b) in within {
             if names.is_empty() {
                 out.push(GroupRule::Classify(Classify { severity, hint: String::new(), module: a.clone(), decl: b.clone() }));
@@ -913,28 +1040,123 @@ fn parse_rule(is_builtin: bool, v: &Val) -> CResult<Vec<GroupRule>> {
     }
 }
 
-fn parse_within(v: &Val) -> CResult<Vec<(String, String)>> {
-    let s = v.string()?;
-    if s.contains('*') {
-        return Ok(vec![(s, String::new())]);
+#[inline]
+fn is_ident_cont_ascii(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'\''
+}
+
+#[inline]
+fn is_reserved_id(s: &str) -> bool {
+    matches!(
+        s,
+        "_" | "case"
+            | "class"
+            | "data"
+            | "default"
+            | "deriving"
+            | "do"
+            | "else"
+            | "foreign"
+            | "if"
+            | "import"
+            | "in"
+            | "infix"
+            | "infixl"
+            | "infixr"
+            | "instance"
+            | "let"
+            | "module"
+            | "newtype"
+            | "of"
+            | "then"
+            | "type"
+            | "where"
+            | "forall"
+            | "mdo"
+            | "proc"
+            | "rec"
+            | "pattern"
+    )
+}
+
+/// Fast-path parsing of standard ASCII Haskell qualified/unqualified names
+/// (e.g. `Mercury.Foo.Bar` or `Mercury.Foo.baz`) without invoking the full
+/// Haskell lexer/parser. Returns `None` for any non-simple syntax so the
+/// caller falls back to `parse_ghc_expr`.
+fn fast_within_name(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let last_dot = memchr::memrchr(b'.', b);
+    let (qual, occ) = match last_dot {
+        Some(pos) => {
+            if pos == 0 || pos + 1 >= b.len() {
+                return None;
+            }
+            // Validate every module segment in `qual` is `[A-Z][A-Za-z0-9_']*`.
+            for seg in s[..pos].split('.') {
+                let sb = seg.as_bytes();
+                if sb.is_empty() || !sb[0].is_ascii_uppercase() || !sb[1..].iter().all(|&c| is_ident_cont_ascii(c)) {
+                    return None;
+                }
+            }
+            (&s[..pos], &s[pos + 1..])
+        }
+        None => ("", s),
+    };
+    let ob = occ.as_bytes();
+    if ob.is_empty() || !ob[1..].iter().all(|&c| is_ident_cont_ascii(c)) {
+        return None;
+    }
+    if ob[0].is_ascii_uppercase() {
+        return Some((qual, occ));
+    }
+    if (ob[0].is_ascii_lowercase() || ob[0] == b'_') && !is_reserved_id(occ) {
+        return Some((qual, occ));
+    }
+    None
+}
+
+fn push_within_pair(m: &str, name: &str, out: &mut Vec<(String, String)>) {
+    if name.chars().next().is_some_and(|c| c.is_uppercase()) {
+        out.push((m.to_string(), name.to_string()));
+        if m.is_empty() {
+            out.push((name.to_string(), String::new()));
+        } else {
+            let mut full = String::with_capacity(m.len() + 1 + name.len());
+            full.push_str(m);
+            full.push('.');
+            full.push_str(name);
+            out.push((full, String::new()));
+        }
+    } else {
+        out.push((m.to_string(), name.to_string()));
+    }
+}
+
+fn parse_within_into(v: &Val, out: &mut Vec<(String, String)>) -> CResult<()> {
+    let s = v.str_ref()?;
+    if s.as_bytes().contains(&b'*') {
+        out.push((s.to_string(), String::new()));
+        return Ok(());
+    }
+    if let Some((m, name)) = fast_within_name(s) {
+        push_within_pair(m, name, out);
+        return Ok(());
     }
     let e = parse_ghc_expr(v)?;
-    let f = |m: &str, name: &str| -> Vec<(String, String)> {
-        if name.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
-            vec![(m.to_string(), name.to_string()), (format!("{}{}{}", m, if m.is_empty() { "" } else { "." }, name), String::new())]
-        } else {
-            vec![(m.to_string(), name.to_string())]
-        }
-    };
     match &e.node {
-        Expr::Var(n) if !n.node.exact => Ok(f(n.node.qual.as_deref().unwrap_or(""), &n.node.occ)),
+        Expr::Var(n) if !n.node.exact => {
+            push_within_pair(n.node.qual.as_deref().unwrap_or(""), &n.node.occ, out);
+            Ok(())
+        }
         _ => v.fail("Bad classification rule"),
     }
 }
 
 fn parse_restrict(rtype: RestrictType, v: &Val) -> CResult<Restrict> {
-    if let Some(def) = v.field_opt("default")? {
-        let b = def.bool()?;
+    if let Some(b) = v.with_field_opt("default", |def| def.bool())? {
         v.allow_fields(&["default"])?;
         return Ok(Restrict {
             rtype,
@@ -950,82 +1172,61 @@ fn parse_restrict(rtype: RestrictType, v: &Val) -> CResult<Restrict> {
             message: None,
         });
     }
-    let name = match v.field_opt("name")? {
-        Some(n) => n.array_string()?,
-        None => vec![],
-    };
-    let within = match v.field_opt("within")? {
-        Some(w) => {
-            let mut out = Vec::new();
-            for x in w.array() {
-                out.extend(parse_within(&x)?);
-            }
-            out
-        }
+    let name = v.with_field_opt("name", |n| n.array_string())?.unwrap_or_default();
+    let within = match v.with_field_opt("within", |w| {
+        let mut out = Vec::new();
+        w.for_each_array(&mut |x| {
+            parse_within_into(&x, &mut out)?;
+            Ok(())
+        })?;
+        Ok(out)
+    })? {
+        Some(w) => w,
         None => vec![(String::new(), String::new())],
     };
-    let as_ = match v.field_opt("as")? {
-        Some(a) => a.array_string()?,
-        None => vec![],
-    };
-    let as_required = match v.field_opt("asRequired")? {
-        Some(a) => Some(a.bool()?),
-        None => None,
-    };
-    let import_style = match v.field_opt("importStyle")? {
-        Some(x) => Some(match x.v {
-            Value::String(s) if s == "qualified" => ImportStyle::Qualified,
-            Value::String(s) if s == "unqualified" => ImportStyle::Unqualified,
-            Value::String(s) if s == "explicit" => ImportStyle::Explicit,
-            Value::String(s) if s == "explicitOrQualified" => ImportStyle::ExplicitOrQualified,
-            Value::String(s) if s == "unrestricted" => ImportStyle::Unrestricted,
-            _ => return x.fail("expected 'qualified', 'unqualified', 'explicit', 'explicitOrQualified', 'unrestricted'"),
-        }),
-        None => None,
-    };
-    let qualified_style = match v.field_opt("qualifiedStyle")? {
-        Some(x) => Some(match x.v {
-            Value::String(s) if s == "pre" => QualifiedStyle::Pre,
-            Value::String(s) if s == "post" => QualifiedStyle::Post,
-            Value::String(s) if s == "unrestricted" => QualifiedStyle::Unrestricted,
-            _ => return x.fail("expected 'pre', 'post', 'unrestricted'"),
-        }),
-        None => None,
-    };
-    let type_app = match v.field_opt("typeApplications")? {
-        Some(x) => {
-            let bad = "typeApplications must be 'required', 'forbidden', or an integer >= 1";
-            Some(match x.v {
-                Value::Number(_) => match x.int() {
-                    Ok(n) if n >= 1 => RestrictTypeApp::Required(n),
-                    _ => return x.fail(bad),
-                },
-                Value::String(s) if s == "required" => RestrictTypeApp::Required(1),
-                Value::String(s) if s == "forbidden" => RestrictTypeApp::Forbidden,
-                _ => return x.fail(bad),
-            })
+    let as_ = v.with_field_opt("as", |a| a.array_string())?.unwrap_or_default();
+    let as_required = v.with_field_opt("asRequired", |a| a.bool())?;
+    let import_style = v.with_field_opt("importStyle", |x| match x.v {
+        Value::String(s) if s == "qualified" => Ok(ImportStyle::Qualified),
+        Value::String(s) if s == "unqualified" => Ok(ImportStyle::Unqualified),
+        Value::String(s) if s == "explicit" => Ok(ImportStyle::Explicit),
+        Value::String(s) if s == "explicitOrQualified" => Ok(ImportStyle::ExplicitOrQualified),
+        Value::String(s) if s == "unrestricted" => Ok(ImportStyle::Unrestricted),
+        _ => x.fail("expected 'qualified', 'unqualified', 'explicit', 'explicitOrQualified', 'unrestricted'"),
+    })?;
+    let qualified_style = v.with_field_opt("qualifiedStyle", |x| match x.v {
+        Value::String(s) if s == "pre" => Ok(QualifiedStyle::Pre),
+        Value::String(s) if s == "post" => Ok(QualifiedStyle::Post),
+        Value::String(s) if s == "unrestricted" => Ok(QualifiedStyle::Unrestricted),
+        _ => x.fail("expected 'pre', 'post', 'unrestricted'"),
+    })?;
+    let type_app = v.with_field_opt("typeApplications", |x| {
+        let bad = "typeApplications must be 'required', 'forbidden', or an integer >= 1";
+        match x.v {
+            Value::Number(_) => match x.int() {
+                Ok(n) if n >= 1 => Ok(RestrictTypeApp::Required(n)),
+                _ => x.fail(bad),
+            },
+            Value::String(s) if s == "required" => Ok(RestrictTypeApp::Required(1)),
+            Value::String(s) if s == "forbidden" => Ok(RestrictTypeApp::Forbidden),
+            _ => x.fail(bad),
         }
-        None => None,
-    };
-    let bad = v.field_opt("badidents")?;
-    let only = v.field_opt("only")?;
+    })?;
+    let bad = v.with_field_opt("badidents", |b| b.array_string())?;
+    let only = v.with_field_opt("only", |o| o.array_string())?;
     let idents = match (bad, only) {
-        (Some(b), None) => RestrictIdents::Forbid(b.array_string()?),
-        (None, Some(o)) => RestrictIdents::Only(o.array_string()?),
+        (Some(b), None) => RestrictIdents::Forbid(b),
+        (None, Some(o)) => RestrictIdents::Only(o),
         (None, None) => RestrictIdents::NoRestrict,
         _ => return v.fail("The following options are mutually exclusive: badidents, only"),
     };
-    let message = match v.field_opt("message")? {
-        Some(m) => Some(m.string()?),
-        None => None,
+    let message = v.with_field_opt("message", |m| m.string())?;
+    let allow: &[&str] = match rtype {
+        RestrictType::Module => &["name", "within", "message", "as", "asRequired", "importStyle", "qualifiedStyle", "badidents", "only"],
+        RestrictType::Function => &["name", "within", "message", "typeApplications"],
+        _ => &["name", "within", "message"],
     };
-    let mut allow = vec!["name", "within", "message"];
-    match rtype {
-        RestrictType::Module => allow.extend(["as", "asRequired", "importStyle", "qualifiedStyle", "badidents", "only"]),
-        RestrictType::Function => allow.push("typeApplications"),
-        _ => {}
-    }
-    v.allow_fields(&allow)?;
+    v.allow_fields(allow)?;
     Ok(Restrict { rtype, default: true, name, as_, as_required, import_style, qualified_style, type_app, within, idents, message })
 }
 
@@ -1074,14 +1275,14 @@ pub fn settings_from_config(configs: Vec<ConfigItem>) -> Vec<Setting> {
         }
     }
     // Map.fromListWith (++): later packages first
-    let mut package_map: HashMap<String, Vec<ImportDecl>> = HashMap::new();
+    let mut package_map: FxHashMap<String, Vec<ImportDecl>> = FxHashMap::default();
     for p in &packages {
         let entry = package_map.entry(p.name.clone()).or_default();
         let mut new = p.modules.clone();
         new.extend(entry.drain(..));
         *entry = new;
     }
-    let mut group_map: HashMap<String, bool> = HashMap::new();
+    let mut group_map: FxHashMap<String, bool> = FxHashMap::default();
     for g in &groups {
         group_map.insert(g.name.clone(), g.enabled);
     }

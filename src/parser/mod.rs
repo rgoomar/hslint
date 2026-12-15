@@ -45,6 +45,10 @@ pub struct Parser<'a> {
     /// GHC's `failOpFewArgs` for an operator heading a type, which fails
     /// only once the whole `btype` is parsed.
     pub ty_op_err: Option<ParseError>,
+    /// Set whenever the parser builds an expression node that `check_expr_context`
+    /// can flag (`PAs`/`PLazy`/`PBang`/`POr`/`PBoxedSum`/`PArrApp`/`PArrForm`
+    /// or a zero-parameter lambda), so clean modules skip the full AST walk.
+    pub has_expr_ctx_cand: bool,
 }
 
 #[derive(Clone)]
@@ -181,7 +185,7 @@ impl<'a> Parser<'a> {
         let mut lex = Lexer::new(src, file, exts);
         lex.strings_9_12_3 |= strings_9_12_3;
         let tok = lex.next_token()?;
-        Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1), ty_op_err: None })
+        Ok(Parser { lex, tok, prev_end: Loc::new(1, 1), prev_file: 0, prev_start: Loc::new(1, 1), ty_op_err: None, has_expr_ctx_cand: false })
     }
 
     pub fn snapshot(&self) -> ParserSnapshot {
@@ -471,6 +475,11 @@ impl<'a> Parser<'a> {
     /// `varid`: an unqualified variable identifier (`tyvarid` for type
     /// variables).
     pub fn varid(&mut self, ns: NameSpace) -> PResult<LName> {
+        if let Tok::VarId(_) = self.t() {
+            let t = self.advance()?;
+            let Tok::VarId(s) = t.tok else { unreachable!() };
+            return Ok(Located::new(t.span, RdrName { qual: None, occ: s, ns, exact: false }));
+        }
         let text = if ns == NameSpace::TvName { Self::tyvarid_text(self.t()) } else { Self::varid_text(self.t()) };
         if let Some(s) = text {
             let s = Str::from(s);
@@ -623,7 +632,9 @@ impl<'a> Parser<'a> {
         // The non-fatal errors: GHC reports the last one added, which is
         // roughly the one that ends last.
         let mut errs: Vec<ParseError> = self.lex.nonfatal.iter().cloned().map(ParseError::from).collect();
-        errs.extend(check_expr_context(&decls));
+        if self.has_expr_ctx_cand {
+            errs.extend(check_expr_context(&decls));
+        }
         if let Some(e) = errs.into_iter().max_by_key(|e| (e.span.el, e.span.ec)) {
             return Err(e);
         }
@@ -860,27 +871,27 @@ impl<'a> Parser<'a> {
     /// `qcname`: qvar | oqtycon_no_varcon
     fn qcname(&mut self) -> PResult<LName> {
         let start = self.start();
-        match self.t().clone() {
-            Tok::QConId(q, s) => {
-                self.advance()?;
+        match self.t() {
+            Tok::QConId(..) => {
+                let Tok::QConId(q, s) = self.advance()?.tok else { unreachable!() };
                 Ok(Located::new(self.span_from(start), RdrName::qual(&q, &s, NameSpace::TcClsName)))
             }
-            Tok::ConId(s) => {
-                self.advance()?;
+            Tok::ConId(_) => {
+                let Tok::ConId(s) = self.advance()?.tok else { unreachable!() };
                 Ok(Located::new(self.span_from(start), RdrName::unqual(&s, NameSpace::TcClsName)))
             }
-            Tok::QVarId(q, s) => {
-                self.advance()?;
+            Tok::QVarId(..) => {
+                let Tok::QVarId(q, s) = self.advance()?.tok else { unreachable!() };
                 Ok(Located::new(self.span_from(start), RdrName::qual(&q, &s, NameSpace::Var)))
             }
             Tok::OParen => {
                 self.advance()?;
-                let n = match self.t().clone() {
-                    Tok::ConSym(s) => RdrName::unqual(&s, NameSpace::TcClsName),
-                    Tok::QConSym(q, s) => RdrName::qual(&q, &s, NameSpace::TcClsName),
+                let n = match self.t() {
+                    Tok::ConSym(s) => RdrName::unqual(s, NameSpace::TcClsName),
+                    Tok::QConSym(q, s) => RdrName::qual(q, s, NameSpace::TcClsName),
                     Tok::Colon => RdrName::exact(":", NameSpace::Data),
-                    Tok::QVarSym(q, s) => RdrName::qual(&q, &s, NameSpace::Var),
-                    t => match Self::varsym_text(&t, true) {
+                    Tok::QVarSym(q, s) => RdrName::qual(q, s, NameSpace::Var),
+                    t => match Self::varsym_text(t, true) {
                         Some(s) => RdrName::unqual(&s, NameSpace::Var),
                         None => return self.parse_error_here(),
                     },
@@ -890,7 +901,7 @@ impl<'a> Parser<'a> {
                 Ok(Located::new(self.span_from(start), n))
             }
             t => {
-                if let Some(s) = Self::varid_text(&t) {
+                if let Some(s) = Self::varid_text(t) {
                     let s = Str::from(s);
                     self.advance()?;
                     Ok(Located::new(self.span_from(start), RdrName::unqual(&s, NameSpace::Var)))
@@ -918,13 +929,19 @@ impl<'a> Parser<'a> {
     }
 
     pub fn qtycon(&mut self) -> PResult<LName> {
-        let n = match self.t() {
-            Tok::QConId(q, s) => RdrName::qual(q, s, NameSpace::TcClsName),
-            Tok::ConId(s) => RdrName::unqual(s, NameSpace::TcClsName),
-            _ => return self.parse_error_here(),
-        };
-        let t = self.advance()?;
-        Ok(Located::new(t.span, n))
+        match self.t() {
+            Tok::QConId(..) => {
+                let t = self.advance()?;
+                let Tok::QConId(q, s) = t.tok else { unreachable!() };
+                Ok(Located::new(t.span, RdrName { qual: Some(q), occ: s, ns: NameSpace::TcClsName, exact: false }))
+            }
+            Tok::ConId(_) => {
+                let t = self.advance()?;
+                let Tok::ConId(s) = t.tok else { unreachable!() };
+                Ok(Located::new(t.span, RdrName { qual: None, occ: s, ns: NameSpace::TcClsName, exact: false }))
+            }
+            _ => self.parse_error_here(),
+        }
     }
 
     pub fn qtyconsym(&mut self) -> PResult<LName> {

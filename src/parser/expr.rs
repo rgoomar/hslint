@@ -94,7 +94,7 @@ impl<'a> Parser<'a> {
         if *self.t() == Tok::Type {
             self.advance()?;
             let t = self.atype()?;
-            return Ok(Located::new(self.span_from(start), Expr::EmbTy(t)));
+            return Ok(Located::new(self.span_from(start), Expr::EmbTy(bx(t))));
         }
         let e = if infix2 { self.infixexp2()? } else { self.infixexp(false)? };
         if *self.t() == Tok::DColon {
@@ -112,6 +112,7 @@ impl<'a> Parser<'a> {
                 let r = self.exp()?;
                 let span = self.span_from(start);
                 let (f, a) = if ltr { (e, r) } else { (r, e) };
+                self.has_expr_ctx_cand = true;
                 Ok(Located::new(span, Expr::PArrApp(bx(f), bx(a), ho, ltr)))
             }
             Tok::DColon => {
@@ -119,7 +120,7 @@ impl<'a> Parser<'a> {
                 let t = self.ctype()?;
                 let span = self.span_from(start);
                 let sig = sig_type_from(t);
-                Ok(Located::new(span, Expr::ExprWithTySig(bx(e), sig)))
+                Ok(Located::new(span, Expr::ExprWithTySig(bx(e), bx(sig))))
             }
             _ => Ok(e),
         }
@@ -299,7 +300,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let t = self.atype()?;
                 self.check_block_argument(&e);
-                e = Located::new(self.span_from(start), Expr::AppType(bx(e), t));
+                e = Located::new(self.span_from(start), Expr::AppType(bx(e), bx(t)));
             } else if self.starts_aexp() {
                 let a = self.aexp()?;
                 self.check_block_argument(&e);
@@ -315,15 +316,17 @@ impl<'a> Parser<'a> {
     /// `aexp`
     pub fn aexp(&mut self) -> PResult<LExpr> {
         let start = self.start();
-        match self.t().clone() {
+        match self.t() {
             Tok::Tilde => {
                 self.advance()?;
                 let e = self.aexp()?;
+                self.has_expr_ctx_cand = true;
                 Ok(Located::new(self.span_from(start), Expr::PLazy(bx(e))))
             }
             Tok::Bang => {
                 self.advance()?;
                 let e = self.aexp()?;
+                self.has_expr_ctx_cand = true;
                 Ok(Located::new(self.span_from(start), Expr::PBang(bx(e))))
             }
             Tok::PrefixMinus => {
@@ -349,15 +352,15 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 Ok(Located::new(span, Expr::Case(bx(scrut), MatchGroup { origin: Origin::FromSource, alts, ann })))
             }
-            Tok::Do(q) => {
-                self.advance()?;
+            Tok::Do(_) => {
+                let Tok::Do(q) = self.advance()?.tok else { unreachable!() };
                 let ann = ListAnn { braces: *self.t() == Tok::OCurly, comments: false };
                 let stmts = self.stmtlist()?;
                 let span = self.span_from(start);
                 Ok(Located::new(span, Expr::Do(DoFlavour::DoExpr(q), stmts, ann)))
             }
-            Tok::Mdo(q) => {
-                self.advance()?;
+            Tok::Mdo(_) => {
+                let Tok::Mdo(q) = self.advance()?.tok else { unreachable!() };
                 let ann = ListAnn { braces: *self.t() == Tok::OCurly, comments: false };
                 let stmts = self.stmtlist()?;
                 let span = self.span_from(start);
@@ -371,7 +374,7 @@ impl<'a> Parser<'a> {
                 let c = self.exp()?;
                 let span = self.span_from(start);
                 let cmd = self.expr_to_cmd(c)?;
-                Ok(Located::new(span, Expr::Proc(p, bx(Located::new(span, bx(cmd))))))
+                Ok(Located::new(span, Expr::Proc(bx(p), bx(Located::new(span, bx(cmd))))))
             }
             _ => {
                 // qvar TIGHT_INFIX_AT aexp (`Tok::At` is tight-infix so `@` must immediately follow)
@@ -383,6 +386,7 @@ impl<'a> Parser<'a> {
                         self.advance()?; // @
                         let e = self.aexp()?;
                         let span = self.span_from(start);
+                        self.has_expr_ctx_cand = true;
                         return Ok(Located::new(span, Expr::PAs(Located::new(nt.span, n), bx(e))));
                     }
                 }
@@ -401,6 +405,7 @@ impl<'a> Parser<'a> {
                             self.advance()?;
                             let e = self.aexp()?;
                             let span = self.span_from(start);
+                            self.has_expr_ctx_cand = true;
                             return Ok(Located::new(span, Expr::PAs(n, bx(e))));
                         }
                     }
@@ -437,6 +442,9 @@ impl<'a> Parser<'a> {
                 let span = self.span_from(start);
                 let grhs_span = self.span_from(arrow);
                 let pats_span = list_span(&pats);
+                if pats.is_empty() {
+                    self.has_expr_ctx_cand = true;
+                }
                 let m = Match {
                     ctxt: MatchContext::LamAlt(LamVariant::Single),
                     pats: Located::new(pats_span, pats),
@@ -460,7 +468,7 @@ impl<'a> Parser<'a> {
                 let start = self.start();
                 self.advance()?;
                 let t = self.atype()?;
-                pats.push(Located::new(self.span_from(start), Pat::Invis(t)));
+                pats.push(Located::new(self.span_from(start), Pat::Invis(bx(t))));
             } else if self.starts_aexp() {
                 let e = self.aexp()?;
                 pats.push(self.expr_to_pat(e)?);
@@ -788,7 +796,7 @@ impl<'a> Parser<'a> {
                         "Use of OverloadedRecordDot '.' not valid ('.' isn't allowed when constructing records or in record patterns)",
                     ));
                 }
-                return Ok(Located::new(span, Expr::RecordCon(n.clone(), RecFields { fields, dotdot })));
+                return Ok(Located::new(span, Expr::RecordCon(n.clone(), bx(RecFields { fields, dotdot }))));
             }
         }
         // The errors of an update are GHC's `DisambECP HsExpr` errors: a
@@ -830,16 +838,16 @@ impl<'a> Parser<'a> {
     /// `qvar`: qvarid | ( varsym ) | ( qvarsym )
     pub fn qvar(&mut self) -> PResult<LName> {
         let start = self.start();
-        match self.t().clone() {
-            Tok::QVarId(q, s) => {
-                self.advance()?;
+        match self.t() {
+            Tok::QVarId(..) => {
+                let Tok::QVarId(q, s) = self.advance()?.tok else { unreachable!() };
                 Ok(Located::new(start, RdrName::qual(&q, &s, NameSpace::Var)))
             }
             Tok::OParen => {
                 self.advance()?;
-                let n = match self.t().clone() {
-                    Tok::QVarSym(q, s) => RdrName::qual(&q, &s, NameSpace::Var),
-                    t => match Self::varsym_text(&t, true) {
+                let n = match self.t() {
+                    Tok::QVarSym(q, s) => RdrName::qual(q, s, NameSpace::Var),
+                    t => match Self::varsym_text(t, true) {
                         Some(s) => RdrName::unqual(&s, NameSpace::Var),
                         None => return self.parse_error_here(),
                     },
@@ -869,7 +877,26 @@ impl<'a> Parser<'a> {
     }
 
     fn lit_expr(&mut self) -> PResult<Option<LExpr>> {
-        let e = match self.t().clone() {
+        if !matches!(
+            self.t(),
+            Tok::Char(..)
+                | Tok::String(..)
+                | Tok::StringMulti(..)
+                | Tok::PrimChar(..)
+                | Tok::PrimString(..)
+                | Tok::PrimInt(..)
+                | Tok::PrimWord(..)
+                | Tok::PrimIntN(..)
+                | Tok::PrimWordN(..)
+                | Tok::PrimFloat(_)
+                | Tok::PrimDouble(_)
+                | Tok::Integer(..)
+                | Tok::Rational(_)
+        ) {
+            return Ok(None);
+        }
+        let t = self.advance()?;
+        let e = match t.tok {
             Tok::Char(s, c) => Expr::Lit(Lit::Char(s, c)),
             Tok::String(s, v) => Expr::Lit(Lit::String(s, v)),
             Tok::StringMulti(s, v) => Expr::Lit(Lit::String(s, v)),
@@ -905,9 +932,8 @@ impl<'a> Parser<'a> {
                 let neg = s.starts_with('-');
                 Expr::OverLit(OverLit { val: OverLitVal::Fractional(FracLit { src: s, neg }) })
             }
-            _ => return Ok(None),
+            _ => unreachable!(),
         };
-        let t = self.advance()?;
         Ok(Some(Located::new(t.span, e)))
     }
 
@@ -917,10 +943,15 @@ impl<'a> Parser<'a> {
         if let Some(e) = self.lit_expr()? {
             return Ok(e);
         }
-        match self.t().clone() {
+        match self.t() {
             Tok::QVarId(..) | Tok::ConId(_) | Tok::QConId(..) => {
-                let n = self.qvarid_or_qconid().unwrap();
                 let t = self.advance()?;
+                let n = match t.tok {
+                    Tok::QVarId(q, s) => RdrName { qual: Some(q), occ: s, ns: NameSpace::Var, exact: false },
+                    Tok::ConId(s) => RdrName { qual: None, occ: s, ns: NameSpace::Data, exact: false },
+                    Tok::QConId(q, s) => RdrName { qual: Some(q), occ: s, ns: NameSpace::Data, exact: false },
+                    _ => unreachable!(),
+                };
                 Ok(Located::new(t.span, Expr::Var(Located::new(t.span, n))))
             }
             Tok::OParen => self.paren_expr(),
@@ -933,6 +964,7 @@ impl<'a> Parser<'a> {
                     args.push(self.aexp()?);
                 }
                 self.advance()?;
+                self.has_expr_ctx_cand = true;
                 Ok(Located::new(self.span_from(start), Expr::PArrForm(bx(op), args)))
             }
             Tok::OBrack => self.list_expr(),
@@ -941,12 +973,14 @@ impl<'a> Parser<'a> {
                 let t = self.advance()?;
                 Ok(Located::new(t.span, Expr::UnboundVar(RdrName::var("_"))))
             }
-            Tok::DupIpVarId(s) => {
+            Tok::DupIpVarId(_) => {
                 let t = self.advance()?;
+                let Tok::DupIpVarId(s) = t.tok else { unreachable!() };
                 Ok(Located::new(t.span, Expr::IPVar(s)))
             }
-            Tok::LabelVarId(src, s) => {
+            Tok::LabelVarId(..) => {
                 let t = self.advance()?;
+                let Tok::LabelVarId(src, s) = t.tok else { unreachable!() };
                 Ok(Located::new(t.span, Expr::OverLabel(src, s)))
             }
             Tok::Dollar => {
@@ -977,7 +1011,7 @@ impl<'a> Parser<'a> {
                 } else {
                     self.qvar()?
                 };
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::VarBr(true, n))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::VarBr(true, n)))))
             }
             Tok::TyQuote => {
                 let q = self.advance()?;
@@ -996,13 +1030,14 @@ impl<'a> Parser<'a> {
                 } else {
                     self.gtycon()?
                 };
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::VarBr(false, n))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::VarBr(false, n)))))
             }
             Tok::OpenExpQuote(has_e) => {
+                let has_e = *has_e;
                 self.advance()?;
                 let e = self.exp()?;
                 self.expect(Tok::CloseQuote)?;
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::ExpBr(bx(e), has_e))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::ExpBr(bx(e), has_e)))))
             }
             Tok::OpenTExpQuote(_) => {
                 self.advance()?;
@@ -1014,34 +1049,48 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 let t = self.ktype()?;
                 self.expect(Tok::CloseQuote)?;
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::TypBr(t))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::TypBr(t)))))
             }
             Tok::OpenPatQuote => {
                 self.advance()?;
                 let e = self.infixexp(false)?;
                 let p = self.expr_to_pat(e)?;
                 self.expect(Tok::CloseQuote)?;
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::PatBr(p))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::PatBr(p)))))
             }
             Tok::OpenDecQuote => {
                 self.advance()?;
                 let decls = self.cvtopbody()?;
                 self.expect(Tok::CloseQuote)?;
-                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(Quote::DecBrL(decls))))
+                Ok(Located::new(self.span_from(start), Expr::UntypedBracket(bx(Quote::DecBrL(decls)))))
             }
-            Tok::QuasiQuote(b) => {
+            Tok::QuasiQuote(_) => {
+                let t = self.advance()?;
+                let qlen = match &t.tok {
+                    Tok::QuasiQuote(b) => b.0.chars().count(),
+                    _ => unreachable!(),
+                };
+                let qspan = quoter_span(&t, qlen);
+                let tspan = t.span;
+                let Tok::QuasiQuote(b) = t.tok else { unreachable!() };
                 let (q, body, bspan) = *b;
-                let t = self.advance()?;
-                let qn = Located::new(quoter_span(&t, q.chars().count()), RdrName::var(&q));
-                Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
+                let qn = Located::new(qspan, RdrName::var(&q));
+                Ok(Located::new(tspan, Expr::UntypedSplice(Splice::QuasiQuote(bx((qn, Located::new(bspan, body)))))))
             }
-            Tok::QQuasiQuote(b) => {
+            Tok::QQuasiQuote(_) => {
+                let t = self.advance()?;
+                let qlen = match &t.tok {
+                    Tok::QQuasiQuote(b) => b.0.chars().count() + 1 + b.1.chars().count(),
+                    _ => unreachable!(),
+                };
+                let qspan = quoter_span(&t, qlen);
+                let tspan = t.span;
+                let Tok::QQuasiQuote(b) = t.tok else { unreachable!() };
                 let (m, q, body, bspan) = *b;
-                let t = self.advance()?;
-                let qn = Located::new(quoter_span(&t, m.chars().count() + 1 + q.chars().count()), RdrName::qual(&m, &q, NameSpace::Var));
-                Ok(Located::new(t.span, Expr::UntypedSplice(Splice::QuasiQuote(qn, Located::new(bspan, body)))))
+                let qn = Located::new(qspan, RdrName::qual(&m, &q, NameSpace::Var));
+                Ok(Located::new(tspan, Expr::UntypedSplice(Splice::QuasiQuote(bx((qn, Located::new(bspan, body)))))))
             }
-            t if Self::is_varid_tok(&t) => {
+            t if Self::is_varid_tok(t) => {
                 let n = self.varid(NameSpace::Var)?;
                 Ok(Located::new(n.span, Expr::Var(n)))
             }
@@ -1134,6 +1183,7 @@ impl<'a> Parser<'a> {
                 after += 1;
             }
             self.expect(Tok::CParen)?;
+            self.has_expr_ctx_cand = true;
             let r = Located::new(self.span_from(start), Expr::PBoxedSum(before + 1, before + after + 1, bx(e)));
             self.pend_boxed_sum(&r);
             return Ok(r);
@@ -1233,6 +1283,7 @@ impl<'a> Parser<'a> {
                     after += 1;
                 }
                 self.expect(Tok::CParen)?;
+                self.has_expr_ctx_cand = true;
                 let r = Located::new(self.span_from(start), Expr::PBoxedSum(1, after + 1, bx(e)));
                 self.pend_boxed_sum(&r);
                 Ok(r)
@@ -1256,6 +1307,7 @@ impl<'a> Parser<'a> {
                 self.expect(Tok::CParen)?;
                 let span = self.span_from(start);
                 let inner_span = ps.first().unwrap().span.combine(ps.last().unwrap().span);
+                self.has_expr_ctx_cand = true;
                 Ok(Located::new(span, Expr::Par(bx(Located::new(inner_span, Expr::POr(ps))))))
             }
             _ => self.parse_error_here(),
@@ -1455,11 +1507,11 @@ impl<'a> Parser<'a> {
                         let by = self.exp()?;
                         self.expect(Tok::Using)?;
                         let using = self.exp()?;
-                        Stmt::Trans { form: TransForm::Group, stmts, using, by: Some(by) }
+                        Stmt::Trans(bx(TransStmt { form: TransForm::Group, stmts, using, by: Some(by) }))
                     } else {
                         self.expect(Tok::Using)?;
                         let using = self.exp()?;
-                        Stmt::Trans { form: TransForm::Group, stmts, using, by: None }
+                        Stmt::Trans(bx(TransStmt { form: TransForm::Group, stmts, using, by: None }))
                     }
                 } else {
                     let using = self.exp()?;
@@ -1469,7 +1521,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    Stmt::Trans { form: TransForm::Then, stmts, using, by }
+                    Stmt::Trans(bx(TransStmt { form: TransForm::Then, stmts, using, by }))
                 };
                 let span = self.span_from(start);
                 v.push(Located::new(span, st));

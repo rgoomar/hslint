@@ -41,6 +41,10 @@ pub enum WildcardPat {
     PrefixDot(String),
     SuffixDot(String),
     PrefixOne(String),
+    /// `**.*<suf>` (e.g. `**.*Spec`): matches any string ending in `<suf>`.
+    EndsWith(String),
+    /// `<pre>*` with literal prefix `<pre>` in the last segment (no further dots).
+    PrefixStar(String),
     ContainsSeg(String),
     Parts(Vec<Box<str>>),
 }
@@ -65,8 +69,27 @@ impl WildcardPat {
         if parts.len() >= 2 && &*parts[0] == "**" && no_star(&parts[1..]) {
             return WildcardPat::SuffixDot(parts[1..].join("."));
         }
+        if parts.len() == 2 && &*parts[0] == "**" {
+            if let Some(suf) = parts[1].strip_prefix('*') {
+                if !suf.contains('*') {
+                    return WildcardPat::EndsWith(suf.to_string());
+                }
+            }
+        }
         if parts.len() >= 2 && &*parts[parts.len() - 1] == "*" && no_star(&parts[..parts.len() - 1]) {
             return WildcardPat::PrefixOne(parts[..parts.len() - 1].join("."));
+        }
+        if let Some(last) = parts.last() {
+            if let Some(last_pre) = last.strip_suffix('*') {
+                if !last_pre.is_empty() && !last_pre.contains('*') && no_star(&parts[..parts.len() - 1]) {
+                    let mut pre = parts[..parts.len() - 1].join(".");
+                    if !pre.is_empty() {
+                        pre.push('.');
+                    }
+                    pre.push_str(last_pre);
+                    return WildcardPat::PrefixStar(pre);
+                }
+            }
         }
         if parts.len() == 3 && &*parts[0] == "**" && &*parts[2] == "**" && !parts[1].contains('*') {
             return WildcardPat::ContainsSeg(parts[1].to_string());
@@ -77,6 +100,27 @@ impl WildcardPat {
     #[inline]
     pub fn is_any(&self) -> bool {
         matches!(self, WildcardPat::Any)
+    }
+
+    /// If this pattern requires the first `.`/`/`-separated segment of a
+    /// matched module name to be an exact literal, return it.
+    pub fn first_segment_prefix(&self) -> Option<&str> {
+        match self {
+            WildcardPat::Exact(s) | WildcardPat::PrefixDot(s) | WildcardPat::PrefixOne(s) => {
+                let first = s.split('.').next().unwrap_or("");
+                if !first.is_empty() { Some(first) } else { None }
+            }
+            WildcardPat::PrefixStar(s) => {
+                // Only if there is a dot after the first segment (otherwise first segment itself has `*`).
+                let dot = s.find('.')?;
+                if dot > 0 { Some(&s[..dot]) } else { None }
+            }
+            WildcardPat::Parts(ps) => {
+                let first = ps.first()?;
+                if !first.is_empty() && !first.contains('*') { Some(first) } else { None }
+            }
+            _ => None,
+        }
     }
 
     #[inline]
@@ -105,6 +149,15 @@ impl WildcardPat {
                 } else {
                     let norm = m.replace('/', ".");
                     norm == *suf || (norm.len() > suf.len() && norm.as_bytes()[norm.len() - suf.len() - 1] == b'.' && norm.ends_with(suf.as_str()))
+                }
+            }
+            WildcardPat::EndsWith(suf) => m.ends_with(suf.as_str()),
+            WildcardPat::PrefixStar(pre) => {
+                if !m.as_bytes().contains(&b'/') {
+                    m.starts_with(pre.as_str()) && !m.as_bytes()[pre.len()..].contains(&b'.')
+                } else {
+                    let norm = m.replace('/', ".");
+                    norm.starts_with(pre.as_str()) && !norm.as_bytes()[pre.len()..].contains(&b'.')
                 }
             }
             WildcardPat::PrefixOne(pre) => {
@@ -166,44 +219,70 @@ struct CompiledEntry {
     decl: WildcardPat,
 }
 
-/// Classifications pre-filtered to a single module, indexed by hint name so
-/// `classify_severity` is O(1) instead of scanning every rule in `.hlint.yaml`.
+/// Classifications pre-filtered to a single module. When module-specific or
+/// local classifications exist, `Overlay` avoids cloning `default_mod` (and its
+/// `FxHashMap`) by layering only the small per-module delta on top.
 pub enum ModCls<'a> {
     Borrowed(&'a ModuleClassifiers),
-    Owned(ModuleClassifiers),
+    Overlay { base: &'a ModuleClassifiers, extra: ModuleClassifiers },
 }
 
-impl std::ops::Deref for ModCls<'_> {
-    type Target = ModuleClassifiers;
+impl ModCls<'_> {
     #[inline]
-    fn deref(&self) -> &ModuleClassifiers {
+    pub fn has_decl_rules(&self) -> bool {
         match self {
-            ModCls::Borrowed(m) => m,
-            ModCls::Owned(m) => m,
+            ModCls::Borrowed(m) => m.has_decl_rules,
+            ModCls::Overlay { base, extra } => base.has_decl_rules || extra.has_decl_rules,
+        }
+    }
+
+    #[inline]
+    pub fn has_decl_rule_for(&self, hint: &str) -> bool {
+        match self {
+            ModCls::Borrowed(m) => m.has_decl_rule_for(hint),
+            ModCls::Overlay { base, extra } => extra.has_decl_rule_for(hint) || base.has_decl_rule_for(hint),
+        }
+    }
+
+    #[inline]
+    pub fn classify_severity(&self, sev: Severity, hint: &str, decl: &[String]) -> Severity {
+        match self {
+            ModCls::Borrowed(m) => m.classify_severity(sev, hint, decl),
+            ModCls::Overlay { base, extra } => {
+                let b = base.classify_best(hint, decl);
+                let e = extra.classify_best(hint, decl);
+                match (b, e) {
+                    (Some((bo, bs)), Some((eo, es))) => if eo >= bo { es } else { bs },
+                    (Some((_, bs)), None) => bs,
+                    (None, Some((_, es))) => es,
+                    (None, None) => sev,
+                }
+            }
         }
     }
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct ModuleClassifiers {
-    entries: Vec<(Severity, WildcardPat)>,
+    /// `(orig_rule_order, severity, decl_pat)`
+    entries: Vec<(u32, Severity, WildcardPat)>,
     any_hint: Vec<usize>,
     by_hint: FxHashMap<String, Vec<usize>>,
     has_decl_rules: bool,
 }
 
 impl ModuleClassifiers {
-    fn from_entries<'a>(iter: impl Iterator<Item = &'a CompiledEntry>) -> Self {
+    fn from_entries<'a>(iter: impl Iterator<Item = (u32, &'a CompiledEntry)>) -> Self {
         let mut entries = Vec::new();
         let mut any_hint = Vec::new();
         let mut by_hint: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut has_decl_rules = false;
-        for c in iter {
+        for (orig_idx, c) in iter {
             let idx = entries.len();
             if !c.decl.is_any() {
                 has_decl_rules = true;
             }
-            entries.push((c.severity, c.decl.clone()));
+            entries.push((orig_idx, c.severity, c.decl.clone()));
             if c.hint.is_empty() {
                 any_hint.push(idx);
             } else {
@@ -215,12 +294,57 @@ impl ModuleClassifiers {
 
     #[inline]
     fn decl_matches(&self, idx: usize, decl: &[String]) -> bool {
-        let pat = &self.entries[idx].1;
+        let pat = &self.entries[idx].2;
         pat.is_any() || decl.iter().any(|d| pat.matches(d))
     }
 
+    /// True iff any classification rule affecting `hint` in this module has a
+    /// non-`Any` declaration pattern.
+    pub fn has_decl_rule_for(&self, hint: &str) -> bool {
+        if !self.has_decl_rules {
+            return false;
+        }
+        if self.any_hint.iter().any(|&idx| !self.entries[idx].2.is_any()) {
+            return true;
+        }
+        let check = |k: &str| -> bool {
+            self.by_hint.get(k).is_some_and(|idxs| idxs.iter().any(|&idx| !self.entries[idx].2.is_any()))
+        };
+        if check(hint) {
+            return true;
+        }
+        if hint.as_bytes().contains(&b':') {
+            for (pos, b) in hint.bytes().enumerate() {
+                if b == b':' && check(&hint[..pos]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Does this overlay touch `hint` (either via `any_hint`, exact `by_hint`,
+    /// or `:` prefix in `by_hint`)?
     #[inline]
-    pub fn classify_severity(&self, sev: Severity, hint: &str, decl: &[String]) -> Severity {
+    pub fn touches_hint(&self, hint: &str) -> bool {
+        if !self.any_hint.is_empty() {
+            return true;
+        }
+        if self.by_hint.contains_key(hint) {
+            return true;
+        }
+        if hint.as_bytes().contains(&b':') {
+            for (pos, b) in hint.bytes().enumerate() {
+                if b == b':' && self.by_hint.contains_key(&hint[..pos]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn classify_best(&self, hint: &str, decl: &[String]) -> Option<(u32, Severity)> {
         let mut best: Option<usize> = None;
         for &idx in self.any_hint.iter().rev() {
             if self.decl_matches(idx, decl) {
@@ -249,8 +373,13 @@ impl ModuleClassifiers {
                 }
             }
         }
-        match best {
-            Some(idx) => self.entries[idx].0,
+        best.map(|idx| (self.entries[idx].0, self.entries[idx].1))
+    }
+
+    #[inline]
+    pub fn classify_severity(&self, sev: Severity, hint: &str, decl: &[String]) -> Severity {
+        match self.classify_best(hint, decl) {
+            Some((_, s)) => s,
             None => sev,
         }
     }
@@ -263,7 +392,10 @@ pub struct CompiledClassifiers {
     entries: Vec<CompiledEntry>,
     global_mod: Vec<usize>,
     exact_mod: FxHashMap<String, Vec<usize>>,
-    wild_mod: Vec<usize>,
+    /// Wildcard module patterns indexed by their required first dot-segment.
+    prefix_wild_mod: FxHashMap<String, Vec<usize>>,
+    /// Remaining wildcard module patterns with no fixed first segment (e.g. `**.*Spec`).
+    other_wild_mod: Vec<usize>,
     default_mod: ModuleClassifiers,
 }
 
@@ -272,13 +404,20 @@ impl CompiledClassifiers {
         let mut entries = Vec::with_capacity(all.len());
         let mut global_mod = Vec::new();
         let mut exact_mod: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-        let mut wild_mod = Vec::new();
+        let mut prefix_wild_mod: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let mut other_wild_mod = Vec::new();
         for (i, c) in all.iter().enumerate() {
             let mp = WildcardPat::new(&c.module);
             match &mp {
                 WildcardPat::Any => global_mod.push(i),
                 WildcardPat::Exact(s) => exact_mod.entry(s.clone()).or_default().push(i),
-                WildcardPat::MatchAll | WildcardPat::PrefixDot(_) | WildcardPat::SuffixDot(_) | WildcardPat::PrefixOne(_) | WildcardPat::ContainsSeg(_) | WildcardPat::Parts(_) => wild_mod.push(i),
+                _ => {
+                    if let Some(seg) = mp.first_segment_prefix() {
+                        prefix_wild_mod.entry(seg.to_string()).or_default().push(i);
+                    } else {
+                        other_wild_mod.push(i);
+                    }
+                }
             }
             entries.push(CompiledEntry {
                 severity: c.severity,
@@ -287,8 +426,8 @@ impl CompiledClassifiers {
                 decl: WildcardPat::new(&c.decl),
             });
         }
-        let default_mod = ModuleClassifiers::from_entries(global_mod.iter().map(|&i| &entries[i]));
-        CompiledClassifiers { all, entries, global_mod, exact_mod, wild_mod, default_mod }
+        let default_mod = ModuleClassifiers::from_entries(global_mod.iter().map(|&i| (i as u32, &entries[i])));
+        CompiledClassifiers { all, entries, global_mod, exact_mod, prefix_wild_mod, other_wild_mod, default_mod }
     }
 
     pub fn for_module(&self, mod_name: &str, local: &[Classify]) -> ModCls<'_> {
@@ -302,7 +441,17 @@ impl CompiledClassifiers {
                     extra.extend_from_slice(ex);
                 }
             }
-            for &i in &self.wild_mod {
+            if !self.prefix_wild_mod.is_empty() {
+                let first_seg = mod_name.split(['.', '/']).next().unwrap_or("");
+                if let Some(idxs) = self.prefix_wild_mod.get(first_seg) {
+                    for &i in idxs {
+                        if self.entries[i].module.matches(mod_name) {
+                            extra.push(i);
+                        }
+                    }
+                }
+            }
+            for &i in &self.other_wild_mod {
                 if self.entries[i].module.matches(mod_name) {
                     extra.push(i);
                 }
@@ -311,10 +460,10 @@ impl CompiledClassifiers {
         if extra.is_empty() && local.is_empty() {
             return ModCls::Borrowed(&self.default_mod);
         }
-        let mut idxs = Vec::with_capacity(self.global_mod.len() + extra.len());
-        idxs.extend_from_slice(&self.global_mod);
-        idxs.extend_from_slice(&extra);
-        idxs.sort_unstable();
+        if extra.len() > 1 {
+            extra.sort_unstable();
+        }
+        let local_base = self.entries.len() as u32;
         let local_entries: Vec<CompiledEntry> = local
             .iter()
             .map(|c| CompiledEntry {
@@ -324,8 +473,130 @@ impl CompiledClassifiers {
                 decl: WildcardPat::new(&c.decl),
             })
             .collect();
-        let mc = ModuleClassifiers::from_entries(idxs.iter().map(|&i| &self.entries[i]).chain(local_entries.iter()));
-        ModCls::Owned(mc)
+        let mc = ModuleClassifiers::from_entries(
+            extra
+                .iter()
+                .map(|&i| (i as u32, &self.entries[i]))
+                .chain(local_entries.iter().enumerate().map(|(k, c)| (local_base + k as u32, c))),
+        );
+        ModCls::Overlay { base: &self.default_mod, extra: mc }
+    }
+}
+
+/// Bit positions for precomputed built-in hint `wanted` flags (`u64` bitmask).
+pub mod want {
+    use crate::config::Severity;
+
+    pub const BRACKET_WARN: u64 = 1 << 0;
+    pub const BRACKET_SUGG: u64 = 1 << 1;
+    pub const REDUNDANT_DOLLAR: u64 = 1 << 2;
+    pub const MOVE_BRACKETS_DOLLAR: u64 = 1 << 3;
+    pub const REDUNDANT_SECTION: u64 = 1 << 4;
+    pub const USE_CONS: u64 = 1 << 5;
+    pub const USE_LIST_LITERAL: u64 = 1 << 6;
+    pub const USE_STRING: u64 = 1 << 7;
+    pub const USE_LIST_PAT: u64 = 1 << 8;
+    pub const SHORT_CIRCUIT_COMP: u64 = 1 << 9;
+    pub const REDUNDANT_TRUE_GUARDS: u64 = 1 << 10;
+    pub const MOVE_GUARDS_FORWARD: u64 = 1 << 11;
+    pub const MOVE_MAP_COMP: u64 = 1 << 12;
+    pub const USE_SECTION: u64 = 1 << 13;
+    pub const AVOID_LAMBDA_SUGG: u64 = 1 << 14;
+    pub const AVOID_LAMBDA_WARN: u64 = 1 << 15;
+    pub const AVOID_LAMBDA_INFIX_SUGG: u64 = 1 << 16;
+    pub const AVOID_LAMBDA_INFIX_WARN: u64 = 1 << 17;
+    pub const COLLAPSE_LAMBDAS: u64 = 1 << 18;
+    pub const USE_TUPLE_SECTION: u64 = 1 << 19;
+    pub const USE_LAMBDA: u64 = 1 << 20;
+    pub const USE_LAMBDA_CASE: u64 = 1 << 21;
+    pub const REDUNDANT_LAMBDA: u64 = 1 << 22;
+    pub const ETA_REDUCE: u64 = 1 << 23;
+    pub const USE_RECORD_PATS: u64 = 1 << 24;
+    pub const USED_OTHERWISE_PAT: u64 = 1 << 25;
+    pub const REDUNDANT_BANG_PAT: u64 = 1 << 26;
+    pub const REDUNDANT_LAZY_PAT: u64 = 1 << 27;
+    pub const REDUNDANT_AS_PAT: u64 = 1 << 28;
+    pub const REDUNDANT_CASE: u64 = 1 << 29;
+    pub const USE_NEWTYPE: u64 = 1 << 30;
+    pub const USE_DERIVING_STRAT: u64 = 1 << 31;
+    pub const USE_CAMEL_CASE: u64 = 1 << 32;
+    pub const NEGATION: u64 = 1 << 33;
+    pub const STUTTER: u64 = 1 << 34;
+
+    pub const ALL: [(u64, Severity, &str); 35] = [
+        (BRACKET_WARN, Severity::Warning, "Redundant bracket"),
+        (BRACKET_SUGG, Severity::Suggestion, "Redundant bracket"),
+        (REDUNDANT_DOLLAR, Severity::Suggestion, "Redundant $"),
+        (MOVE_BRACKETS_DOLLAR, Severity::Suggestion, "Move brackets to avoid $"),
+        (REDUNDANT_SECTION, Severity::Suggestion, "Redundant section"),
+        (USE_CONS, Severity::Suggestion, "Use :"),
+        (USE_LIST_LITERAL, Severity::Suggestion, "Use list literal"),
+        (USE_STRING, Severity::Ignore, "Use String"),
+        (USE_LIST_PAT, Severity::Suggestion, "Use list literal pattern"),
+        (SHORT_CIRCUIT_COMP, Severity::Suggestion, "Short-circuited list comprehension"),
+        (REDUNDANT_TRUE_GUARDS, Severity::Suggestion, "Redundant True guards"),
+        (MOVE_GUARDS_FORWARD, Severity::Suggestion, "Move guards forward"),
+        (MOVE_MAP_COMP, Severity::Suggestion, "Move map inside list comprehension"),
+        (USE_SECTION, Severity::Suggestion, "Use section"),
+        (AVOID_LAMBDA_SUGG, Severity::Suggestion, "Avoid lambda"),
+        (AVOID_LAMBDA_WARN, Severity::Warning, "Avoid lambda"),
+        (AVOID_LAMBDA_INFIX_SUGG, Severity::Suggestion, "Avoid lambda using `infix`"),
+        (AVOID_LAMBDA_INFIX_WARN, Severity::Warning, "Avoid lambda using `infix`"),
+        (COLLAPSE_LAMBDAS, Severity::Suggestion, "Collapse lambdas"),
+        (USE_TUPLE_SECTION, Severity::Suggestion, "Use tuple-section"),
+        (USE_LAMBDA, Severity::Suggestion, "Use lambda"),
+        (USE_LAMBDA_CASE, Severity::Suggestion, "Use lambda-case"),
+        (REDUNDANT_LAMBDA, Severity::Warning, "Redundant lambda"),
+        (ETA_REDUCE, Severity::Warning, "Eta reduce"),
+        (USE_RECORD_PATS, Severity::Suggestion, "Use record patterns"),
+        (USED_OTHERWISE_PAT, Severity::Warning, "Used otherwise as a pattern"),
+        (REDUNDANT_BANG_PAT, Severity::Warning, "Redundant bang pattern"),
+        (REDUNDANT_LAZY_PAT, Severity::Warning, "Redundant irrefutable pattern"),
+        (REDUNDANT_AS_PAT, Severity::Warning, "Redundant as-pattern"),
+        (REDUNDANT_CASE, Severity::Suggestion, "Redundant case"),
+        (USE_NEWTYPE, Severity::Suggestion, "Use newtype instead of data"),
+        (USE_DERIVING_STRAT, Severity::Ignore, "Use DerivingStrategies"),
+        (USE_CAMEL_CASE, Severity::Suggestion, "Use camelCase"),
+        (NEGATION, Severity::Suggestion, "Parenthesize unary negation"),
+        (STUTTER, Severity::Suggestion, "Redundant module qualifier"),
+    ];
+}
+
+/// Per-run precomputed wanted tables for `default_mod`, shared lock-free
+/// across all threads and all modules that have no module-specific overrides.
+pub struct PrecompHints {
+    pub default_rule_active: Vec<u8>,
+    pub default_rule_active_rebindable: Vec<u8>,
+    pub default_has_decl_rules: bool,
+    pub default_builtin_mask: u64,
+    pub default_builtin_decl_mask: u64,
+}
+
+impl PrecompHints {
+    fn build(hints: &Hints) -> PrecompHints {
+        let base = &hints.classifiers.default_mod;
+        let (default_rule_active, default_rule_active_rebindable, default_has_decl_rules) =
+            hints.matcher.precompute_default_active(base, &hints.filter);
+        let mut default_builtin_mask = 0u64;
+        let mut default_builtin_decl_mask = 0u64;
+        for &(bit, sev, name) in &want::ALL {
+            if base.has_decl_rule_for(name) {
+                default_builtin_decl_mask |= bit;
+                default_builtin_mask |= bit;
+            } else {
+                let s = base.classify_severity(sev, name, &[]);
+                if hints.filter.keep(s, name) {
+                    default_builtin_mask |= bit;
+                }
+            }
+        }
+        PrecompHints {
+            default_rule_active,
+            default_rule_active_rebindable,
+            default_has_decl_rules,
+            default_builtin_mask,
+            default_builtin_decl_mask,
+        }
     }
 }
 
@@ -334,13 +605,17 @@ pub struct Ctx<'a> {
     pub scope: &'a Scope,
     pub m: &'a ModuleEx,
     /// The classifications that apply to this module.
-    pub cls: &'a ModuleClassifiers,
+    pub cls: &'a ModCls<'a>,
     pub module_name: Vec<String>,
     /// The name of the declaration being checked.
     pub decl_name: std::cell::RefCell<Vec<String>>,
     pub filter: &'a Filter,
     /// `wanted` cache: `hint -> [u8; 4]` indexed by `Severity as usize` (0=unset, 1=false, 2=true).
     pub wanted_cache: std::cell::RefCell<FxHashMap<String, [u8; 4]>>,
+    /// Precomputed bitmask for built-in hints (`want::*`), O(1) bit test with zero hashing.
+    pub builtin_mask: std::cell::Cell<u64>,
+    /// Bits in `want::*` that have decl-level rules and must be refreshed per declaration.
+    pub builtin_decl_mask: u64,
 }
 
 /// Which ideas the run reports, as HLint's `keep`.
@@ -376,7 +651,7 @@ impl<'a> Ctx<'a> {
                 return v == 2;
             }
         }
-        let s = if self.cls.has_decl_rules {
+        let s = if self.cls.has_decl_rules() {
             let decl = self.decl_name.borrow();
             self.cls.classify_severity(sev, hint, &decl)
         } else {
@@ -394,11 +669,36 @@ impl<'a> Ctx<'a> {
         b
     }
 
+    /// O(1) bit test for precomputed built-in hint `wanted` flags (`want::*`).
+    #[inline]
+    pub fn want(&self, bit: u64) -> bool {
+        (self.builtin_mask.get() & bit) != 0
+    }
+
+    /// O(1) bit test checking whether any of `bits` is wanted.
+    #[inline]
+    pub fn want_any(&self, bits: u64) -> bool {
+        (self.builtin_mask.get() & bits) != 0
+    }
+
     /// Set the declaration being checked.
     pub fn set_decl(&self, names: Vec<String>) {
-        if self.cls.has_decl_rules {
+        if self.cls.has_decl_rules() {
             *self.decl_name.borrow_mut() = names;
             self.wanted_cache.borrow_mut().clear();
+            if self.builtin_decl_mask != 0 {
+                let decl = self.decl_name.borrow();
+                let mut mask = self.builtin_mask.get() & !self.builtin_decl_mask;
+                for &(bit, sev, name) in &want::ALL {
+                    if (self.builtin_decl_mask & bit) != 0 {
+                        let s = self.cls.classify_severity(sev, name, &decl);
+                        if self.filter.keep(s, name) {
+                            mask |= bit;
+                        }
+                    }
+                }
+                self.builtin_mask.set(mask);
+            }
         }
     }
 
@@ -427,6 +727,8 @@ pub struct Hints {
     pub filter: Filter,
     pub fixities: FxHashMap<String, crate::fixity::Fixity>,
     pub smells: FxHashMap<crate::config::SmellType, i64>,
+    #[serde(skip)]
+    pub precomp: std::sync::OnceLock<PrecompHints>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,7 +854,13 @@ impl Hints {
             filter: Filter::default(),
             fixities: fixities::fixity_map(settings),
             smells: smell::smells(settings),
+            precomp: std::sync::OnceLock::new(),
         }
+    }
+
+    #[inline]
+    pub fn precomp(&self) -> &PrecompHints {
+        self.precomp.get_or_init(|| PrecompHints::build(self))
     }
 }
 
@@ -582,6 +890,31 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
     }
     let name = mod_name(&m.module);
     let mod_cls = hints.classifiers.for_module(&name, &local_cls);
+    let pre = hints.precomp();
+    let (builtin_mask, builtin_decl_mask) = match &mod_cls {
+        ModCls::Borrowed(_) => (pre.default_builtin_mask, pre.default_builtin_decl_mask),
+        ModCls::Overlay { extra, .. } => {
+            let mut mask = pre.default_builtin_mask;
+            let mut dmask = pre.default_builtin_decl_mask;
+            for &(bit, sev, hname) in &want::ALL {
+                if extra.touches_hint(hname) {
+                    if mod_cls.has_decl_rule_for(hname) {
+                        dmask |= bit;
+                        mask |= bit;
+                    } else {
+                        dmask &= !bit;
+                        let s = mod_cls.classify_severity(sev, hname, &[]);
+                        if hints.filter.keep(s, hname) {
+                            mask |= bit;
+                        } else {
+                            mask &= !bit;
+                        }
+                    }
+                }
+            }
+            (mask, dmask)
+        }
+    };
     let ctx = Ctx {
         scope: &scope,
         m,
@@ -590,23 +923,25 @@ pub fn apply_hints(hints: &Hints, m: &ModuleEx) -> Vec<Idea> {
         decl_name: std::cell::RefCell::new(vec![]),
         filter: &hints.filter,
         wanted_cache: std::cell::RefCell::new(FxHashMap::default()),
+        builtin_mask: std::cell::Cell::new(builtin_mask),
+        builtin_decl_mask,
     };
     let env = ModEnv::new(&ctx);
     let modu_ideas = module_hints(hints, &ctx);
     let mut module_ideas = order(&name, &[], modu_ideas);
     let mut decl_ideas: Vec<Idea> = Vec::new();
-    let mut match_wanted: Vec<u8> = Vec::new();
+    let mut match_scratch = matching::MatchScratch::new(&hints.matcher, pre, &ctx, env.rebindable);
     for d in &m.module.decls {
-        if mod_cls.has_decl_rules {
+        if mod_cls.has_decl_rules() {
             let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
             ctx.set_decl(dn.clone());
-            match_wanted.fill(0);
-            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_wanted);
+            match_scratch.reset_decl();
+            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_scratch);
             if !ideas.is_empty() {
                 decl_ideas.extend(order(&name, &dn, ideas));
             }
         } else {
-            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_wanted);
+            let ideas = decl_hints(hints, &ctx, &env, d, &mut match_scratch);
             if !ideas.is_empty() {
                 let dn: Vec<String> = crate::hs::decl_name(d).into_iter().filter(|n| !n.is_empty()).collect();
                 decl_ideas.extend(order(&name, &dn, ideas));
@@ -1029,8 +1364,9 @@ pub struct ModEnv {
 impl ModEnv {
     fn new(ctx: &Ctx) -> ModEnv {
         let names = crate::pragmas::language_pragma_names(ctx.m);
+        let want_camel = ctx.want(want::USE_CAMEL_CASE) || (ctx.builtin_decl_mask & want::USE_CAMEL_CASE) != 0;
         ModEnv {
-            seen_names: naming::seen_names(&ctx.m.module),
+            seen_names: if want_camel { naming::seen_names(&ctx.m.module) } else { FxHashSet::default() },
             rebindable: crate::pragmas::pragma_on("RebindableSyntax", ctx.m),
             numeric_underscores: names.iter().any(|x| x == "NumericUnderscores"),
             overloaded_lists: names.iter().any(|x| x == "OverloadedLists"),
@@ -1087,9 +1423,243 @@ pub fn print_hint_times() {
     }
 }
 
-fn decl_hints(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &LDecl, match_wanted: &mut Vec<u8>) -> Vec<Idea> {
+/// Fused single-pass expression walker running `dollar`, `lambda_exp`,
+/// `pattern::exp_hint`, `monad_exp`, `list_comp`, and `negation` in one AST
+/// traversal instead of six separate `walk_expr` passes.
+fn fused_expr_pass(
+    ctx: &Ctx,
+    d: &LDecl,
+    run_dollar: bool,
+    run_lambda: bool,
+    run_pat_exp: bool,
+    run_monad: bool,
+    run_list_comp: bool,
+    run_negation: bool,
+    out_bracket: &mut Vec<Idea>,
+    out_lambda: &mut Vec<Idea>,
+    out_pattern: &mut Vec<Idea>,
+    out_monad: &mut Vec<Idea>,
+    out_list: &mut Vec<Idea>,
+    out_negation: &mut Vec<Idea>,
+) {
+    let want_dol = run_dollar && ctx.want(want::REDUNDANT_DOLLAR);
+    let want_move = run_dollar && ctx.want(want::MOVE_BRACKETS_DOLLAR);
+    let want_br_sugg = run_dollar && ctx.want(want::BRACKET_SUGG);
+    let want_sec = run_dollar && ctx.want(want::REDUNDANT_SECTION);
+    let do_dollar = want_dol || want_move || want_br_sugg || want_sec;
+    const LAM_EXP_MASK: u64 = want::USE_SECTION
+        | want::AVOID_LAMBDA_SUGG
+        | want::AVOID_LAMBDA_WARN
+        | want::AVOID_LAMBDA_INFIX_SUGG
+        | want::AVOID_LAMBDA_INFIX_WARN
+        | want::COLLAPSE_LAMBDAS
+        | want::USE_TUPLE_SECTION
+        | want::USE_LAMBDA
+        | want::USE_LAMBDA_CASE;
+    let do_lambda = run_lambda && ctx.want_any(LAM_EXP_MASK);
+    let do_pat_exp = run_pat_exp && ctx.want(want::REDUNDANT_CASE);
+    let do_list_comp = run_list_comp
+        && ctx.want_any(want::SHORT_CIRCUIT_COMP | want::REDUNDANT_TRUE_GUARDS | want::MOVE_GUARDS_FORWARD | want::MOVE_MAP_COMP);
+    let do_neg = run_negation && ctx.want(want::NEGATION);
+    if !do_dollar && !do_lambda && !do_pat_exp && !run_monad && !do_list_comp && !do_neg {
+        return;
+    }
+    let decl_str = if run_monad { crate::hs::decl_name(d).unwrap_or_default() } else { String::new() };
+
+    struct State<'c, 'a, 'o> {
+        ctx: &'c Ctx<'a>,
+        decl_str: &'o str,
+        want_dol: bool,
+        want_move: bool,
+        want_br_sugg: bool,
+        want_sec: bool,
+        do_dollar: bool,
+        do_lambda: bool,
+        do_pat_exp: bool,
+        run_monad: bool,
+        do_list_comp: bool,
+        do_neg: bool,
+        out_bracket: &'o mut Vec<Idea>,
+        out_lambda: &'o mut Vec<Idea>,
+        out_pattern: &'o mut Vec<Idea>,
+        out_monad: &'o mut Vec<Idea>,
+        out_list: &'o mut Vec<Idea>,
+        out_negation: &'o mut Vec<Idea>,
+    }
+
+    fn go<'a>(st: &mut State<'_, '_, '_>, parent_do: Option<&'a LExpr>, parent: Option<(usize, &'a LExpr)>, x: &'a LExpr) {
+        // Fast leaf bail-out: none of the 6 expression hints ever match leaves.
+        if matches!(
+            x.node,
+            Expr::Var(_) | Expr::UnboundVar(_) | Expr::OverLit(_) | Expr::Lit(_) | Expr::IPVar(_) | Expr::OverLabel(..)
+        ) {
+            return;
+        }
+        match &x.node {
+            Expr::OpApp(..) => {
+                if st.do_dollar {
+                    bracket::dollar_node(st.ctx, x, st.want_dol, st.want_move, st.want_br_sugg, st.want_sec, st.out_bracket);
+                }
+                if st.run_monad {
+                    monad::monad_exp(st.ctx, st.decl_str, parent_do, parent, x, st.out_monad);
+                }
+                if st.do_list_comp {
+                    list::list_comp(st.ctx, x, st.out_list);
+                }
+            }
+            Expr::App(..) => {
+                if st.do_dollar {
+                    bracket::dollar_node(st.ctx, x, st.want_dol, st.want_move, st.want_br_sugg, st.want_sec, st.out_bracket);
+                }
+                if st.run_monad {
+                    monad::monad_exp(st.ctx, st.decl_str, parent_do, parent, x, st.out_monad);
+                }
+                if st.do_list_comp {
+                    list::list_comp(st.ctx, x, st.out_list);
+                }
+            }
+            Expr::Par(_) => {
+                if st.do_lambda {
+                    lambda::lambda_exp(st.ctx, parent.map(|(_, p)| p), x, st.out_lambda);
+                }
+            }
+            Expr::Lam(..) => {
+                if st.do_lambda {
+                    lambda::lambda_exp(st.ctx, parent.map(|(_, p)| p), x, st.out_lambda);
+                }
+            }
+            Expr::Do(..) => {
+                if st.run_monad {
+                    monad::monad_exp(st.ctx, st.decl_str, parent_do, parent, x, st.out_monad);
+                }
+                if st.do_list_comp {
+                    list::list_comp(st.ctx, x, st.out_list);
+                }
+            }
+            Expr::Case(..) => {
+                if st.do_pat_exp {
+                    pattern::exp_hint(st.ctx, x, st.out_pattern);
+                }
+            }
+            Expr::NegApp(_) => {
+                if st.do_neg {
+                    negation::negation_node(st.ctx, x, st.out_negation);
+                }
+            }
+            _ => {}
+        }
+        let pd = if matches!(x.node, Expr::Do(..)) { Some(x) } else { parent_do };
+        let mut i = 0usize;
+        crate::hs::for_each_expr_child(x, |c| {
+            go(st, pd, Some((i, x)), c);
+            i += 1;
+        });
+    }
+
+    let mut st = State {
+        ctx,
+        decl_str: &decl_str,
+        want_dol,
+        want_move,
+        want_br_sugg,
+        want_sec,
+        do_dollar,
+        do_lambda,
+        do_pat_exp,
+        run_monad,
+        do_list_comp,
+        do_neg,
+        out_bracket,
+        out_lambda,
+        out_pattern,
+        out_monad,
+        out_list,
+        out_negation,
+    };
+    crate::hs::for_each_decl_expr(d, |root| {
+        go(&mut st, None, None, root);
+    });
+}
+
+fn decl_hints<'a>(hints: &Hints, ctx: &Ctx, env: &ModEnv, d: &'a LDecl, match_scratch: &mut matching::MatchScratch<'a>) -> Vec<Idea> {
     let mut out = Vec::new();
-    out.extend(timed(0, || hints.matcher.find_ideas_with_buf(ctx, d, env.rebindable, match_wanted)));
+    let is_timed = hint_timing() || crate::timing::on();
+    out.extend(timed(0, || hints.matcher.find_ideas_with_scratch(ctx, d, match_scratch)));
+    if !is_timed && !matches!(d.node, Decl::Ann(_) | Decl::Splice(_)) {
+        // Fast fused path: combine the 6 full-expression traversals into ONE walk
+        // while keeping exact per-builtin output ordering.
+        let mut has_bracket = false;
+        let mut has_lambda = false;
+        let mut has_pattern = false;
+        let mut has_monad = false;
+        let mut has_list = false;
+        let mut has_negation = false;
+        for &b in &hints.builtin {
+            match b {
+                Builtin::Bracket => has_bracket = true,
+                Builtin::Lambda => has_lambda = true,
+                Builtin::Pattern => has_pattern = true,
+                Builtin::Monad if !env.rebindable => has_monad = true,
+                Builtin::List => has_list = true,
+                Builtin::Negation => has_negation = true,
+                _ => {}
+            }
+        }
+        let mut f_bracket = Vec::new();
+        let mut f_lambda = Vec::new();
+        let mut f_pattern = Vec::new();
+        let mut f_monad = Vec::new();
+        let mut f_list = Vec::new();
+        let mut f_negation = Vec::new();
+        fused_expr_pass(
+            ctx,
+            d,
+            has_bracket,
+            has_lambda,
+            has_pattern,
+            has_monad,
+            has_list,
+            has_negation,
+            &mut f_bracket,
+            &mut f_lambda,
+            &mut f_pattern,
+            &mut f_monad,
+            &mut f_list,
+            &mut f_negation,
+        );
+        for b in &hints.builtin {
+            match b {
+                Builtin::Naming => out.extend(naming::naming_hint(ctx, &env.seen_names, d)),
+                Builtin::Bracket => {
+                    bracket::bracket_hint_no_dollar(ctx, d, &mut out);
+                    out.extend(f_bracket.drain(..));
+                }
+                Builtin::Lambda => {
+                    out.extend(f_lambda.drain(..));
+                    lambda::lambda_hint_binds_only(ctx, d, &mut out);
+                }
+                Builtin::Stutter => out.extend(stutter::stutter_hint(ctx, d)),
+                Builtin::Pattern => {
+                    pattern::pattern_hint_no_exp(ctx, env, d, &mut out);
+                    out.extend(f_pattern.drain(..));
+                }
+                Builtin::Monad if !env.rebindable => out.extend(f_monad.drain(..)),
+                Builtin::List => {
+                    list::list_hint_no_comp(ctx, env.overloaded_lists, d, &mut out);
+                    out.extend(f_list.drain(..));
+                }
+                Builtin::ListRec => out.extend(listrec::list_rec_hint(ctx, d)),
+                Builtin::NewType => out.extend(newtype::newtype_hint(ctx, env.strict_data, d)),
+                Builtin::Negation => out.extend(f_negation.drain(..)),
+                Builtin::Unsafe => out.extend(unsafe_::unsafe_hint(ctx, &env.noinline, d)),
+                Builtin::Fixities => out.extend(fixities::fixities_hint(ctx, &hints.fixities, d)),
+                Builtin::Smell if !hints.smells.is_empty() => out.extend(smell::smell_hint(ctx, &hints.smells, d)),
+                Builtin::NumLiteral if env.numeric_underscores => out.extend(numliteral::num_literal_hint(ctx, d)),
+                _ => {}
+            }
+        }
+        return out;
+    }
     for b in &hints.builtin {
         let slot = 1 + ALL_BUILTINS.iter().position(|x| x == b).unwrap_or(0);
         timed(slot, || match b {

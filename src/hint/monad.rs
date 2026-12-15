@@ -88,17 +88,48 @@ fn returns_unit(x: &LExpr) -> bool {
     }
 }
 
-/// `fromRet` without cloning `x` or `y`.
+#[inline]
+fn ret_name(x: &LExpr) -> Option<String> {
+    if let Expr::Var(n) = &x.node {
+        let occ = n.node.occ.as_str();
+        if occ == "return" || occ == "pure" {
+            return Some(match &n.node.qual {
+                None => occ.to_string(),
+                Some(q) => format!("{}.{}", q, occ),
+            });
+        }
+    }
+    None
+}
+
+/// `fromRet` without cloning `x` or `y` or running the pretty-printer.
+#[inline]
 fn from_ret(e: &LExpr) -> Option<(String, &LExpr)> {
     let mut cur = e;
     loop {
         match &cur.node {
             Expr::Par(x) => cur = x,
             Expr::OpApp(x, op, z) if matches!(&op.node, Expr::Var(n) if n.node.occ == "$") => {
-                return if is_return(x) { Some((show_expr(x), z)) } else { None };
+                return ret_name(x).map(|r| (r, &**z));
             }
-            Expr::App(x, y) if is_return(x) => return Some((show_expr(x), y)),
+            Expr::App(x, y) => {
+                return ret_name(x).map(|r| (r, &**y));
+            }
             _ => return None,
+        }
+    }
+}
+
+/// Fast check without allocating a `String` for `monad_let`'s candidate scan.
+#[inline]
+fn is_from_ret(e: &LExpr) -> bool {
+    let mut cur = e;
+    loop {
+        match &cur.node {
+            Expr::Par(x) => cur = x,
+            Expr::OpApp(x, op, _) if matches!(&op.node, Expr::Var(n) if n.node.occ == "$") => return is_return(x),
+            Expr::App(x, _) => return is_return(x),
+            _ => return false,
         }
     }
 }
@@ -338,7 +369,7 @@ fn monad_step(ctx: &Ctx, wrap: &dyn Fn(Vec<LStmt>) -> LExpr, o: &[LStmt], out: &
 /// `monadLet`
 fn monad_let(ctx: &Ctx, xs: &[LStmt], out: &mut Vec<Idea>) {
     let has_candidate = xs.iter().any(|x| match &x.node {
-        Stmt::Bind(v, e) => view_pvar(v).is_some() && from_ret(e).is_some(),
+        Stmt::Bind(v, e) => view_pvar(v).is_some() && is_from_ret(e),
         _ => false,
     });
     if !has_candidate || !ctx.wanted(Severity::Suggestion, "Use let") {
@@ -405,7 +436,7 @@ fn do_as_avoiding_indentation(parent_do: Option<&LExpr>, x: &LExpr) -> bool {
 }
 
 /// `monadExp`
-fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(usize, &LExpr)>, x: &LExpr, out: &mut Vec<Idea>) {
+pub(super) fn monad_exp(ctx: &Ctx, decl: &str, parent_do: Option<&LExpr>, parent: Option<(usize, &LExpr)>, x: &LExpr, out: &mut Vec<Idea>) {
     let f = |e: &LExpr, out: &mut Vec<Idea>| {
         let mut frames = Vec::new();
         monad_no_result(ctx, decl, &mut frames, e, out);
@@ -543,8 +574,8 @@ pub fn monad_hint(ctx: &Ctx, d: &LDecl) -> Vec<Idea> {
             i += 1;
         });
     }
-    for e in decl_exprs(d) {
+    for_each_decl_expr(d, |e| {
         go(ctx, &decl, None, None, e, &mut out);
-    }
+    });
     out
 }

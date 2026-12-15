@@ -133,38 +133,6 @@ pub fn vcat(mut ps: Vec<Doc>) -> Doc {
     }
 }
 
-fn hcat_from(g: bool, ys: &Rc<[Doc]>, i: usize) -> Doc {
-    match ys.len().saturating_sub(i) {
-        0 => Doc::Empty,
-        1 => ys[i].clone(),
-        _ => Doc::Hcat(g, ys.clone(), i),
-    }
-}
-
-fn vcat_from(ys: &Rc<[Doc]>, i: usize) -> Doc {
-    match ys.len().saturating_sub(i) {
-        0 => Doc::Empty,
-        1 => ys[i].clone(),
-        _ => Doc::Vcat(ys.clone(), i),
-    }
-}
-
-fn fill_from(g: bool, ys: &Rc<[Doc]>, i: usize) -> Doc {
-    match ys.len().saturating_sub(i) {
-        0 => Doc::Empty,
-        1 => ys[i].clone(),
-        _ => Doc::Fill(g, ys.clone(), i),
-    }
-}
-
-fn sep_from(g: bool, ys: &Rc<[Doc]>, i: usize) -> Doc {
-    match ys.len().saturating_sub(i) {
-        0 => Doc::Empty,
-        1 => ys[i].clone(),
-        _ => Doc::Sep(g, ys.clone(), i),
-    }
-}
-
 pub fn nest(k: isize, p: Doc) -> Doc {
     match p {
         Doc::Empty => Doc::Empty,
@@ -226,86 +194,122 @@ pub fn fcat(ps: Vec<Doc>) -> Doc {
 }
 
 // ---------------------------------------------------------------------
-// Continuation-based HughesPJ evaluator
+// Continuation-based HughesPJ evaluator (zero-clone borrowed `Doc` references)
 
-#[derive(Clone)]
-enum Txt {
-    Str(CompactString),
+#[derive(Clone, Copy)]
+enum Txt<'d> {
+    Str(&'d str),
     Spaces(usize),
     Space,
 }
 
-#[derive(Clone)]
-enum Frame {
-    Beside { g: bool, q: Doc, pushed_at: u64 },
-    Above { g: bool, target_col: isize, q: Doc, pushed_at: u64 },
-    Sep { g: bool, target_col: isize, ys: Rc<[Doc]>, i: usize, pushed_at: u64 },
-    Fill { g: bool, target_col: isize, ys: Rc<[Doc]>, i: usize, pushed_at: u64 },
+#[derive(Clone, Copy)]
+enum Cur<'d> {
+    Empty,
+    Ref(&'d Doc),
+    Hcat(bool, &'d [Doc], usize),
+    Vcat(&'d [Doc], usize),
+    Sep(bool, &'d [Doc], usize),
+    Fill(bool, &'d [Doc], usize),
+}
+
+#[inline]
+fn cur_hcat<'d>(g: bool, ys: &'d [Doc], i: usize) -> Cur<'d> {
+    match ys.len().saturating_sub(i) {
+        0 => Cur::Empty,
+        1 => Cur::Ref(&ys[i]),
+        _ => Cur::Hcat(g, ys, i),
+    }
+}
+
+#[inline]
+fn cur_vcat<'d>(ys: &'d [Doc], i: usize) -> Cur<'d> {
+    match ys.len().saturating_sub(i) {
+        0 => Cur::Empty,
+        1 => Cur::Ref(&ys[i]),
+        _ => Cur::Vcat(ys, i),
+    }
+}
+
+#[inline]
+fn cur_fill<'d>(g: bool, ys: &'d [Doc], i: usize) -> Cur<'d> {
+    match ys.len().saturating_sub(i) {
+        0 => Cur::Empty,
+        1 => Cur::Ref(&ys[i]),
+        _ => Cur::Fill(g, ys, i),
+    }
+}
+
+#[inline]
+fn cur_sep<'d>(g: bool, ys: &'d [Doc], i: usize) -> Cur<'d> {
+    match ys.len().saturating_sub(i) {
+        0 => Cur::Empty,
+        1 => Cur::Ref(&ys[i]),
+        _ => Cur::Sep(g, ys, i),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Frame<'d> {
+    Beside { g: bool, q: Cur<'d>, pushed_at: u64 },
+    Above { g: bool, target_col: isize, q: Cur<'d>, pushed_at: u64 },
+    Sep { g: bool, target_col: isize, ys: &'d [Doc], i: usize, pushed_at: u64 },
+    Fill { g: bool, target_col: isize, ys: &'d [Doc], i: usize, pushed_at: u64 },
     OneLiner,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum HeadOp {
     NilBeside { g: bool, cont_depth: usize },
     NilAboveNest { g: bool, k_orig: isize, absorbed: isize, cont_depth: usize },
     ElideNest { cont_depth: usize },
 }
 
-#[derive(Clone)]
-enum Pending {
-    Text(Txt, isize, usize),
+#[derive(Clone, Copy)]
+enum Pending<'d> {
+    Text(Txt<'d>, isize, usize),
     Nest(isize, usize),
     NilAbove { then_nest: isize, cont_depth: usize },
 }
 
 /// A union choice awaiting `fits` decision, mutating the `State` in place once
 /// decided so we don't clone `cont` on the main path.
-enum UnionChoice {
-    Sep { g: bool, k: isize, ys: Rc<[Doc]>, i: usize },
-    Fill { g: bool, target_col: isize, k: isize, ys: Rc<[Doc]>, j: usize },
+#[derive(Clone, Copy)]
+enum UnionChoice<'d> {
+    Sep { g: bool, k: isize, ys: &'d [Doc], i: usize },
+    Fill { g: bool, target_col: isize, k: isize, ys: &'d [Doc], j: usize },
 }
 
-/// Evaluation state. When `parent` is `Some((slice, len))`, logical continuation
-/// stack is `slice[..len]` followed by `local_cont`, and `parent_converted`
-/// tracks whether `Sep`/`Fill` frames in `slice[..len]` have been converted to
-/// `Above` (so we never mutate `slice` during `fits` lookahead!).
-struct State<'p> {
-    cur: Doc,
-    parent: &'p [Frame],
+/// Evaluation state borrowing `&'d Doc` with zero `Rc::clone` or `CompactString::clone`.
+struct State<'d, 'p> {
+    cur: Cur<'d>,
+    parent: &'p [Frame<'d>],
     parent_len: usize,
-    /// Prefix of `parent[..parent_len]` whose `Sep`/`Fill` frames were converted
-    /// to `Above` by a `NilAbove` or right-branch `Union` during lookahead.
     parent_converted_upto: usize,
-    /// Cumulative target_col shift applied to `parent[shift_from..parent_len]`?
-    /// In practice `head_ops` only have `cont_depth >= parent_len` during lookahead,
-    /// except if a popped parent frame pushed a `HeadOp` (whose `cont_depth == parent_len`
-    /// after popping, i.e., `>= new parent_len`!). So `shift_targets` NEVER touches `parent`!
-    cont: Vec<Frame>,
+    cont: Vec<Frame<'d>>,
     head_ops: Vec<HeadOp>,
-    pending: Vec<Pending>,
+    pending: Vec<Pending<'d>>,
     col: isize,
     text_epoch: u64,
     last_was_text: bool,
-    /// Number of `Frame::OneLiner` in `cont` (plus those in `parent[..parent_len]`
-    /// is checked directly when needed).
     local_one_liner: usize,
     parent_one_liner: usize,
     sep_fill_count: usize,
 }
 
-enum Event {
+enum Event<'d> {
     Empty,
     NoDoc,
     NilAbove,
     Nest(isize),
-    TextBeside(Txt, isize),
-    Union(UnionChoice),
+    TextBeside(Txt<'d>, isize),
+    Union(UnionChoice<'d>),
 }
 
-impl<'p> State<'p> {
-    fn new(doc: Doc) -> Self {
+impl<'d, 'p> State<'d, 'p> {
+    fn new(doc: &'d Doc) -> Self {
         Self {
-            cur: doc,
+            cur: Cur::Ref(doc),
             parent: &[],
             parent_len: 0,
             parent_converted_upto: 0,
@@ -383,15 +387,15 @@ impl<'p> State<'p> {
         }
         let local_end = (upto - self.parent_len).min(self.cont.len());
         for f in self.cont[..local_end].iter_mut() {
-            match f {
+            match *f {
                 Frame::Sep { target_col, ys, i, pushed_at, .. } => {
-                    let q = vcat_from(ys, *i);
-                    *f = Frame::Above { g: false, target_col: *target_col, q, pushed_at: *pushed_at };
+                    let q = cur_vcat(ys, i);
+                    *f = Frame::Above { g: false, target_col, q, pushed_at };
                     self.sep_fill_count -= 1;
                 }
                 Frame::Fill { g, target_col, ys, i, pushed_at } => {
-                    let q = fill_from(*g, ys, *i);
-                    *f = Frame::Above { g: false, target_col: *target_col, q, pushed_at: *pushed_at };
+                    let q = cur_fill(g, ys, i);
+                    *f = Frame::Above { g: false, target_col, q, pushed_at };
                     self.sep_fill_count -= 1;
                 }
                 _ => {}
@@ -418,7 +422,8 @@ impl<'p> State<'p> {
         false
     }
 
-    fn top_frame(&self) -> Option<&Frame> {
+    #[inline]
+    fn top_frame(&self) -> Option<&Frame<'d>> {
         if let Some(f) = self.cont.last() {
             Some(f)
         } else if self.parent_len > 0 {
@@ -428,7 +433,8 @@ impl<'p> State<'p> {
         }
     }
 
-    fn pop_frame(&mut self) -> Option<Frame> {
+    #[inline]
+    fn pop_frame(&mut self) -> Option<Frame<'d>> {
         if let Some(f) = self.cont.pop() {
             match f {
                 Frame::OneLiner => self.local_one_liner -= 1,
@@ -441,31 +447,31 @@ impl<'p> State<'p> {
             self.parent_len -= 1;
             let idx = self.parent_len;
             let converted = idx < self.parent_converted_upto;
-            let f = match &self.parent[idx] {
+            let f = match self.parent[idx] {
                 Frame::OneLiner => {
                     self.parent_one_liner -= 1;
                     Frame::OneLiner
                 }
                 Frame::Sep { target_col, ys, i, pushed_at, .. } if converted => Frame::Above {
                     g: false,
-                    target_col: *target_col,
-                    q: vcat_from(ys, *i),
-                    pushed_at: *pushed_at,
+                    target_col,
+                    q: cur_vcat(ys, i),
+                    pushed_at,
                 },
                 Frame::Fill { g, target_col, ys, i, pushed_at } if converted => Frame::Above {
                     g: false,
-                    target_col: *target_col,
-                    q: fill_from(*g, ys, *i),
-                    pushed_at: *pushed_at,
+                    target_col,
+                    q: cur_fill(g, ys, i),
+                    pushed_at,
                 },
-                other => other.clone(),
+                other => other,
             };
             return Some(f);
         }
         None
     }
 
-    fn handle_nest(&mut self, k: isize) -> Option<Event> {
+    fn handle_nest(&mut self, k: isize) -> Option<Event<'d>> {
         if let Some(op) = self.head_ops.last_mut() {
             match op {
                 HeadOp::ElideNest { cont_depth } => {
@@ -489,7 +495,6 @@ impl<'p> State<'p> {
         }
         let is_sep_nb = match self.top_frame() {
             Some(Frame::Sep { pushed_at, .. } | Frame::Fill { pushed_at, .. }) => {
-                // Only if not converted in parent!
                 let not_converted = !self.cont.is_empty() || self.parent_len > self.parent_converted_upto;
                 not_converted && self.last_was_text && self.text_epoch > *pushed_at
             }
@@ -530,7 +535,8 @@ impl<'p> State<'p> {
         !self.pending.is_empty()
     }
 
-    fn emit_pending(&mut self) -> Option<Event> {
+    #[inline]
+    fn emit_pending(&mut self) -> Option<Event<'d>> {
         while let Some(p) = self.pending.pop() {
             match p {
                 Pending::Text(txt, len, cont_depth) => {
@@ -565,57 +571,56 @@ impl<'p> State<'p> {
     }
 
     /// Apply the chosen branch of a `UnionChoice` to `self` in place.
-    fn apply_left(&mut self, choice: &UnionChoice) {
+    fn apply_left(&mut self, choice: UnionChoice<'d>) {
         match choice {
             UnionChoice::Sep { g, ys, i, .. } => {
                 self.cont.push(Frame::OneLiner);
                 self.local_one_liner += 1;
-                self.head_ops.push(HeadOp::NilBeside { g: *g, cont_depth: self.total_depth() });
-                self.cur = hcat_from(*g, ys, *i);
+                self.head_ops.push(HeadOp::NilBeside { g, cont_depth: self.total_depth() });
+                self.cur = cur_hcat(g, ys, i);
             }
             UnionChoice::Fill { g, target_col, ys, j, .. } => {
-                let y = ys[*j].clone();
-                if *j + 1 < ys.len() {
+                if j + 1 < ys.len() {
                     self.cont.push(Frame::Fill {
-                        g: *g,
-                        target_col: *target_col,
-                        ys: ys.clone(),
-                        i: *j + 1,
+                        g,
+                        target_col,
+                        ys,
+                        i: j + 1,
                         pushed_at: self.text_epoch,
                     });
                     self.sep_fill_count += 1;
                 }
                 let d_after_fill = self.total_depth();
-                self.head_ops.push(HeadOp::NilBeside { g: *g, cont_depth: d_after_fill });
+                self.head_ops.push(HeadOp::NilBeside { g, cont_depth: d_after_fill });
                 self.head_ops.push(HeadOp::ElideNest { cont_depth: d_after_fill });
                 self.cont.push(Frame::OneLiner);
                 self.local_one_liner += 1;
-                self.cur = y;
+                self.cur = Cur::Ref(&ys[j]);
             }
         }
     }
 
-    fn apply_right(&mut self, choice: UnionChoice) {
+    fn apply_right(&mut self, choice: UnionChoice<'d>) {
         let d = self.total_depth();
         self.convert_seps_to_above(d);
         match choice {
             UnionChoice::Sep { k, ys, i, .. } => {
                 self.head_ops.push(HeadOp::NilAboveNest { g: false, k_orig: k, absorbed: 0, cont_depth: d });
-                self.cur = vcat_from(&ys, i);
+                self.cur = cur_vcat(ys, i);
             }
             UnionChoice::Fill { g, k, ys, j, .. } => {
                 self.head_ops.push(HeadOp::NilAboveNest { g: false, k_orig: k, absorbed: 0, cont_depth: d });
-                self.cur = fill_from(g, &ys, j);
+                self.cur = cur_fill(g, ys, j);
             }
         }
     }
 
     /// Create a cheap lookahead `State` for the left branch of `choice`,
-    /// borrowing `self.cont` (when `self.parent_len == 0`) instead of cloning it!
-    fn probe_left(&self, choice: &UnionChoice) -> State<'_> {
+    /// borrowing `self.cont` (when `self.parent_len == 0`) instead of cloning it.
+    fn probe_left(&self, choice: UnionChoice<'d>) -> State<'d, '_> {
         let mut s = if self.parent_len == 0 {
             State {
-                cur: Doc::Empty,
+                cur: Cur::Empty,
                 parent: &self.cont,
                 parent_len: self.cont.len(),
                 parent_converted_upto: 0,
@@ -630,10 +635,8 @@ impl<'p> State<'p> {
                 sep_fill_count: 0,
             }
         } else {
-            // Nested probe inside `fits`: `self.cont` is tiny (usually < 8 frames),
-            // and we keep sharing the original `self.parent` slice!
             State {
-                cur: Doc::Empty,
+                cur: Cur::Empty,
                 parent: self.parent,
                 parent_len: self.parent_len,
                 parent_converted_upto: self.parent_converted_upto,
@@ -652,199 +655,260 @@ impl<'p> State<'p> {
         s
     }
 
-    fn next_event(&mut self) -> Event {
+    fn next_event(&mut self) -> Event<'d> {
         loop {
             if let Some(ev) = self.emit_pending() {
                 return ev;
             }
-            let cur = std::mem::replace(&mut self.cur, Doc::Empty);
+            let cur = self.cur;
+            self.cur = Cur::Empty;
             match cur {
-                Doc::NoDoc => {
-                    if self.flush_head_ops() {
-                        self.cur = Doc::NoDoc;
-                        continue;
-                    }
-                    return Event::NoDoc;
-                }
-                Doc::Nest(k, p) => {
-                    self.cur = (*p).clone();
-                    if let Some(ev) = self.handle_nest(k) {
-                        return ev;
-                    }
-                }
-                Doc::Beside(p, g, q) => {
-                    self.cont.push(Frame::Beside { g, q: (*q).clone(), pushed_at: self.text_epoch });
-                    self.cur = (*p).clone();
-                }
-                Doc::Above(p, g, q) => {
-                    self.cont.push(Frame::Above { g, target_col: self.col, q: (*q).clone(), pushed_at: self.text_epoch });
-                    self.cur = (*p).clone();
-                }
-                Doc::Hcat(g, ys, i) => {
-                    let first = ys[i].clone();
-                    let rest = hcat_from(g, &ys, i + 1);
-                    if !is_empty(&rest) {
+                Cur::Hcat(g, ys, i) => {
+                    let rest = cur_hcat(g, ys, i + 1);
+                    if !matches!(rest, Cur::Empty) {
                         self.cont.push(Frame::Beside { g, q: rest, pushed_at: self.text_epoch });
                     }
-                    self.cur = first;
+                    self.cur = Cur::Ref(&ys[i]);
                 }
-                Doc::Vcat(ys, i) => {
-                    let first = ys[i].clone();
-                    let rest = vcat_from(&ys, i + 1);
-                    if !is_empty(&rest) {
+                Cur::Vcat(ys, i) => {
+                    let rest = cur_vcat(ys, i + 1);
+                    if !matches!(rest, Cur::Empty) {
                         self.cont.push(Frame::Above { g: false, target_col: self.col, q: rest, pushed_at: self.text_epoch });
                     }
-                    self.cur = first;
+                    self.cur = Cur::Ref(&ys[i]);
                 }
-                Doc::Sep(g, ys, i) => {
-                    let first = ys[i].clone();
+                Cur::Sep(g, ys, i) => {
                     if i + 1 < ys.len() {
                         self.cont.push(Frame::Sep { g, target_col: self.col, ys, i: i + 1, pushed_at: self.text_epoch });
                         self.sep_fill_count += 1;
                     }
-                    self.cur = first;
+                    self.cur = Cur::Ref(&ys[i]);
                 }
-                Doc::Fill(g, ys, i) => {
-                    let first = ys[i].clone();
+                Cur::Fill(g, ys, i) => {
                     if i + 1 < ys.len() {
                         self.cont.push(Frame::Fill { g, target_col: self.col, ys, i: i + 1, pushed_at: self.text_epoch });
                         self.sep_fill_count += 1;
                     }
-                    self.cur = first;
+                    self.cur = Cur::Ref(&ys[i]);
                 }
-                Doc::Text(s, len) => {
-                    if self.flush_head_ops() {
-                        self.cur = Doc::Text(s, len);
-                        continue;
+                Cur::Ref(doc) => match doc {
+                    Doc::NoDoc => {
+                        if self.flush_head_ops() {
+                            self.cur = Cur::Ref(doc);
+                            continue;
+                        }
+                        return Event::NoDoc;
                     }
-                    self.col += len;
-                    self.text_epoch += 1;
-                    self.last_was_text = true;
-                    return Event::TextBeside(Txt::Str(s), len);
-                }
-                Doc::Empty => {
-                    let depth = self.total_depth();
-                    while self.head_ops.last().is_some_and(|op| {
-                        let d = match op {
-                            HeadOp::NilBeside { cont_depth, .. }
-                            | HeadOp::NilAboveNest { cont_depth, .. }
-                            | HeadOp::ElideNest { cont_depth } => *cont_depth,
-                        };
-                        d == depth
-                    }) {
-                        self.head_ops.pop();
+                    Doc::Nest(k, p) => {
+                        self.cur = Cur::Ref(p);
+                        if let Some(ev) = self.handle_nest(*k) {
+                            return ev;
+                        }
                     }
-                    let Some(frame) = self.pop_frame() else {
-                        return Event::Empty;
-                    };
-                    match frame {
-                        Frame::OneLiner => {}
-                        Frame::Beside { g, q, pushed_at } => {
-                            let after_text = self.last_was_text && self.text_epoch > pushed_at;
-                            if after_text {
-                                self.head_ops.push(HeadOp::NilBeside { g, cont_depth: self.total_depth() });
-                            }
-                            self.cur = q;
+                    Doc::Beside(p, g, q) => {
+                        self.cont.push(Frame::Beside { g: *g, q: Cur::Ref(q), pushed_at: self.text_epoch });
+                        self.cur = Cur::Ref(p);
+                    }
+                    Doc::Above(p, g, q) => {
+                        self.cont.push(Frame::Above { g: *g, target_col: self.col, q: Cur::Ref(q), pushed_at: self.text_epoch });
+                        self.cur = Cur::Ref(p);
+                    }
+                    Doc::Hcat(g, ys, i) => {
+                        let rest = cur_hcat(*g, ys, *i + 1);
+                        if !matches!(rest, Cur::Empty) {
+                            self.cont.push(Frame::Beside { g: *g, q: rest, pushed_at: self.text_epoch });
                         }
-                        Frame::Above { g, target_col, q, pushed_at } => {
-                            let after_text = self.last_was_text && self.text_epoch > pushed_at;
-                            let k = target_col - self.col;
-                            if after_text {
-                                self.head_ops.push(HeadOp::NilAboveNest { g, k_orig: k, absorbed: 0, cont_depth: self.total_depth() });
-                                self.cur = q;
-                            } else {
-                                self.cur = q;
-                                if k != 0 {
-                                    if let Some(ev) = self.handle_nest(k) {
-                                        return ev;
-                                    }
-                                }
-                            }
+                        self.cur = Cur::Ref(&ys[*i]);
+                    }
+                    Doc::Vcat(ys, i) => {
+                        let rest = cur_vcat(ys, *i + 1);
+                        if !matches!(rest, Cur::Empty) {
+                            self.cont.push(Frame::Above { g: false, target_col: self.col, q: rest, pushed_at: self.text_epoch });
                         }
-                        Frame::Sep { g, target_col, ys, i, pushed_at } => {
-                            let after_text = self.last_was_text && self.text_epoch > pushed_at;
-                            let k = target_col - self.col;
-                            if !after_text {
-                                self.cur = sep_from(g, &ys, i);
-                                if k != 0 {
-                                    if let Some(ev) = self.handle_nest(k) {
-                                        return ev;
-                                    }
-                                }
-                            } else {
-                                if i >= ys.len() {
-                                    continue;
-                                }
-                                if self.one_liner_active() {
-                                    self.cont.push(Frame::OneLiner);
-                                    self.local_one_liner += 1;
-                                    self.head_ops.push(HeadOp::NilBeside { g, cont_depth: self.total_depth() });
-                                    self.cur = hcat_from(g, &ys, i);
-                                    continue;
-                                }
-                                if self.flush_head_ops() {
-                                    self.cont.push(Frame::Sep { g, target_col, ys, i, pushed_at });
-                                    self.sep_fill_count += 1;
-                                    continue;
-                                }
-                                return Event::Union(UnionChoice::Sep { g, k, ys, i });
-                            }
+                        self.cur = Cur::Ref(&ys[*i]);
+                    }
+                    Doc::Sep(g, ys, i) => {
+                        if *i + 1 < ys.len() {
+                            self.cont.push(Frame::Sep { g: *g, target_col: self.col, ys, i: *i + 1, pushed_at: self.text_epoch });
+                            self.sep_fill_count += 1;
                         }
-                        Frame::Fill { g, target_col, ys, i, pushed_at } => {
-                            let after_text = self.last_was_text && self.text_epoch > pushed_at;
-                            let k = target_col - self.col;
-                            if !after_text {
-                                self.cur = fill_from(g, &ys, i);
-                                if k != 0 {
-                                    if let Some(ev) = self.handle_nest(k) {
-                                        return ev;
-                                    }
-                                }
-                            } else {
-                                let mut j = i;
-                                while j < ys.len() && is_empty(&ys[j]) {
-                                    j += 1;
-                                }
-                                if j >= ys.len() {
-                                    continue;
-                                }
-                                if self.one_liner_active() {
-                                    let y = ys[j].clone();
-                                    if j + 1 < ys.len() {
-                                        self.cont.push(Frame::Fill {
-                                            g,
-                                            target_col,
-                                            ys: ys.clone(),
-                                            i: j + 1,
-                                            pushed_at: self.text_epoch,
-                                        });
-                                        self.sep_fill_count += 1;
-                                    }
-                                    let d = self.total_depth();
-                                    self.head_ops.push(HeadOp::NilBeside { g, cont_depth: d });
-                                    self.head_ops.push(HeadOp::ElideNest { cont_depth: d });
-                                    self.cont.push(Frame::OneLiner);
-                                    self.local_one_liner += 1;
-                                    self.cur = y;
-                                    continue;
-                                }
-                                if self.flush_head_ops() {
-                                    self.cont.push(Frame::Fill { g, target_col, ys, i, pushed_at });
-                                    self.sep_fill_count += 1;
-                                    continue;
-                                }
-                                return Event::Union(UnionChoice::Fill { g, target_col, k, ys, j });
-                            }
+                        self.cur = Cur::Ref(&ys[*i]);
+                    }
+                    Doc::Fill(g, ys, i) => {
+                        if *i + 1 < ys.len() {
+                            self.cont.push(Frame::Fill { g: *g, target_col: self.col, ys, i: *i + 1, pushed_at: self.text_epoch });
+                            self.sep_fill_count += 1;
                         }
+                        self.cur = Cur::Ref(&ys[*i]);
+                    }
+                    Doc::Text(s, len) => {
+                        if self.flush_head_ops() {
+                            self.cur = Cur::Ref(doc);
+                            continue;
+                        }
+                        let len = *len;
+                        self.col += len;
+                        self.text_epoch += 1;
+                        self.last_was_text = true;
+                        return Event::TextBeside(Txt::Str(s.as_str()), len);
+                    }
+                    Doc::Empty => {
+                        if let Some(ev) = self.pop_after_empty() {
+                            return ev;
+                        }
+                    }
+                },
+                Cur::Empty => {
+                    if let Some(ev) = self.pop_after_empty() {
+                        return ev;
                     }
                 }
             }
         }
     }
+
+    #[inline]
+    fn pop_after_empty(&mut self) -> Option<Event<'d>> {
+        let depth = self.total_depth();
+        while self.head_ops.last().is_some_and(|op| {
+            let d = match op {
+                HeadOp::NilBeside { cont_depth, .. }
+                | HeadOp::NilAboveNest { cont_depth, .. }
+                | HeadOp::ElideNest { cont_depth } => *cont_depth,
+            };
+            d == depth
+        }) {
+            self.head_ops.pop();
+        }
+        let Some(frame) = self.pop_frame() else {
+            return Some(Event::Empty);
+        };
+        match frame {
+            Frame::OneLiner => {}
+            Frame::Beside { g, q, pushed_at } => {
+                let after_text = self.last_was_text && self.text_epoch > pushed_at;
+                if after_text {
+                    self.head_ops.push(HeadOp::NilBeside { g, cont_depth: self.total_depth() });
+                }
+                self.cur = q;
+            }
+            Frame::Above { g, target_col, q, pushed_at } => {
+                let after_text = self.last_was_text && self.text_epoch > pushed_at;
+                let k = target_col - self.col;
+                if after_text {
+                    self.head_ops.push(HeadOp::NilAboveNest { g, k_orig: k, absorbed: 0, cont_depth: self.total_depth() });
+                    self.cur = q;
+                } else {
+                    self.cur = q;
+                    if k != 0 {
+                        if let Some(ev) = self.handle_nest(k) {
+                            return Some(ev);
+                        }
+                    }
+                }
+            }
+            Frame::Sep { g, target_col, ys, i, pushed_at } => {
+                let after_text = self.last_was_text && self.text_epoch > pushed_at;
+                let k = target_col - self.col;
+                if !after_text {
+                    self.cur = cur_sep(g, ys, i);
+                    if k != 0 {
+                        if let Some(ev) = self.handle_nest(k) {
+                            return Some(ev);
+                        }
+                    }
+                } else {
+                    if i >= ys.len() {
+                        return None;
+                    }
+                    if self.one_liner_active() {
+                        self.cont.push(Frame::OneLiner);
+                        self.local_one_liner += 1;
+                        self.head_ops.push(HeadOp::NilBeside { g, cont_depth: self.total_depth() });
+                        self.cur = cur_hcat(g, ys, i);
+                        return None;
+                    }
+                    if self.flush_head_ops() {
+                        self.cont.push(Frame::Sep { g, target_col, ys, i, pushed_at });
+                        self.sep_fill_count += 1;
+                        return None;
+                    }
+                    return Some(Event::Union(UnionChoice::Sep { g, k, ys, i }));
+                }
+            }
+            Frame::Fill { g, target_col, ys, i, pushed_at } => {
+                let after_text = self.last_was_text && self.text_epoch > pushed_at;
+                let k = target_col - self.col;
+                if !after_text {
+                    self.cur = cur_fill(g, ys, i);
+                    if k != 0 {
+                        if let Some(ev) = self.handle_nest(k) {
+                            return Some(ev);
+                        }
+                    }
+                } else {
+                    let mut j = i;
+                    while j < ys.len() && is_empty(&ys[j]) {
+                        j += 1;
+                    }
+                    if j >= ys.len() {
+                        return None;
+                    }
+                    if self.one_liner_active() {
+                        if j + 1 < ys.len() {
+                            self.cont.push(Frame::Fill {
+                                g,
+                                target_col,
+                                ys,
+                                i: j + 1,
+                                pushed_at: self.text_epoch,
+                            });
+                            self.sep_fill_count += 1;
+                        }
+                        let d = self.total_depth();
+                        self.head_ops.push(HeadOp::NilBeside { g, cont_depth: d });
+                        self.head_ops.push(HeadOp::ElideNest { cont_depth: d });
+                        self.cont.push(Frame::OneLiner);
+                        self.local_one_liner += 1;
+                        self.cur = Cur::Ref(&ys[j]);
+                        return None;
+                    }
+                    if self.flush_head_ops() {
+                        self.cont.push(Frame::Fill { g, target_col, ys, i, pushed_at });
+                        self.sep_fill_count += 1;
+                        return None;
+                    }
+                    return Some(Event::Union(UnionChoice::Fill { g, target_col, k, ys, j }));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Does `d` definitely emit `Doc::Text` before any `Nest`, `Empty`, or `NoDoc`?
+/// When true and `k <= 0` with no active `OneLiner`, `apply_right` is guaranteed
+/// to flush `NilAboveNest` as `Event::NilAbove`, which immediately satisfies `fits`.
+#[inline]
+fn starts_with_text(mut d: &Doc) -> bool {
+    loop {
+        match d {
+            Doc::Text(..) => return true,
+            Doc::Beside(p, _, _) | Doc::Above(p, _, _) => d = p,
+            Doc::Hcat(_, ys, i) | Doc::Vcat(ys, i) | Doc::Sep(_, ys, i) | Doc::Fill(_, ys, i) => {
+                if *i < ys.len() {
+                    d = &ys[*i];
+                } else {
+                    return false;
+                }
+            }
+            Doc::Empty | Doc::NoDoc | Doc::Nest(..) => return false,
+        }
+    }
 }
 
 /// Does `state` fit in `rem` characters on the current line?
-fn fits(mut w: isize, r: isize, mut sl: isize, mut at_line_start: bool, mut rem: isize, state: &mut State<'_>) -> bool {
+fn fits(mut w: isize, r: isize, mut sl: isize, mut at_line_start: bool, mut rem: isize, state: &mut State<'_, '_>) -> bool {
     loop {
         if rem < 0 {
             return false;
@@ -868,12 +932,24 @@ fn fits(mut w: isize, r: isize, mut sl: isize, mut at_line_start: bool, mut rem:
             }
             Event::Union(choice) => {
                 let inner_rem = if at_line_start { w.min(r) } else { w.min(r) - sl };
+                if inner_rem <= rem && !state.one_liner_active() {
+                    let (k, first_doc) = match choice {
+                        UnionChoice::Sep { k, ys, i, .. } => (k, ys.get(i)),
+                        UnionChoice::Fill { k, ys, j, .. } => (k, ys.get(j)),
+                    };
+                    if k <= 0 && first_doc.is_some_and(starts_with_text) {
+                        return true;
+                    }
+                }
                 let ok = {
-                    let mut probe = state.probe_left(&choice);
+                    let mut probe = state.probe_left(choice);
                     fits(w, r, sl, at_line_start, inner_rem, &mut probe)
                 };
                 if ok {
-                    state.apply_left(&choice);
+                    if inner_rem <= rem {
+                        return true;
+                    }
+                    state.apply_left(choice);
                 } else {
                     state.apply_right(choice);
                 }
@@ -882,11 +958,12 @@ fn fits(mut w: isize, r: isize, mut sl: isize, mut at_line_start: bool, mut rem:
     }
 }
 
-fn push_txt(out: &mut String, t: &Txt) {
+#[inline]
+fn push_txt(out: &mut String, t: Txt<'_>) {
     match t {
         Txt::Str(s) => out.push_str(s),
         Txt::Space => out.push(' '),
-        Txt::Spaces(n) => push_spaces(out, *n),
+        Txt::Spaces(n) => push_spaces(out, n),
     }
 }
 
@@ -911,7 +988,7 @@ pub fn render(doc: &Doc) -> String {
 pub fn render_with(doc: &Doc, line_len: isize, ribbons: f64) -> String {
     let r = (line_len as f64 / ribbons).round() as isize;
     let mut w = line_len;
-    let mut state = State::new(doc.clone());
+    let mut state = State::new(doc);
     let mut out = String::new();
     let mut lay_k: isize = 0;
     let mut at_line_start = true;
@@ -940,12 +1017,12 @@ pub fn render_with(doc: &Doc, line_len: isize, ribbons: f64) -> String {
                     if lay_k > 0 {
                         push_spaces(&mut out, lay_k as usize);
                     }
-                    push_txt(&mut out, &txt);
+                    push_txt(&mut out, txt);
                     lay_k += len;
                     at_line_start = false;
                     sl = len;
                 } else {
-                    push_txt(&mut out, &txt);
+                    push_txt(&mut out, txt);
                     lay_k += len;
                     sl += len;
                 }
@@ -953,11 +1030,11 @@ pub fn render_with(doc: &Doc, line_len: isize, ribbons: f64) -> String {
             Event::Union(choice) => {
                 let rem = if at_line_start { w.min(r) } else { w.min(r) - sl };
                 let ok = {
-                    let mut probe = state.probe_left(&choice);
+                    let mut probe = state.probe_left(choice);
                     fits(w, r, sl, at_line_start, rem, &mut probe)
                 };
                 if ok {
-                    state.apply_left(&choice);
+                    state.apply_left(choice);
                 } else {
                     state.apply_right(choice);
                 }

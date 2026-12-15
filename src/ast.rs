@@ -227,7 +227,7 @@ pub enum Expr {
     Lit(Lit),
     Lam(LamVariant, MatchGroup),
     App(Box<LExpr>, Box<LExpr>),
-    AppType(Box<LExpr>, LType),
+    AppType(Box<LExpr>, Box<LType>),
     OpApp(Box<LExpr>, Box<LExpr>, Box<LExpr>),
     NegApp(Box<LExpr>),
     Par(Box<LExpr>),
@@ -241,20 +241,20 @@ pub enum Expr {
     Let(LocalBinds, Box<LExpr>),
     Do(DoFlavour, Located<Vec<LStmt>>, ListAnn),
     ExplicitList(Vec<LExpr>),
-    RecordCon(LName, RecFields<LExpr>),
+    RecordCon(LName, Box<RecFields<LExpr>>),
     RecordUpd(Box<LExpr>, RecUpdFields),
     GetField(Box<LExpr>, Located<Str>),
     Projection(Vec<Located<Str>>),
-    ExprWithTySig(Box<LExpr>, LSigType),
+    ExprWithTySig(Box<LExpr>, Box<LSigType>),
     ArithSeq(ArithSeqInfo),
     TypedBracket(Box<LExpr>),
-    UntypedBracket(Quote),
+    UntypedBracket(Box<Quote>),
     TypedSplice(Box<LExpr>),
     UntypedSplice(Splice),
-    Proc(LPat, Box<LCmdTop>),
+    Proc(Box<LPat>, Box<LCmdTop>),
     Static(Box<LExpr>),
     PragE(PragE, Box<LExpr>),
-    EmbTy(LType),
+    EmbTy(Box<LType>),
     ForAll(Box<ForAllTelescope>, Box<LExpr>),
     Qual(Located<Vec<LExpr>>, Box<LExpr>),
     /// A function arrow with a multiplicity in an expression: `a %m -> b`
@@ -268,7 +268,7 @@ pub enum Expr {
     PBang(Box<LExpr>),
     PView(Box<LExpr>, Box<LExpr>),
     POr(Vec<LExpr>),
-    PTypeAbs(LType),
+    PTypeAbs(Box<LType>),
     /// An arrow application `f -< x` (function, argument, higher order,
     /// left to right), valid only as a command.
     PArrApp(Box<LExpr>, Box<LExpr>, bool, bool),
@@ -297,7 +297,7 @@ pub enum Splice {
     /// `$x` or `$(e)`
     Expr(Box<LExpr>),
     /// `[q|...|]`, quoter and body
-    QuasiQuote(LName, Located<String>),
+    QuasiQuote(Box<(LName, Located<String>)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -427,18 +427,21 @@ pub struct GRHS {
 pub type LStmt = Located<Stmt>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransStmt {
+    pub form: TransForm,
+    pub stmts: Vec<LStmt>,
+    pub using: LExpr,
+    pub by: Option<LExpr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Stmt {
     Last(LExpr),
     Bind(LPat, LExpr),
     Body(LExpr),
     Let(LocalBinds),
     Par(Vec<Vec<LStmt>>),
-    Trans {
-        form: TransForm,
-        stmts: Vec<LStmt>,
-        using: LExpr,
-        by: Option<LExpr>,
-    },
+    Trans(Box<TransStmt>),
     Rec(Located<Vec<LStmt>>),
 }
 
@@ -483,7 +486,7 @@ pub enum MultAnn {
     /// `%1`
     One,
     /// `%m`
-    Ty(LType),
+    Ty(Box<LType>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -527,7 +530,7 @@ pub enum Sig {
     SpecSig(LName, Vec<LSigType>, InlinePragma),
     /// A GHC 9.14 `SPECIALISE` pragma of an expression: every form but the
     /// old one with several types.
-    SpecSigE(RuleBndrs, LExpr, InlinePragma),
+    SpecSigE(Box<(RuleBndrs, LExpr, InlinePragma)>),
     SpecInstSig(Str, LSigType),
     MinimalSig(Str, Located<BooleanFormula>),
     SCCFunSig(Str, LName, Option<Located<(Str, String)>>),
@@ -604,11 +607,11 @@ pub enum Pat {
     Splice(Splice),
     Lit(Lit),
     /// An overloaded literal pattern, with the negation if there is one.
-    NPat(Located<OverLit>, bool),
-    NPlusK(LName, Located<OverLit>),
-    Sig(Box<LPat>, LType),
-    EmbTy(LType),
-    Invis(LType),
+    NPat(Box<Located<OverLit>>, bool),
+    NPlusK(LName, Box<Located<OverLit>>),
+    Sig(Box<LPat>, Box<LType>),
+    EmbTy(Box<LType>),
+    Invis(Box<LType>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -654,7 +657,7 @@ pub enum Type {
     List(Box<LType>),
     Tuple(TupleSort, Vec<LType>),
     Sum(Vec<LType>),
-    Op(Promoted, Box<LType>, LName, Box<LType>),
+    Op(Promoted, Box<LType>, Box<LName>, Box<LType>),
     Par(Box<LType>),
     IParam(Located<Str>, Box<LType>),
     Star(bool),
@@ -756,9 +759,9 @@ pub struct SpliceDecl {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TyClDecl {
-    Family(FamilyDecl),
+    Family(Box<FamilyDecl>),
     Syn { name: LName, tyvars: Vec<LTyVarBndr>, infix: bool, rhs: LType },
-    Data { name: LName, tyvars: Vec<LTyVarBndr>, infix: bool, defn: DataDefn },
+    Data { name: LName, tyvars: Vec<LTyVarBndr>, infix: bool, defn: Box<DataDefn> },
     Class {
         ctxt: Option<Located<Vec<LType>>>,
         name: LName,
@@ -808,15 +811,15 @@ pub struct DataDefn {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DataDefnCons {
-    NewTypeCon(LConDecl),
+    NewTypeCon(Box<LConDecl>),
     DataTypeCons(bool, Vec<LConDecl>), // is `type data`
 }
 
 impl DataDefnCons {
-    pub fn cons(&self) -> Vec<&LConDecl> {
+    pub fn cons(&self) -> &[LConDecl] {
         match self {
-            DataDefnCons::NewTypeCon(c) => vec![c],
-            DataDefnCons::DataTypeCons(_, cs) => cs.iter().collect(),
+            DataDefnCons::NewTypeCon(c) => std::slice::from_ref(c),
+            DataDefnCons::DataTypeCons(_, cs) => cs,
         }
     }
     pub fn is_newtype(&self) -> bool {
@@ -890,9 +893,9 @@ pub enum DerivStrategy {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InstDecl {
-    ClsInst(ClsInstDecl),
-    DataFamInst(DataFamInstDecl),
-    TyFamInst(TyFamInstDecl),
+    ClsInst(Box<ClsInstDecl>),
+    DataFamInst(Box<DataFamInstDecl>),
+    TyFamInst(Box<TyFamInstDecl>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

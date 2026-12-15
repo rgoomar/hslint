@@ -1,6 +1,6 @@
 //! `Hint.Pattern`: guards, redundant patterns and cases.
 
-use super::{rspan, Ctx};
+use super::{rspan, want, Ctx};
 use crate::ast::*;
 use crate::config::Severity;
 use crate::hs::*;
@@ -61,29 +61,36 @@ impl<'a> Pattern<'a> {
     }
 }
 
-/// `asPattern`: every binding of the declaration.
-fn as_pattern(d: &LDecl) -> Vec<Pattern<'_>> {
+/// Single pass collecting both `asPattern` bindings and nested `Bind::Pat` LHS
+/// pointers (which `noPatBind` replaces with `_` before walking patterns).
+fn as_pattern_and_nested_lhs(d: &LDecl) -> (Vec<Pattern<'_>>, FxHashSet<*const LPat>) {
     let mut binds: Vec<&Bind> = Vec::new();
     if let Decl::Val(b) = &d.node {
         binds.push(b);
     }
-    struct C<'a>(Vec<&'a Bind>);
+    struct C<'a> {
+        binds: Vec<&'a Bind>,
+        nested_pat_lhs: FxHashSet<*const LPat>,
+    }
     impl<'a> Visitor<'a> for C<'a> {
         fn visit_bind(&mut self, b: &'a LBind) {
-            self.0.push(&b.node);
+            if let Bind::Pat { lhs, .. } = &b.node {
+                self.nested_pat_lhs.insert(lhs as *const LPat);
+            }
+            self.binds.push(&b.node);
             walk_bind(self, b)
         }
         // declarations in quotes
         fn visit_decl(&mut self, d: &'a LDecl) {
             if let Decl::Val(b) = &d.node {
-                self.0.push(b);
+                self.binds.push(b);
             }
             crate::visit::walk_decl(self, d)
         }
     }
-    let mut c = C(Vec::new());
+    let mut c = C { binds: Vec::new(), nested_pat_lhs: FxHashSet::default() };
     crate::visit::walk_decl(&mut c, d);
-    binds.extend(c.0);
+    binds.extend(c.binds);
     let mut out = Vec::new();
     for b in binds {
         match b {
@@ -98,7 +105,7 @@ fn as_pattern(d: &LDecl) -> Vec<Pattern<'_>> {
             _ => {}
         }
     }
-    out
+    (out, c.nested_pat_lhs)
 }
 
 /// Count how many guards `as_guards(e)` would produce without cloning.
@@ -307,7 +314,7 @@ fn redundant_lazy(p: &Pat) -> bool {
 }
 
 /// `expHint`: `case x of _ -> e` and `case x of y -> e`.
-fn exp_hint(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
+pub(super) fn exp_hint(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
     let Expr::Case(scrut, mg) = &o.node else { return };
     if mg.origin != Origin::FromSource || mg.alts.node.len() != 1 {
         return;
@@ -331,23 +338,6 @@ fn exp_hint(ctx: &Ctx, o: &LExpr, out: &mut Vec<Idea>) {
     }
 }
 
-/// The left-hand sides of nested pattern bindings, which HLint's
-/// `noPatBind` replaces with `_` before looking at patterns.
-fn nested_pat_bind_lhs(d: &LDecl) -> FxHashSet<*const LPat> {
-    struct C(FxHashSet<*const LPat>);
-    impl<'a> Visitor<'a> for C {
-        fn visit_bind(&mut self, b: &'a LBind) {
-            if let Bind::Pat { lhs, .. } = &b.node {
-                self.0.insert(lhs as *const LPat);
-            }
-            walk_bind(self, b)
-        }
-    }
-    let mut c = C(FxHashSet::default());
-    crate::visit::walk_decl(&mut c, d);
-    c.0
-}
-
 fn visit_pat_skipping<'a>(p: &'a LPat, skip: &FxHashSet<*const LPat>, f: &mut impl FnMut(&'a LPat)) {
     if !skip.is_empty() && skip.contains(&(p as *const LPat)) {
         return;
@@ -356,26 +346,49 @@ fn visit_pat_skipping<'a>(p: &'a LPat, skip: &FxHashSet<*const LPat>, f: &mut im
     for_each_pat_child(p, |c| visit_pat_skipping(c, skip, f));
 }
 
+pub(super) fn pattern_hint_no_exp(ctx: &Ctx, env: &super::ModEnv, d: &LDecl, out: &mut Vec<Idea>) {
+    let strict = env.strict;
+    let (pats, skip) = as_pattern_and_nested_lhs(d);
+    for p in &pats {
+        hints(ctx, p, out);
+    }
+    if ctx.want_any(want::USE_RECORD_PATS | want::USED_OTHERWISE_PAT | want::REDUNDANT_BANG_PAT | want::REDUNDANT_LAZY_PAT | want::REDUNDANT_AS_PAT) {
+        for p in &pats {
+            if let Kind::PatBind(_) = p.kind {
+                pat_hint(ctx, strict, false, &p.pats[0], out);
+            }
+        }
+        for_each_decl_pat(d, |top| {
+            visit_pat_skipping(top, &skip, &mut |p| {
+                pat_hint(ctx, strict, true, p, out);
+            });
+        });
+    }
+}
+
 pub fn pattern_hint(ctx: &Ctx, env: &super::ModEnv, d: &LDecl) -> Vec<Idea> {
     let mut out = Vec::new();
     let strict = env.strict;
-    let pats = as_pattern(d);
+    let (pats, skip) = as_pattern_and_nested_lhs(d);
     for p in &pats {
         hints(ctx, p, &mut out);
     }
-    for p in &pats {
-        if let Kind::PatBind(_) = p.kind {
-            pat_hint(ctx, strict, false, &p.pats[0], &mut out);
+    if ctx.want_any(want::USE_RECORD_PATS | want::USED_OTHERWISE_PAT | want::REDUNDANT_BANG_PAT | want::REDUNDANT_LAZY_PAT | want::REDUNDANT_AS_PAT) {
+        for p in &pats {
+            if let Kind::PatBind(_) = p.kind {
+                pat_hint(ctx, strict, false, &p.pats[0], &mut out);
+            }
         }
-    }
-    let skip = nested_pat_bind_lhs(d);
-    for top in decl_pats(d) {
-        visit_pat_skipping(top, &skip, &mut |p| {
-            pat_hint(ctx, strict, true, p, &mut out);
+        for_each_decl_pat(d, |top| {
+            visit_pat_skipping(top, &skip, &mut |p| {
+                pat_hint(ctx, strict, true, p, &mut out);
+            });
         });
     }
-    for e in decl_exprs(d) {
-        visit_universe_expr(e, |x| exp_hint(ctx, x, &mut out));
+    if ctx.want(want::REDUNDANT_CASE) {
+        for_each_decl_expr(d, |e| {
+            visit_universe_expr(e, |x| exp_hint(ctx, x, &mut out));
+        });
     }
     out
 }

@@ -150,12 +150,12 @@ pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &'a LStmt) {
                 }
             }
         }
-        Stmt::Trans { stmts, using, by, .. } => {
-            for s in stmts {
+        Stmt::Trans(ts) => {
+            for s in &ts.stmts {
                 v.visit_stmt(s);
             }
-            v.visit_expr(using);
-            if let Some(b) = by {
+            v.visit_expr(&ts.using);
+            if let Some(b) = &ts.by {
                 v.visit_expr(b);
             }
         }
@@ -170,7 +170,7 @@ pub fn walk_stmt<'a, V: Visitor<'a>>(v: &mut V, s: &'a LStmt) {
 pub fn walk_splice<'a, V: Visitor<'a>>(v: &mut V, s: &'a Splice) {
     match s {
         Splice::Expr(e) => v.visit_expr(e),
-        Splice::QuasiQuote(n, _) => v.visit_name(n),
+        Splice::QuasiQuote(b) => v.visit_name(&b.0),
     }
 }
 
@@ -285,7 +285,7 @@ pub fn walk_expr<'a, V: Visitor<'a>>(v: &mut V, e: &'a LExpr) {
             }
         },
         Expr::TypedBracket(x) => v.visit_expr(x),
-        Expr::UntypedBracket(q) => match q {
+        Expr::UntypedBracket(q) => match &**q {
             Quote::ExpBr(x, _) => v.visit_expr(x),
             Quote::PatBr(p) => v.visit_pat(p),
             Quote::DecBrL(ds) => {
@@ -584,9 +584,9 @@ pub fn walk_sig<'a, V: Visitor<'a>>(v: &mut V, s: &'a LSig) {
                 walk_sig_type(v, t);
             }
         }
-        Sig::SpecSigE(b, e, _) => {
-            walk_rule_bndrs(v, &b.ty_bndrs, &b.tm_bndrs);
-            v.visit_expr(e);
+        Sig::SpecSigE(bx_) => {
+            walk_rule_bndrs(v, &bx_.0.ty_bndrs, &bx_.0.tm_bndrs);
+            v.visit_expr(&bx_.1);
         }
         Sig::SpecInstSig(_, t) => walk_sig_type(v, t),
         Sig::MinimalSig(..) => {}
@@ -873,9 +873,9 @@ pub fn walk_sig_inner<'a, V: Visitor<'a>>(v: &mut V, s: &'a Sig) {
                 walk_sig_type(v, t);
             }
         }
-        Sig::SpecSigE(b, e, _) => {
-            walk_rule_bndrs(v, &b.ty_bndrs, &b.tm_bndrs);
-            v.visit_expr(e);
+        Sig::SpecSigE(bx_) => {
+            walk_rule_bndrs(v, &bx_.0.ty_bndrs, &bx_.0.tm_bndrs);
+            v.visit_expr(&bx_.1);
         }
         Sig::SpecInstSig(_, t) => walk_sig_type(v, t),
         Sig::MinimalSig(..) => {}
@@ -1005,7 +1005,7 @@ fn sig_mut<V: MutVisitor>(v: &mut V, s: &mut Sig) {
             }
         }
         Sig::SpecInstSig(_, t) => sig_type_mut(v, t),
-        Sig::SpecSigE(_, e, _) => v.visit_expr(e),
+        Sig::SpecSigE(bx_) => v.visit_expr(&mut bx_.1),
         _ => {}
     }
 }
@@ -1025,12 +1025,12 @@ fn stmt_mut<V: MutVisitor>(v: &mut V, s: &mut LStmt) {
                 }
             }
         }
-        Stmt::Trans { stmts, using, by, .. } => {
-            for s in stmts.iter_mut() {
+        Stmt::Trans(ts) => {
+            for s in ts.stmts.iter_mut() {
                 stmt_mut(v, s);
             }
-            v.visit_expr(using);
-            if let Some(b) = by {
+            v.visit_expr(&mut ts.using);
+            if let Some(b) = &mut ts.by {
                 v.visit_expr(b);
             }
         }
@@ -1202,7 +1202,7 @@ pub fn walk_expr_mut<V: MutVisitor>(v: &mut V, e: &mut LExpr) {
             }
         },
         Expr::TypedBracket(x) | Expr::TypedSplice(x) | Expr::Static(x) | Expr::PragE(_, x) => v.visit_expr(x),
-        Expr::UntypedBracket(q) => match q {
+        Expr::UntypedBracket(q) => match &mut **q {
             Quote::ExpBr(x, _) => v.visit_expr(x),
             Quote::PatBr(p) => v.visit_pat(p),
             Quote::DecBrL(ds) => {
