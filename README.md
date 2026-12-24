@@ -84,7 +84,7 @@ Pass `--as-hlint` to also create a `~/.local/bin/hlint` symlink:
 curl -fsSL https://raw.githubusercontent.com/rgoomar/hslint/main/install.sh | sh -s -- --as-hlint
 ```
 
-You can customize the install location or pin a release with `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.3.1`), or download the tarballs directly from the [Releases](https://github.com/rgoomar/hslint/releases) page.
+You can customize the install location or pin a release with `HSLINT_INSTALL_DIR` and `HSLINT_VERSION` (for example `v0.3.2`), or download the tarballs directly from the [Releases](https://github.com/rgoomar/hslint/releases) page.
 
 ### Nix
 
@@ -169,7 +169,7 @@ Verify that it is active:
 
 ```sh
 which hlint
-hlint --version          # hslint v0.3.1, implementing HLint v3.11
+hlint --version          # hslint v0.3.2, implementing HLint v3.11
 hlint --numeric-version  # 3.11
 ```
 

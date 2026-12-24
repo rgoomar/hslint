@@ -2,13 +2,19 @@
 
 All notable changes to `hslint` are documented in this file.
 
-## Unreleased
+## v0.3.2 (2026-12-24)
 
 ### Performance
 
-- Upgraded `mimalloc` from `0.1.52` (`libmimalloc-sys` `0.1.49`, mimalloc C v3.3.2) to the official Microsoft `mimalloc` `3.7.3` (`libmimalloc-sys` `3.7.3`, mimalloc C v3.7.3), enabling sized and small-allocation `GlobalAlloc` fast paths and upstream compiler flags.
+- Upgraded `mimalloc` from `0.1.52` (`libmimalloc-sys` `0.1.49`, mimalloc C v3.3.2) to the official Microsoft `mimalloc` `3.7.3` (`libmimalloc-sys` `3.7.3`, mimalloc C v3.7.3), enabling sized and small-allocation `GlobalAlloc` fast paths and upstream compiler flags (#9).
   - On Apple M5 Max (`cargo build --release`), peak memory dropped by **8% to 19%** across multi-file workloads (GHC `compiler/` `-j1`: `63.6 -> 51.7 MiB` (-18.8%); `-j10`: `155.4 -> 130.0 MiB` (-16.3%); default threads: `195.3 -> 166.5 MiB` (-14.7%); GHC `testsuite/` `-j10`: `268.5 -> 247.1 MiB` (-8.0%); production codebase `--git -j10`: `151.0 -> 134.1 MiB` (-11.2%)) alongside a **1.6% to 3.1%** wall-time speedup on CPU-bound runs (GHC `compiler/` `-j10`: `92.2 -> 89.4 ms`; default threads: `78.1 -> 75.7 ms`; `-j1`: `538.5 -> 530.1 ms`; single file `Setup.hs`: `8.7 -> 8.5 ms`).
-- Added `[profile.dev.package.libmimalloc-sys] opt-level = 3` in `Cargo.toml` so dev and test builds compile the C allocator with full optimizations.
+- Added `[profile.dev.package.libmimalloc-sys] opt-level = 3` in `Cargo.toml` so dev and test builds compile the C allocator with full optimizations (#9).
+
+### Changes
+
+- Automated crates.io publishing via Trusted Publishing (OIDC) in `.github/workflows/release.yml` when pushing `v*` release tags (#8).
+
+**Full Changelog**: https://github.com/rgoomar/hslint/compare/v0.3.1...v0.3.2
 
 ## v0.3.1 (2026-12-15)
 
