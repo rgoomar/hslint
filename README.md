@@ -9,7 +9,7 @@ A fast Rust drop-in replacement for [HLint](https://github.com/ndmitchell/hlint)
 
 `hslint` implements HLint 3.11 in Rust. It reads the same `.hlint.yaml` files, accepts the same command-line flags, works with `apply-refact` (`--refactor`), and produces byte-for-byte identical hints across every output format.
 
-- **290x to 990x faster than HLint 3.11** with **~15x lower peak memory**: lints GHC's `compiler/` in **0.10 s** (vs 29.2 s) and a 46,000-file codebase in **0.81 s** (vs nearly 10 minutes).
+- **320x to 990x faster than HLint 3.11** with **~17x lower peak memory**: lints GHC's `compiler/` in **0.09 s** (vs 29.2 s) and a 46,000-file codebase in **0.81 s** (vs nearly 10 minutes).
 - **Drop-in compatible**: same `.hlint.yaml` rules, CLI flags, exit codes, and output formats (`--json`, `--sarif`, `--cc`, `--report`, `--refactor`, `--cpp-file`, and more), verified byte-for-byte against upstream Hackage HLint 3.11 on every release.
 - **Standalone binary, no GHC required**: ships with its own Rust port of GHC's parser, so a single binary works across every Haskell project without matching your GHC version.
 - **GHC 9.10, 9.12, and 9.14 support**: defaults to GHC 9.12 (matching HLint 3.11), with GHC 9.14 syntax supported today via `--ghc-version=9.14`.
@@ -46,8 +46,8 @@ Wall-clock times on an Apple M5 Max (18 cores) comparing the upstream HLint 3.11
 
 | Codebase | Files | HLint 3.11 | hslint | vs HLint 3.11 |
 |---|---:|---:|---:|---:|
-| GHC `compiler/`, `-j1` | 863 | 169 s | 0.56 s | 302x |
-| GHC `compiler/`, `-j10` | 863 | 29.2 s | 0.10 s | 292x |
+| GHC `compiler/`, `-j1` | 863 | 169 s | 0.53 s | 319x |
+| GHC `compiler/`, `-j10` | 863 | 29.2 s | 0.09 s | 324x |
 | GHC `testsuite/`, `-j10` | 11,851 | 168 s (1) | 0.17 s | 988x |
 | Production codebase, `-j10` | 46,321 | 584 s | 0.94 s | 621x |
 | Production codebase, default threads (2) | 46,321 | | 0.81 s | |
@@ -60,9 +60,9 @@ Peak memory usage at `-j10`:
 
 | Codebase | HLint 3.11 | hslint |
 |---|---:|---:|
-| GHC `compiler/`, `-j10` | 2,528 MB | 153 MB |
-| GHC `testsuite/`, `-j10` | 3,830 MB | 297 MB |
-| Production codebase, `-j10` | 2,444 MB | 152 MB |
+| GHC `compiler/`, `-j10` | 2,528 MB | 134 MB |
+| GHC `testsuite/`, `-j10` | 3,830 MB | 250 MB |
+| Production codebase, `-j10` | 2,444 MB | 135 MB |
 
 *Methodology: HLint 3.11 was built from Hackage with GHC 9.10.1 (`ghc-lib-parser` 9.12.3.20251228). `hslint` was measured with `cargo build --release`. The production codebase was linted with its own `.hlint.yaml` and 40 extra hint files.*
 
