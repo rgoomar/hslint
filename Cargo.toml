@@ -31,7 +31,7 @@ rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 yaml-rust2 = "0.9"
 unicode-general-category = "1.0"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = "3"
 rustc-hash = "2"
 memchr = "2"
 
@@ -44,3 +44,6 @@ panic = "unwind"
 
 [profile.dev]
 opt-level = 1
+
+[profile.dev.package.libmimalloc-sys]
+opt-level = 3
